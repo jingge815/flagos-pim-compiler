@@ -2780,8 +2780,13 @@ def ceva_verdict(verdict_path: Path) -> list[str]:
     return [line for line in text.splitlines() if "token 与 baseline" in line]
 
 
-def run_ceva(args: argparse.Namespace, log_dir: Path) -> Path:
-    """CEVA 后端：我方导出 65 图，交给工作区 run_all.sh 编译、仿真并判定。"""
+def run_ceva(args: argparse.Namespace, log_dir: Path, moe_execution: str) -> Path:
+    """CEVA 后端：我方导出 65 图，交给工作区 run_all.sh 编译、仿真并判定。
+
+    `moe_execution` 是主链解析后的唯一真源（非 MoE 为空串）：缺省解析出的
+    exact_dispatch 也会透传到导出边界、被防线指名拒绝（M0-①），不会静默
+    落成另一种语义。
+    """
     workspace = ceva_workspace()
     bundle = workspace / "bundles" / args.run_name
     verdict_path = workspace / "runs" / args.run_name / "results" / "verdict.txt"
@@ -2789,9 +2794,8 @@ def run_ceva(args: argparse.Namespace, log_dir: Path) -> Path:
     export_cmd = [sys.executable, "scripts/export_gml.py",
                   "--ceva-reference", str(ceva_reference_dir()),
                   "--use-opcompiler", "--out-dir", str(bundle)]
-    if args.moe_execution:
-        # exact_dispatch 在导出边界被拒（M0-①），不会静默落成另一种语义。
-        export_cmd += ["--moe-execution", args.moe_execution]
+    if moe_execution:
+        export_cmd += ["--moe-execution", moe_execution]
     _run(export_cmd, cwd=_REPO_ROOT, log_path=log_dir / "ceva_export.log")
     print("\n[2] 清单校验（全部文件由我方生成，尺寸与摘要一致）")
     _run([sys.executable, "scripts/verify_gml_artifact.py", str(bundle),
@@ -2858,8 +2862,12 @@ def main() -> int:
             return 2
         log_dir = Path(args.log_dir) if args.log_dir else _REPO_ROOT / "test-results" / f"ceva-{args.run_name}"
         log_dir.mkdir(parents=True, exist_ok=True)
+        # 与主链同一份解析真源：缺省语义（现为 exact）也要过 CEVA 边界防线，
+        # 不能让「未指定」以空语义静默溜过导出边界。
+        model_dir = Path(args.model_dir) if args.model_dir else llama2_7b_model_dir()
+        moe_execution = _resolve_moe_execution(model_dir, args.moe_execution)
         try:
-            verdict_path = run_ceva(args, log_dir)
+            verdict_path = run_ceva(args, log_dir, moe_execution)
             token_lines = ceva_verdict(verdict_path)
         except StepFailed as exc:
             print(f"\n失败: {exc}", file=sys.stderr)

@@ -211,5 +211,6 @@ dense 对照臂（同探针 PROBE_MODE=dense）：stride 59.09MiB、池/宽同�
 - GeneSim/CEVA 接线是 M4a/b：sidecar 枚举、按 Σk_e 行计费、设备路径落地或降级登记。
 
 净增删：M2 主体与收尾已全部落库（cafdb35 + 3321efb/3afc0d3/2138cf4）；
-紧凑缓冲共享化批次 +147/-53（mem_planner +5/-2、exec_plan_gen +72/-38、
-test +70/-13）另文档增量，等用户下令提交。
+紧凑缓冲共享化批次亦已落库（80fdde6，含本文档共 4 文件 +193/-70）。
+提交与否这类易变状态只在实施台账（implement-true-dyn-graph-20261120.md）
+维护，本文档不再另记。
