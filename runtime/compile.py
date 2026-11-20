@@ -447,6 +447,14 @@ def compile_llama2(
             f"{hardware.dma_align} 不一致：容量契约的对齐只有一个值，"
             "请用 memory.mem_planner.default_site_capacity() 派生。")
     moe_execution = resolve_moe_execution(cfg, moe_execution)
+    do_tiling = graph_tiling_enabled(cfg, graph_tiling)
+    # 不支持组合在编译入口指名拒绝：分块会把 router linear 拆碎，exact 的
+    # 图分析只能报「找不到 router」，误导排障。
+    if moe_execution == "exact_dispatch" and do_tiling:
+        raise ValueError(
+            "exact_dispatch 与 graph_tiling=True 是不支持组合（分块会把 "
+            "router linear 拆碎）。请改 graph_tiling=False，或 "
+            "PIM_MOE_DISPATCH=1 回 dynamic_dispatch。")
     seq_lens = ((prefill_seq_len,) if dynamic
                 else tuple(sorted({*prefill_seq_lens, prefill_seq_len})))
     if seq_lens[-1] != prefill_seq_len:
@@ -473,7 +481,6 @@ def compile_llama2(
     # 切分传播看到的必须是优化后的图，否则分块拆出的子节点没有布局。
     # 没有流水并行时各层在同一组 DPU 上，各层重复的形状类算子可以合并。
     single_stage = strategy.num_stages == 1
-    do_tiling = graph_tiling_enabled(cfg, graph_tiling)
     for gm in [*prefill_gms.values(), decode_gm]:
         optimize_graph(gm, wram_bytes=hardware.wram_bytes_per_dpu,
                        tp_width=strategy.tp_width, merge_shape_ops=single_stage,

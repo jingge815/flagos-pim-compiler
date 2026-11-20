@@ -382,7 +382,7 @@ def _tiny_tiled_moe(tmp_path_factory):
     return model, path
 
 
-def _compile_tiled(loaded, wram=128):
+def _compile_tiled(loaded, wram=128, moe_execution="dynamic_dispatch"):
     from contracts.op_contract import PIMHardwareConfig
     from memory.mem_planner import HwBudget
     from runtime.compile import compile_llama2
@@ -394,7 +394,7 @@ def _compile_tiled(loaded, wram=128):
             num_dpus=2, num_tasklets=4, mram_bytes_per_dpu=1 << 24,
             wram_bytes_per_dpu=wram, dma_align=64),
         num_request_slots=1, num_parallel_slots=1, graph_tiling=True,
-        moe_execution="dynamic_dispatch")  # 分块×exact 不支持，本族测 dynamic
+        moe_execution=moe_execution)  # 分块×exact 不支持，本族默认测 dynamic
 
 
 def ARCHITECTURES_loaded_strategy(loaded):
@@ -413,6 +413,20 @@ def tiled_moe(tmp_path_factory):
     """分块后的 MoE 编译结果与未静态化的 HF 参考模型。"""
     model, loaded = _loaded_tiny_tiled(tmp_path_factory)
     return model, loaded, _compile_tiled(loaded)
+
+
+@pytest.mark.parametrize("moe_execution", ["exact_dispatch", None])
+def test_tiled_exact_dispatch_rejected_at_compile(
+        tmp_path_factory, monkeypatch, moe_execution) -> None:
+    """tiled×exact 在编译入口指名拒绝并给逃生口，不是下游图分析的误导错。
+
+    分块会把 router linear 拆碎，exact 的图分析只能报「找不到 router」；
+    缺省语义（现为 exact）同样要被拦在组合校验处。
+    """
+    monkeypatch.delenv("PIM_MOE_DISPATCH", raising=False)
+    _, loaded = _loaded_tiny_tiled(tmp_path_factory)
+    with pytest.raises(ValueError, match="exact_dispatch.*graph_tiling"):
+        _compile_tiled(loaded, moe_execution=moe_execution)
 
 
 def test_tiled_expert_subgraph_is_recognized_and_gated(tiled_moe) -> None:
