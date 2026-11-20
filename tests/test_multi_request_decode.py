@@ -408,6 +408,58 @@ def test_kv_pool_exhaustion_narrows_wave(small_model, hw_and_hardware) -> None:
             f"与单独运行 {ref} 不一致")
 
 
+def test_kv_pool_exhaustion_narrows_wave_multiwave(small_model, hw_and_hardware) -> None:
+    """多 wave 步收窄要跨 wave 累计预留：wave1 扣块后 wave2 按剩余量放行。
+
+    各 wave 若都对照步初的同一份空闲快照，wave2 会高估可用量、执行中段
+    耗尽物理槽（曾为真实崩溃，4779d25 宣称的「不运行中段崩」只覆盖单 wave）。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, 4, kv_slot_tokens=4,
+                        num_parallel_slots=2)
+    backend = _backend_with_weights(compiled, hardware)
+    prompts = {"a": PROMPT_A, "b": PROMPT_B,
+               "c": [9, 10, 11, 12], "d": [13, 14, 15, 16]}
+    # 7 块池：第一步 4 路 prefill（2 wave × 2 路）各占 1 块后剩 3 块。
+    table = RequestTable(4, 7)
+    for request_id, prompt in prompts.items():
+        table.add_request(request_id, prompt, eos_id=-1)
+
+    run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    assert table.kv_slots_free() == 3
+
+    # 第二步四路全部跨界各需 1 块、两个 wave 各需 2，但只剩 3：wave2 收窄到
+    # 1 路，d 晚一步执行，不抛 RuntimeError。
+    run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    lengths = {s.request_id: len(s.generated) for s in table.active_slots()}
+    assert lengths == {"a": 2, "b": 2, "c": 2, "d": 1}
+    assert table.kv_slots_free() == 0
+
+    # d 仍装不下（跨界要 1 块、空闲 0），继续晚一步；其余不需新块照常跑满。
+    run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    finished = {
+        s.request_id: list(s.generated) for s in table.active_slots()}
+    assert len(finished["a"]) == 3 and len(finished["b"]) == 3
+    assert len(finished["c"]) == 3 and len(finished["d"]) == 1
+
+    # 释放其余请求的块后 d 追上，四路 token 都与单独运行一致。
+    for request_id in ("a", "b", "c"):
+        table.free_slot(request_id)
+    for _ in range(2):
+        run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    finished["d"] = list(table.get("d").generated)
+    assert len(finished["d"]) == 3
+    for request_id, prompt in prompts.items():
+        ref = run_decode_loop(
+            compiled, backend,
+            prompt_ids=torch.tensor(prompt), max_new_tokens=MAX_NEW_TOKENS,
+            eos_id=-1, sample_fn=_greedy, causal_mask_of=causal_mask_of,
+        )
+        assert finished[request_id] == ref, (
+            f"请求 {request_id} 收窄后生成 {finished[request_id]} "
+            f"与单独运行 {ref} 不一致")
+
+
 def test_external_blocks_skip_narrowing(small_model, hw_and_hardware) -> None:
     """块号外部托管（无池）时不收窄：跨界步也全员执行，结果与单独运行一致。"""
     hw, hardware = hw_and_hardware

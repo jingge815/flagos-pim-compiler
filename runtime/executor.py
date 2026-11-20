@@ -396,13 +396,17 @@ def run_one_step(
         width = max(1, min(width, max_windows, len(pending))) if pending else 1
         waves = plan_wave(pending, width=width)
         # 自管池将耗尽时从尾部收窄 wave，装不下的请求本步不执行、下一步再试；
-        # 单请求仍装不下属于容量配置错误，照旧在 ensure 处报错。
+        # 单请求仍装不下属于容量配置错误，照旧在 ensure 处报错。wave 串行执行，
+        # 先放行的 wave 要扣的块记进 reserved，后续 wave 对照的是扣留后的余量，
+        # 否则都按步初快照放行会执行中段耗尽。
         if table.kv_slots_free() is not None:
+            reserved = 0
             for wave in waves:
                 while (len(wave) > 1
                        and kv_blocks_needed(wave, compiled.kv_slot_tokens)
-                       > table.kv_slots_free()):
+                       > table.kv_slots_free() - reserved):
                     wave.pop()
+                reserved += kv_blocks_needed(wave, compiled.kv_slot_tokens)
     for wave in waves:
         if len(wave) > max_windows:
             raise ValueError(
