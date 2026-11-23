@@ -91,6 +91,7 @@ class RequestSlot:
     generated: list[int] = field(default_factory=list)
     is_prefill_done: bool = False
     eos_id: int = 2
+    replay_remaining: int = 0  # retain 恢复后 vLLM 还会重放多少 token（已在本机 KV）。
 
     def reset(self, prompt_ids: list[int], computed: int = 0) -> None:
         """清空块表并按新 prompt 重新 prefill（抢占重算用）。
@@ -102,6 +103,7 @@ class RequestSlot:
         self.valid_len = computed
         self.generated.clear()
         self.is_prefill_done = False
+        self.replay_remaining = 0
 
 
 class RequestTable:

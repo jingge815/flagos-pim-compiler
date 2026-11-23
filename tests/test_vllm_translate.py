@@ -25,6 +25,12 @@ def _worker(*, num_slots: int = 4, parallel_slots: int = 2) -> PIMWorker:
     worker._output_ids = {}
     worker.num_parallel_slots = parallel_slots
     worker._executor = None
+    worker._shadow = {}
+    worker.recomputed_tokens = 0
+    worker.retain = False
+    worker.width_policy = 'fill'
+    worker.width_cap = worker.num_parallel_slots
+    worker._last_width = 1
     worker.stats = None
     worker.stats_interval = 0
     return worker
@@ -53,13 +59,14 @@ def _cached(req_ids=(), *, computed=(), new_blocks=(), resumed=(),
 
 
 def _output(*, new=(), cached=None, finished=(), num_tokens,
-            structured: bool = False) -> SimpleNamespace:
+            structured: bool = False, preempted=()) -> SimpleNamespace:
     """伪造 SchedulerOutput；只填 execute_model 会读的字段。"""
     return SimpleNamespace(
         finished_req_ids=set(finished),
         scheduled_new_reqs=list(new),
         scheduled_cached_reqs=cached or _cached(),
         num_scheduled_tokens=dict(num_tokens),
+        preempted_req_ids=set(preempted),
         has_structured_output_requests=structured,
         pending_structured_output_tokens=False,
     )

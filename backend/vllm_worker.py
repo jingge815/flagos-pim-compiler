@@ -26,6 +26,7 @@ from __future__ import annotations
 import atexit
 import os
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -44,8 +45,17 @@ from memory.mem_planner import default_site_capacity
 from runtime.compile import causal_mask_of, compile_llama2, default_prefill_buckets, load_weights
 from runtime.executor import RequestTable, plan_wave, prefill_chunk, step_request
 from runtime.kernels import register_all
+from runtime.sched_policy import cost_aware_width, fill_width, parse_width_costs
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class _ShadowState:
+    """retain 挂起的请求快照：影子块号与挂起时的 KV 有效长度。"""
+
+    blocks: list[int]
+    valid_len: int
 
 
 def vllm_compile_capacity(num_dpus: int, mram_bytes: int,
@@ -191,6 +201,18 @@ class PIMWorker(WorkerBase):
             raise ValueError(
                 f"PIM_KV_POOL_SLOTS={self.kv_pool_slots} 装不下一个满长请求"
                 f"（需要 {self.blocks_per_slot()} 个块，另留一块给 null 块）")
+        # 低水位：物理池比上报给 vLLM 的多留这么多块。vLLM 在它的视图耗尽时
+        # 就触发抢占/拒绝准入，比物理耗尽早 watermark 块，即主动低水位；多出的
+        # 物理块号（>= 上报数）构成 PIM 私有区，供 retain 挂起时的影子拷贝。
+        raw_mark = os.environ.get("PIM_KV_WATERMARK")
+        self.kv_watermark = int(raw_mark) if raw_mark else 0
+        if self.kv_watermark < 0:
+            raise ValueError(f"PIM_KV_WATERMARK={self.kv_watermark} 不能为负")
+        # retain 挂起恢复：抢占时把 victim 的 KV 拷进影子块（水位区），恢复时
+        # 拷回 vLLM 新给的块号，跳过重算。影子区就是水位块，没水位就没空间。
+        self.retain = bool(os.environ.get("PIM_KV_RETAIN"))
+        if self.retain and self.kv_watermark < 1:
+            raise ValueError("PIM_KV_RETAIN=1 需要水位块做影子区，请设 PIM_KV_WATERMARK >= 1")
         hf = self.model_config.hf_config
         self.eos_id = int(getattr(hf, "eos_token_id", 2) or 2)
         validate_engine_config(
@@ -222,6 +244,15 @@ class PIMWorker(WorkerBase):
         self._samplers: dict[str, RequestSampler] = {}
         self._prompt_ids: dict[str, list[int]] = {}
         self._output_ids: dict[str, list[int]] = {}
+        # 每步选宽策略：fill=现状（按编译默认宽填满），greedy=按窗口池上限
+        # 填满，cost_aware=按实测宽度-成本曲线选优（滞回防抖）。
+        self.width_policy = os.environ.get("PIM_WIDTH_POLICY", "fill")
+        if self.width_policy not in ("fill", "greedy", "cost_aware"):
+            raise ValueError(
+                f"PIM_WIDTH_POLICY={self.width_policy!r} 未知；"
+                "可选 fill / greedy / cost_aware")
+        self.width_curve = parse_width_costs(os.environ.get("PIM_WIDTH_COSTS"))
+        self._last_width = 1
 
     # ---- 设备与模型 ----
 
@@ -259,8 +290,29 @@ class PIMWorker(WorkerBase):
             act_pool_slots=self.act_pool_slots,
         )
         # 自动定容的结果以编译产物为准：vLLM 的块数与窗口数都由它决定。
+        # 有水位时上报数 = 物理池 - 水位，物理池不变（影子区在高端块号）。
         self.kv_pool_slots = self.compiled.kv_pool_slots
+        self.reported_pool_slots = self.kv_pool_slots - self.kv_watermark
+        if self.reported_pool_slots <= self.blocks_per_slot():
+            raise ValueError(
+                f"水位后上报块数 {self.reported_pool_slots} 装不下一个满长请求"
+                f"（需要 {self.blocks_per_slot()} 个块，另留一块给 null 块）；"
+                "请调大 PIM_KV_POOL_SLOTS 或调小 PIM_KV_WATERMARK")
         self.num_parallel_slots = self.compiled.num_parallel_slots
+        # 影子区 = 水位块（上报视图之外的物理块号），挂起时租给 victim。
+        self._shadow: dict[str, _ShadowState] = {}
+        self._shadow_free: list[int] = (
+            list(range(self.reported_pool_slots, self.kv_pool_slots))
+            if self.retain else [])
+        # 重算浪费的 token 数（无影子恢复时累计），评测 harness 直接读。
+        self.recomputed_tokens = 0
+        # 弹性策略的上限取窗口池深（编译期硬上限）；fill 维持编译默认宽，
+        # 保证不开策略时行为与旧版逐字节一致。
+        template = self.compiled.decode_window_template
+        pool_depth = (template.spec.pool if template is not None
+                      else self.compiled.num_parallel_slots)
+        self.width_cap = (self.num_parallel_slots
+                          if self.width_policy == "fill" else pool_depth)
         if self.stats_interval > 0:
             self.stats = StepStats(
                 pool_total=self.kv_pool_slots,
@@ -301,9 +353,13 @@ class PIMWorker(WorkerBase):
         )}
 
     def determine_available_memory(self) -> int:
-        """报告全局槽池的记账字节数，使 vLLM 分到的块数正好等于槽数。"""
+        """报告全局槽池的记账字节数，使 vLLM 分到的块数正好等于槽数。
+
+        有水位时上报的是扣减后的视图：vLLM 的准入与抢占都按它触发，
+        物理池高端多出的水位块归 PIM 私有（retain 影子区）。
+        """
         spec = next(iter(self.get_kv_cache_spec().values()))
-        return self.kv_pool_slots * spec.page_size_bytes
+        return self.reported_pool_slots * spec.page_size_bytes
 
     def blocks_per_slot(self) -> int:
         """一个请求按调度器的块尺寸记账所需的块数。"""
@@ -316,7 +372,7 @@ class PIMWorker(WorkerBase):
         `kv_pool_slots` 在 `__init__` 就算好，不依赖调用顺序。显式设置
         `num_gpu_blocks_override` 会改变块数，导致这里启动失败。
         """
-        expected = self.kv_pool_slots
+        expected = self.reported_pool_slots
         if kv_cache_config.num_blocks != expected:
             raise RuntimeError(
                 f"vLLM 分配 {kv_cache_config.num_blocks} 个 block，"
@@ -339,6 +395,10 @@ class PIMWorker(WorkerBase):
             self._forget_request(req_id)
             self.table.free_slot(req_id)
         validate_scheduler_output(scheduler_output)
+        # 抢占挂起：vLLM 本步收回的请求还没被调度，先把它仍在块表里的 KV
+        # 拷进影子区（retain 开启时），块号随时可能被 vLLM 复用。
+        for req_id in scheduler_output.preempted_req_ids or ():
+            self._retain_victim(req_id)
         for req in scheduler_output.scheduled_new_reqs:
             self._add_request(req)
         self._sync_cached(scheduler_output)
@@ -346,16 +406,29 @@ class PIMWorker(WorkerBase):
         req_ids = list(scheduler_output.num_scheduled_tokens)
         scheduled = dict(scheduler_output.num_scheduled_tokens)
         for req_id in req_ids:
-            if self.table.get(req_id).is_prefill_done and scheduled[req_id] != 1:
+            slot = self.table.get(req_id)
+            # retain 恢复的请求在重放窗口内会带多 token 的「prefill」调度，
+            # 这些 token 已在本机 KV 里，不算解码步违规。
+            if (slot.is_prefill_done and not slot.replay_remaining
+                    and scheduled[req_id] != 1):
                 raise RuntimeError(
                     f"请求 {req_id} 解码步调度了 {scheduled[req_id]} 个 token，只支持 1 个")
 
         # logprobs 的宽度按整批取最大值，与 vLLM 的 Sampler 一致。
         logprobs_width = self._max_logprobs_width(req_ids)
-        # 按并行窗口数用 plan_wave 分 wave，wave 内每个请求用自己的窗口同时执行。
+        # 按选宽策略定本步宽度，再用 plan_wave 分 wave；wave 内每个请求
+        # 用自己的窗口同时执行。
         sampled: list[list[int]] = []
         results: list[SampleResult | None] = []
-        width = min(self.num_parallel_slots, len(req_ids)) if req_ids else 1
+        if not req_ids:
+            width = 1
+        elif self.width_policy == "cost_aware":
+            width = cost_aware_width(
+                len(req_ids), self.width_cap, self._last_width,
+                self.width_curve)
+        else:
+            width = fill_width(len(req_ids), self.width_cap)
+        self._last_width = width
         if width <= 1:
             for req_id in req_ids:
                 token, result = self._step(req_id, 0, logprobs_width, scheduled[req_id])
@@ -403,10 +476,13 @@ class PIMWorker(WorkerBase):
         self._output_ids[req.req_id] = []
 
     def _forget_request(self, req_id: str) -> None:
-        """请求结束时清掉采样状态；未注册过的请求号直接忽略。"""
+        """请求结束时清掉采样状态与影子快照；未注册过的请求号直接忽略。"""
         self._samplers.pop(req_id, None)
         self._prompt_ids.pop(req_id, None)
         self._output_ids.pop(req_id, None)
+        shadow = self._shadow.pop(req_id, None)
+        if shadow is not None:
+            self._shadow_free.extend(shadow.blocks)
 
     def _max_logprobs_width(self, req_ids: list[str]) -> int | None:
         """本步需要返回的 top-k 宽度；没有请求要 logprobs 时返回 None。"""
@@ -443,9 +519,23 @@ class PIMWorker(WorkerBase):
         """执行一个请求的一步，使用第 `slot_index` 号激活/块表窗口。
 
         prefill 未完成时只写 KV、不采样，返回 `(None, None)`：vLLM 对还在
-        prefill 的请求期望空 token 列表。
+        prefill 的请求期望空 token 列表。retain 恢复的重放窗口同理：vLLM
+        认为 computed=0 会整段重排，这些 token 已在本机 KV 里，直接吃掉
+        调度额度、不执行也不采样。
         """
         slot = self.table.get(req_id)
+        if slot.replay_remaining > 0:
+            # vLLM 的整段重排调度里，已在本机 KV 的部分直接吃掉；但重放
+            # 末行必须真正执行并采样——vLLM 在 computed 顶到 num_tokens 的
+            # 那一步等着收 token，全吃空会让它永远排空步（死循环）。
+            eat = min(int(scheduled or 0), slot.replay_remaining)
+            slot.replay_remaining -= eat
+            left = int(scheduled or 0) - eat
+            if left > 0:
+                if slot.is_prefill_done:
+                    return self._decode_step(slot, slot_index, logprobs_width)
+                return self._prefill_step(slot, left, slot_index, logprobs_width)
+            return None, None
         if not slot.is_prefill_done:
             return self._prefill_step(slot, scheduled, slot_index, logprobs_width)
         return self._decode_step(slot, slot_index, logprobs_width)
@@ -502,11 +592,83 @@ class PIMWorker(WorkerBase):
             slot = self.table.get(req_id)
             computed = cached.num_computed_tokens[index]
             resumed = req_id in cached.resumed_req_ids
-            # 抢占恢复：块被 vLLM 收回，只能按它重新给的块重算；
-            # 已经算过 `computed` 个 token（命中前缀缓存）时从那里接着写。
-            if resumed or computed < slot.valid_len:
+            # 抢占恢复：块被 vLLM 收回。有影子快照就把 KV 拷回新块号、跳过
+            # 重算（vLLM 仍会整段重排调度，replay_remaining 把它们吃掉）；
+            # 否则按它重新给的块重算，命中前缀缓存时从缓存长度接着写。
+            if resumed and req_id in self._shadow:
+                self._restore_from_shadow(slot, cached, index)
+                continue
+            # 重放窗口内本机 valid_len（影子长度）合法地高于 vLLM 的 computed，
+            # 不是回退状态，不能 reset——否则 retain 被下一步悄悄撤销。
+            if (resumed or computed < slot.valid_len) and not slot.replay_remaining:
+                self.recomputed_tokens += max(0, slot.valid_len - computed)
                 slot.reset(list(cached.all_token_ids[req_id]), computed)
             new_blocks = cached.new_block_ids[index]
             if new_blocks:
                 # 外层元组按 KV 分组，PIM 只有一组，取第 0 组。
                 slot.blocks.adopt(list(new_blocks[0]), replace=resumed)
+            # 影子还没排空的恢复请求：vLLM 每步追加的新块接着承接影子尾部。
+            shadow = self._shadow.get(req_id)
+            if shadow is not None and self._drain_shadow(slot, shadow):
+                self._shadow.pop(req_id)
+
+    def _retain_victim(self, req_id: str) -> None:
+        """把被抢占请求的 KV 拷进影子块；影子区装不下或未开启时留给重算路径。"""
+        if not self.retain:
+            return
+        slot = self.table.get(req_id)
+        count = len(slot.blocks.slots)
+        if count > len(self._shadow_free):
+            return
+        shadow_ids = [self._shadow_free.pop() for _ in range(count)]
+        self._copy_kv_blocks(slot.blocks.slots, shadow_ids)
+        self._shadow[req_id] = _ShadowState(
+            blocks=shadow_ids, valid_len=slot.valid_len)
+
+    def _restore_from_shadow(self, slot, cached, index: int) -> None:
+        """影子恢复：KV 拷回 vLLM 新给的块号，状态原样续跑，不重算。"""
+        shadow = self._shadow[slot.request_id]
+        new_blocks = cached.new_block_ids[index]
+        new_ids = list(new_blocks[0]) if new_blocks else []
+        computed = cached.num_computed_tokens[index]
+        slot.prompt_ids = list(cached.all_token_ids[slot.request_id])
+        slot.blocks.adopt(new_ids, replace=True)
+        slot.valid_len = max(computed, shadow.valid_len)
+        slot.is_prefill_done = slot.valid_len >= len(
+            self._prompt_ids[slot.request_id])
+        # vLLM 认为只算了 computed 个 token，会整段重排到它的 num_tokens；
+        # 其中低于影子长度的部分已在本机 KV，重放额度吃掉；末行由 _step
+        # 真正执行并采样出下一个 token（协议与重算路径的末行一致）。
+        slot.replay_remaining = max(0, shadow.valid_len - computed)
+        if self._drain_shadow(slot, shadow):
+            self._shadow.pop(slot.request_id)
+
+    def _drain_shadow(self, slot, shadow: _ShadowState) -> bool:
+        """把影子块逐块拷进 vLLM 已给的前缀块号，返回是否已全部落位。
+
+        vLLM 恢复后按它自己的调度进度逐步补块，影子尾部要等块号到位才有
+        落点；全部落位后影子块号回池，跨步未排空的留在影子表里继续。
+        """
+        target = min(len(shadow.blocks),
+                     -(-min(slot.valid_len, shadow.valid_len)
+                       // self.kv_slot_tokens))
+        granted = len(slot.blocks.slots)
+        if granted < target:
+            self._copy_kv_blocks(
+                shadow.blocks[granted:target],
+                slot.blocks.slots[granted:target])
+            granted = target
+        if granted >= len(shadow.blocks):
+            self._shadow_free.extend(shadow.blocks)
+            return True
+        return False
+
+    def _copy_kv_blocks(self, src_ids: list[int], dst_ids: list[int]) -> None:
+        """按字节把 KV 块从 src 拷到 dst（影子挂起/恢复），逐 DPU 逐块。"""
+        for src, dst in zip(src_ids, dst_ids):
+            for spec in self.compiled.kv_specs.values():
+                base = spec.slots_base + src * spec.slot_bytes
+                raw = self.hal.copy_from_dpu(
+                    spec.dpu_id, base, (spec.slot_bytes,), np.uint8)
+                self.hal.copy_to_dpu(
+                    spec.dpu_id, spec.slots_base + dst * spec.slot_bytes, raw)

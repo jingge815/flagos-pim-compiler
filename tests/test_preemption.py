@@ -39,6 +39,8 @@ def _worker(num_slots: int = 2) -> PIMWorker:
     worker._samplers = {}
     worker._prompt_ids = {}
     worker._output_ids = {}
+    worker._shadow = {}
+    worker.recomputed_tokens = 0
     return worker
 
 
@@ -210,23 +212,58 @@ def test_vllm_engine_preempts_and_matches_baseline(tmp_path, monkeypatch) -> Non
                {"prompt_token_ids": [index % 100 + 1 for index in range(12)]}]
     params = SamplingParams(max_tokens=6, temperature=0.0)
 
-    def _run(pool: int, *, with_metrics: bool) -> tuple[list[list[int]], int]:
+    def _run(pool: int, *, with_metrics: bool,
+             watermark: int = 0, retain: bool = False) -> tuple[list[list[int]], int]:
         # 块大小 16、max_model_len 32：每条请求最终占 2 块，池 3 块装不下
-        # 两条，必然抢占；池 8 块时不抢。
+        # 两条，必然抢占；池 8 块时不抢。引擎与 worker 同进程，才能取到
+        # worker 的上报块数做断言。
+        monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         monkeypatch.setenv("PIM_KV_POOL_SLOTS", str(pool))
+        if watermark:
+            monkeypatch.setenv("PIM_KV_WATERMARK", str(watermark))
+        else:
+            monkeypatch.delenv("PIM_KV_WATERMARK", raising=False)
+        if retain:
+            monkeypatch.setenv("PIM_KV_RETAIN", "1")
+        else:
+            monkeypatch.delenv("PIM_KV_RETAIN", raising=False)
         llm = LLM(
             model=str(model_dir), skip_tokenizer_init=True, dtype="float16",
             block_size=16, max_model_len=e2e_seq, max_num_seqs=2,
             max_num_batched_tokens=e2e_seq, enable_prefix_caching=False,
             gpu_memory_utilization=0.2, distributed_executor_backend=PIMExecutor,
             disable_log_stats=not with_metrics)
+        worker = llm.llm_engine.model_executor.driver_worker.worker
         outputs = llm.generate(prompts, params)
         preempted = sum(
             metric.value for metric in llm.get_metrics()
             if metric.name == "vllm:num_preemptions") if with_metrics else 0
-        return [list(output.outputs[0].token_ids) for output in outputs], preempted
+        tokens = [list(output.outputs[0].token_ids) for output in outputs]
+        llm.llm_engine.engine_core.shutdown()
+        return tokens, preempted, worker
 
-    tight, preempted = _run(pool=3, with_metrics=True)
-    roomy, _ = _run(pool=8, with_metrics=False)
+    tight, preempted, _ = _run(pool=3, with_metrics=True)
+    roomy, _, _ = _run(pool=8, with_metrics=False)
     assert preempted > 0, "槽池紧张时没有发生抢占，用例没覆盖到恢复路径"
     assert tight == roomy
+
+    # 低水位：物理池仍是 8（不抢占的余量），但上报视图扣掉 5 块——
+    # vLLM 按上报视图在物理耗尽前就抢占；输出必须与无水位基线一致，
+    # 且物理块池比 vLLM 的视图多出的正是水位块。
+    marked, marked_preempted, worker = _run(
+        pool=8, with_metrics=True, watermark=5)
+    assert marked_preempted > 0, "水位收窄上报视图后没有触发抢占"
+    assert marked == roomy
+    assert worker.kv_pool_slots == 8
+    assert worker.reported_pool_slots == 3
+
+    # retain 挂起恢复：同样的水位与抢占，victim 的 KV 进影子区、恢复时
+    # 拷回新块号，重算浪费为 0；输出仍与基线逐 token 一致。重算臂的
+    # 浪费计数必须大于 0，证明两条路径都被真实走到。
+    assert worker.recomputed_tokens > 0, "重算臂没有累计到重算浪费"
+    retained, retained_preempted, retained_worker = _run(
+        pool=8, with_metrics=True, watermark=5, retain=True)
+    assert retained_preempted > 0
+    assert retained == roomy
+    assert retained_worker.recomputed_tokens == 0, "retain 臂不应有重算浪费"
+    assert retained_worker._shadow == {}, "请求结束后影子区没有清空"

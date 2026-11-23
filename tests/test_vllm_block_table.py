@@ -31,6 +31,9 @@ def _worker(num_slots: int = 2) -> PIMWorker:
     worker._samplers = {}
     worker._prompt_ids = {}
     worker._output_ids = {}
+    worker._shadow = {}
+    worker.recomputed_tokens = 0
+    worker.retain = False
     return worker
 
 
