@@ -1,0 +1,21 @@
+[
+  {
+    "name": "static_fill4",
+    "env": {
+      "PIM_PARALLEL_SLOTS": "4"
+    }
+  },
+  {
+    "name": "static_fill4_repeat",
+    "env": {
+      "PIM_PARALLEL_SLOTS": "4"
+    }
+  },
+  {
+    "name": "static_greedy8",
+    "env": {
+      "PIM_PARALLEL_SLOTS": "8",
+      "PIM_WIDTH_POLICY": "greedy"
+    }
+  }
+]
