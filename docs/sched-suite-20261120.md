@@ -217,6 +217,27 @@ vLLM（测绘表已登记）。
   （GeneSim 仓 git 状态干净、产物 mtime 未变）。属 MoE 工作线，错误信息
   要求重跑主链刷新 `models/`，未在本任务内处理。
 
+### 真实链 h512（静态路径，2026-11-23）
+
+`bench_policy_replay.py --hidden 512 --layers 4 --reqs 8 --in-len 12 --out-len 2
+--arms-json scripts/policy_arms/width_4l_static.json`（动态路径被上述 reshape
+缺陷挡住，改走静态；三臂：fill4 / fill4 重复 / greedy8）：
+
+| 臂 | 步数 | 最大并发 | token | 墙钟 ms |
+|---|---|---|---|---|
+| static_fill4 | 9 | 3 | 一致 | 252335 |
+| static_fill4_repeat | 9 | 3 | 一致 | 224117 |
+| static_greedy8 | 9 | 3 | 一致 | 237765 |
+
+- **非 tiny 尺度的正确性与确定性成立**：三臂生成 token 逐 token 一致，
+  fill4 重复臂逐位一致（9 步、TTFT p99 6、零抢占全部复现）。
+- **宽度臂没有分化**：同步批提交下并发被准入压到 ≤3，fill4（cap 4）与
+  greedy8（cap 8）在 n≤3 时选宽相同——与 tiny 上「准入压平宽度排序」同一
+  结论，跨尺度成立。墙钟差 12% 属运行间噪声（与既有的「墙钟仅同批可比」
+  一致）。
+- 这轮的交付价值：**harness 在非 tiny 尺度可用、静态路径全链正确**；宽度
+  收益的真实链裁决需要交错到达（async）把并发抬到宽度差异能显现的水平。
+
 ## 当前不足
 
 - 真实链的水位/retain 臂在多数 tiny 负载上不触发抢占：vLLM 准入按块
