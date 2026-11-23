@@ -209,6 +209,27 @@ def test_alias_kernel_is_an_identity(monkeypatch) -> None:
     assert seen == [], f"alias 不该编译任何算子，实际编译了 {seen}"
 
 
+def test_single_part_concat_is_an_identity_copy(monkeypatch) -> None:
+    """单段 cat 按恒等拷贝处理，不进算子编译器。
+
+    分块拼回的 cat 被 TP 列分片后，本机可能只剩一段；编译器契约要求至少
+    两段，送去会直接抛错。这段必须走镜像路径并原样写回。
+    """
+    import opcompiler_bridge.driver as driver
+
+    seen: list[str] = []
+    monkeypatch.setattr(driver, "compile_op",
+                        lambda request, *a, **k: seen.append(request.op))
+
+    backend = _backend()
+    register_all(backend)
+    x = np.arange(12, dtype=np.float32).reshape(1, 3, 4)
+    got = _run(backend, str(torch.ops.aten.cat.default),
+               ["tensor", -1], [(1, 3, 4), None], [x], (1, 3, 4))
+    assert np.array_equal(got, x), "单段 cat 没有原样写回"
+    assert seen == [], f"单段 cat 不该进编译器，实际编译了 {seen}"
+
+
 def test_same_shape_eltwise_uses_the_compiled_kernel() -> None:
     """同形状的逐元素加/乘/减必须走编译内核，而不是 numpy 镜像。
 

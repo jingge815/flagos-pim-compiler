@@ -1227,8 +1227,11 @@ def concat_kernel(hal, dpu_id: int, cmd) -> None:
     # `-1` 是末轴：图上的 cat 常写 dim=-1，契约要的是非负轴。
     if axis < 0:
         axis += tensors[0].ndim
-    fn = _compiled_view("concat", [tuple(t.shape) for t in tensors],
-                        group_size=axis, ctx=_ctx_of(cmd))
+    # 单段 cat 是恒等拷贝：分块拼回的 cat 被 TP 列分片后，本机可能只剩一段，
+    # 编译器契约要求至少两段，这类命令直接走镜像路径。
+    fn = (_compiled_view("concat", [tuple(t.shape) for t in tensors],
+                         group_size=axis, ctx=_ctx_of(cmd))
+          if len(tensors) > 1 else None)
     if fn is None:
         record_route("concat", "fallback")
         _write_result(hal, dpu_id, cmd, kernels_pim.concat(tensors, axis))
