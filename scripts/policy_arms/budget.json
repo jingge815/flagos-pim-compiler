@@ -1,0 +1,25 @@
+[
+  {
+    "name": "whole32",
+    "env": {},
+    "llm": {
+      "enable_chunked_prefill": false
+    }
+  },
+  {
+    "name": "budget16",
+    "env": {},
+    "llm": {
+      "enable_chunked_prefill": true,
+      "max_num_batched_tokens": 16
+    }
+  },
+  {
+    "name": "budget8",
+    "env": {},
+    "llm": {
+      "enable_chunked_prefill": true,
+      "max_num_batched_tokens": 8
+    }
+  }
+]

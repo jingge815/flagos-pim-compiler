@@ -1,0 +1,23 @@
+[
+  {
+    "name": "wm0_reactive",
+    "env": {
+      "PIM_KV_POOL_SLOTS": "4"
+    }
+  },
+  {
+    "name": "wm1",
+    "env": {
+      "PIM_KV_POOL_SLOTS": "4",
+      "PIM_KV_WATERMARK": "1"
+    }
+  },
+  {
+    "name": "wm1_retain",
+    "env": {
+      "PIM_KV_POOL_SLOTS": "4",
+      "PIM_KV_WATERMARK": "1",
+      "PIM_KV_RETAIN": "1"
+    }
+  }
+]
