@@ -1479,9 +1479,11 @@ def test_full_pipeline_ceva_warn_does_not_claim_token_match(monkeypatch, tmp_pat
     assert len(lines) == 1 and "[WARN]" in lines[0]
     monkeypatch.setattr(sys, "argv", ["run_full_pipeline.py", "--backend", "ceva",
                                       "--run-name", "x", "--log-dir", str(tmp_path / "logs")])
-    # 本用例只关心告警档的措辞；语义解析走真模型目录的路径另有用例锁定。
+    # CEVA 边界的语义防线在 export_gml 内部自解析，本分支不得再解析语义；
+    # 新边界由 test_ceva_windows.py::test_cli_ceva_moe_fails_before_calibration 钉住。
     monkeypatch.setattr(run_full_pipeline, "_resolve_moe_execution",
-                        lambda model_dir: "")
+                        lambda model_dir: (_ for _ in ()).throw(
+                            AssertionError("CEVA 分支不应解析 MoE 语义")))
     monkeypatch.setattr(run_full_pipeline, "run_ceva",
                         lambda args, log_dir: verdict)
     assert run_full_pipeline.main() == 0

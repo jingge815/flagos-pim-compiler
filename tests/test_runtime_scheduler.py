@@ -39,7 +39,6 @@ class _FakeHAL:
         self.events: dict[int, Event] = {}
         self.submitted: list[int] = []
         self.gate_future = gate_future
-        self.moe_dispatch = True
         self.gate_skips: dict[tuple, set[int]] = {}
         self.gate_stats: dict[tuple, dict[str, int]] = {}
         self.bound_num_tokens = None

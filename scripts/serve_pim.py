@@ -3,7 +3,7 @@
 引擎与 PIMWorker 必须同进程，所以关闭 vLLM 的多进程执行。
 并发上限由 `--max-num-seqs` 决定，它等于编译期的 slot 数。
 `--max-num-batched-tokens` 决定一步最多调度多少 token，一个 prefill 分块的
-长度不能超过最长 prefill 图（`--pim-prefill-seq-len`）。
+长度不能超过 prefill 编译包络（`--pim-prefill-seq-len`）。
 
 PIM 自己的开关走 `--pim-*`，解析后转成环境变量交给 `PIMWorker`。
 启动前会做一次几何预检，配置冲突在起服务之前就报出来。
@@ -52,7 +52,7 @@ PIM_FLAGS = (
     ("--pim-parallel-slots", "pim_parallel_slots", "PIM_PARALLEL_SLOTS",
      "同时在飞的请求窗口数（默认 2，受 max_num_seqs 限制）"),
     ("--pim-prefill-seq-len", "pim_prefill_seq_len", "PIM_PREFILL_SEQ_LEN",
-     "prefill 图固定长度（默认 max_model_len）"),
+     "prefill 编译包络 T_max（默认 max_model_len）"),
     ("--pim-log-steps", "pim_log_steps", "PIM_LOG_STEPS",
      "每 N 步打印一行运行时指标（默认 0，不打印）"),
 )
@@ -147,7 +147,7 @@ def preflight(vllm_config) -> None:
         budget = scheduler.max_num_batched_tokens
         if budget > prefill_seq_len:
             problems.append(
-                f"max_num_batched_tokens={budget} 超过最长 prefill 图 "
+                f"max_num_batched_tokens={budget} 超过 prefill 编译包络 "
                 f"{prefill_seq_len}：一个 prefill 分块不超过这个预算；"
                 f"建议加 --max-num-batched-tokens {prefill_seq_len}，"
                 f"或把 --pim-prefill-seq-len 调到 {budget} 以上")

@@ -121,12 +121,12 @@ def validate_engine_config(
             "sliding_window", sliding_window, "未设置（全注意力）",
             "换用全注意力模型的权重目录")
     # 分块 prefill 每步最多调度 max_num_batched_tokens 个 token，这一段的长度
-    # 不能超过最长 prefill 桶，否则没有图能跑。
+    # 不能超过 prefill 编译包络（T_max），否则没有图能跑。
     if scheduler_config.enable_chunked_prefill:
         limit = scheduler_config.max_num_batched_tokens
         if limit > prefill_seq_len:
             raise ValueError(
-                f"max_num_batched_tokens={limit} 超过最长 prefill 桶 "
+                f"max_num_batched_tokens={limit} 超过 prefill 编译包络 "
                 f"{prefill_seq_len}；一个 prefill 分块不超过这个预算，"
                 f"建议调小 --max-num-batched-tokens 或调大 PIM_PREFILL_SEQ_LEN")
 

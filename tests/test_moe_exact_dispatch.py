@@ -1,6 +1,6 @@
 """exact_dispatch 的验证：dispatch v2、行级命令、路由表逐位与 HF 对拍。
 
-dense_sim / dynamic_dispatch 两路旧模式已随 PIM_MOE_DISPATCH 一并移除，
+dense_sim / dynamic_dispatch 两路旧模式已于 2026-11-24 移除，
 本文件只覆盖 exact 这一条路径。
 """
 

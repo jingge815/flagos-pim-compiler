@@ -16,6 +16,8 @@ from torch.fx import Graph, GraphModule
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from contracts.runtime_graph import ShapeExpr
+from contracts.unified_ir import SHAPE_EXPR_META_KEY
 from graph.opt_passes import (
     eliminate_common,
     eliminate_dead,
@@ -1692,6 +1694,64 @@ def test_tile_budget_counts_widened_dtype() -> None:
                    if n.target is torch.ops.aten.linear.default):
         total = _working_set(linear)
         assert total <= 65536, f"子块实际驻留 {total} 字节，超过预算 65536"
+
+
+def test_tile_symbolic_rows_never_sliced_and_new_nodes_carry_exprs() -> None:
+    """行数维是符号 T 时 M 不进静态切片，分块新建节点必须继承形状表达式。
+
+    两处动态图缺陷的机制级断言（不依赖引擎参数）：静态 M 切片在运行期
+    T 小于块界时切出负段；新节点缺表达式时运行期形状绑定跳过它们，
+    包络与绑定形状在之后的算子处相撞。样例取 float16——真实动态路径的
+    dtype，分块会插 _to_copy 提升节点，表达式继承的每个入口都被走到。
+    """
+    graph = Graph()
+    x = graph.placeholder("x")
+    w = graph.placeholder("w")
+    node = graph.call_function(torch.ops.aten.linear.default, (x, w))
+    graph.output(node)
+    gm = GraphModule({}, graph)
+    torch.manual_seed(0)
+    x_val = torch.randn(2, 64).to(torch.float16)
+    w_val = torch.randn(16, 64).to(torch.float16)
+    _shape(gm, x_val, w_val)
+    # 模拟动态导出：激活与输出的行数维记 dim(T)，权重静态不标。
+    x.meta[SHAPE_EXPR_META_KEY] = (ShapeExpr.dim("T"), None)
+    node.meta[SHAPE_EXPR_META_KEY] = (ShapeExpr.dim("T"), None)
+    original = {n.name for n in gm.graph.nodes}
+
+    changed = tile_graph(gm, wram_bytes=256)
+
+    assert changed == 1, "超预算的 linear 没有切"
+    # 1) 符号行维不被静态切：带符号行维的激活只允许切最后一维（K 侧），
+    #    切片本身也要继承表达式，运行期绑定才能认出它。
+    for sl in gm.graph.nodes:
+        if sl.target is not torch.ops.aten.slice.Tensor:
+            continue
+        src, dim = sl.args[0], sl.args[1]
+        exprs = src.meta.get(SHAPE_EXPR_META_KEY)
+        if exprs is None:
+            continue
+        leading_symbolic = any(e is not None for e in list(exprs)[:-1])
+        assert not leading_symbolic or dim >= src.meta["val"].ndim - 1, (
+            f"{sl.name} 静态切了符号行维 dim={dim}")
+        assert sl.meta.get(SHAPE_EXPR_META_KEY) is not None, sl.name
+    # 2) 机制式断言：分块新建的每个节点，凡表达式来源携带
+    #    SHAPE_EXPR_META_KEY 的都必须继承到表达式。slice/_to_copy 的来源是
+    #    被切/被提升的输入（权重侧无表达式，不触发）；linear/add/cat 的
+    #    来源是被切分的原节点（本用例已标 dim(T)）。加上 1) 共钉住
+    #    _m_extent_is_symbolic、_slice_arg、_annotate、_widen 四个回退点。
+    for n in gm.graph.nodes:
+        if n.op != "call_function" or n.name in original:
+            continue
+        if n.target in (torch.ops.aten.slice.Tensor,
+                        torch.ops.aten._to_copy.default):
+            if n.args[0].meta.get(SHAPE_EXPR_META_KEY) is None:
+                continue
+        assert n.meta.get(SHAPE_EXPR_META_KEY) is not None, (
+            f"{n.name} ({n.target}) 未继承形状表达式")
+    got = _run(gm, x=x_val, w=w_val)
+    expected = torch.nn.functional.linear(x_val, w_val)
+    assert torch.allclose(got, expected, atol=1e-4, rtol=1e-4)
 
 
 # ---------------------------------------------------------------- 入口

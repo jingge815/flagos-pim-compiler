@@ -156,7 +156,7 @@ vLLM 0.14 的 `--model` 默认值是 `Qwen/Qwen3-0.6B`，必须显式指定本�
 | `--pim-mram-bytes` | `PIM_MRAM_BYTES` | 单台 DPU 的 MRAM 字节数 |
 | `--pim-kv-pool-slots` | `PIM_KV_POOL_SLOTS` | 全局物理槽池大小 |
 | `--pim-parallel-slots` | `PIM_PARALLEL_SLOTS` | 同时在飞的请求窗口数 |
-| `--pim-prefill-seq-len` | `PIM_PREFILL_SEQ_LEN` | prefill 图固定长度 |
+| `--pim-prefill-seq-len` | `PIM_PREFILL_SEQ_LEN` | prefill 编译包络 T_max |
 
 vLLM 的 `--help` 只列配置组名，这组选项用 `--help=PIMConfig` 查看。
 

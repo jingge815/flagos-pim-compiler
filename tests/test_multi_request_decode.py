@@ -240,7 +240,7 @@ def test_mixed_prefill_decode_wave_matches_individual(
     hw, hardware = hw_and_hardware
     compiled = _compile(small_model, hw, hardware, 4, num_parallel_slots=4)
     backend = _backend_with_weights(compiled, hardware)
-    # 两个新请求长度不同（3 与 4），prefill 桶按各自长度选。
+    # 两个新请求长度不同（3 与 4），prefill 窗口按各自长度物化。
     prompts = {"a": PROMPT_A, "b": PROMPT_B, "c": [1, 2, 3], "d": [9, 10, 11, 12]}
     table = _mixed_table(compiled, backend, prompts)
     _run_steps(compiled, backend, table, parallel_slots=4)

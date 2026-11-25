@@ -158,7 +158,7 @@ def _run_arm(model_dir: Path, prompts: list[dict], arm: dict,
         llm_kwargs = {
             "model": str(model_dir), "skip_tokenizer_init": True,
             "dtype": "float16", "max_model_len": max_seq,
-            # 预算默认等于模型上下文：分块 prefill 预算不得超过最长 prefill 图。
+            # 预算默认等于模型上下文：分块 prefill 预算不得超过 prefill 编译包络。
             "max_num_batched_tokens": max_seq,
             # 默认关前缀缓存：开着时完成请求的块成为可驱逐缓存，分配永不
             # 失败、抢占永不触发，水位/抢占实验失去控制变量（臂可覆盖）。

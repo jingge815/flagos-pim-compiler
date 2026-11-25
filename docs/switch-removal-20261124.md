@@ -76,7 +76,7 @@ M1 落地时它们只被执行器级测试覆盖过：
   `scheduler` / `vpu`。
 - 全量常规回归（`pytest tests/ -q -m "not slow"`）与 genesim 逐文件测试在收尾时跑通。
 
-## 文档同步（2026-11-24 同日完成）
+## 文档同步（2026-11-24 同日完成；tests/README.md 由 2026-11-25 评审 round03 补扫）
 
 | 文档 | 处理 | 原因 |
 | --- | --- | --- |
@@ -89,9 +89,13 @@ M1 落地时它们只被执行器级测试覆盖过：
 | `docs/dynamic-graph-20261113.md`、`docs/techdoc-dyn-graph-20261116.md`、`docs/materialize-window-pool-20261116.md`、`docs/moe-exact-dispatch-20261117.md`、`docs/moe-exact-genesim-20261118.md`、`docs/m0-ceva-probe-20261118.md`、`docs/m4b-ceva-window-variants-20261118.md`、`docs/qwen3-moe-final-20261112.md`、`docs/vllm-chunked-prefill-20261101.md`、`docs/vllm-fused-prefill-20261101.md`、`docs/sched-suite-20261120.md` | 文首加统一「2026-11-24 状态更新」注记，指向本文件 | 机制现役但文中含静态基线/多模式/开关用法的历史描述 |
 | `backend/vllm_compat.py:16`、`docs/vllm-031-gap-20261102.md:10` | 死链 `docs/vllm-0.31-gap-…` 修正为实际文件名 `docs/vllm-031-gap-…` | 文件名两处拼写不一致 |
 | `opcompiler_bridge/oplevel_emitter.py:28` | 删除指向不存在的 `docs/gml-expand-phases-20260918.md` 的引用 | git 历史中从未存在该文件 |
+| `tests/README.md` | 4.6 表删除 `test_prefill_buckets` 整行；`test_architectures` / `test_moe_dispatch` 排错项改指现行机制（gate 门控与跳过写零在 `backend/hal_numpy.py`、层域与设备路由表 `k_e` 在 `runtime/exec_plan_gen.py`）；`test_moe_dispatch` 用例数与覆盖描述按当前 19 条改写 | 测试目录活手册仍编目已删机制与开关，此前漏同步（round03 评审发现并补） |
 
 request/design/implement/review-* 过程记录按原样保留：它们记录的是当时的设计与
-评审结论，属于工作流产物链，不随机制演进回改。
+评审结论，属于工作流产物链，不随机制演进回改。删除类改动的残留清扫范围是
+git 跟踪文件全集：代码扩展名与活文档（tests/README.md、两仓根 README、
+docs/ 无日期活文档、genesim IR.md/ARCH.md）并列成检查项，带日期历史文档与
+过程记录豁免——按扩展名或目录枚举会漏掉 docs/ 之外的活手册，本行即由此漏扫。
 
 ## 回归与产物刷新（2026-11-24）
 

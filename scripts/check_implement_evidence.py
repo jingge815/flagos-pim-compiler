@@ -2,21 +2,21 @@
 
 用法（先 source 环境）：
     python scripts/check_implement_evidence.py --doc docs/implement-xxx.md \
-        --summary dynamic=/path/summary.json \
-        --summary dense=/path/summary.json \
-        --time-only alt=/path/summary.json
+        --summary exact=/path/summary.json \
+        --summary alt=/path/summary.json \
+        --time-only baseline=/path/summary.json
 
 实施文档必须嵌入机器可读证据块：
 
     <!-- evidence-block:start -->
     ```evidence
     runs:
-      - label: dynamic
+      - label: exact
         stratum: current
         artifact: qwen3_moe
         layers: 4
-        semantics: dynamic_dispatch
-        prose_aliases: [dynamic_dispatch, dynamic]
+        semantics: exact_dispatch
+        prose_aliases: [exact_dispatch, exact]
         command: "..."
         summary: /path/summary.json
         metrics: {total_time_s: ..., throughput_tokens_per_s: ...,
@@ -28,16 +28,16 @@
     derived:
       - id: flops_delta
         op: subtract
-        left: dynamic.total_useful_flops
+        left: exact.total_useful_flops
         right: round03.total_useful_flops
         value: 1.55e10
     measurements:
       - id: bench_prefill_speedup
-        source: "scripts/bench_moe_dispatch.py"
+        source: "scripts/profile_execution.py"
         value: 1.148
     facts:
-      - id: dynamic_comm_bytes
-        run: dynamic          # 省略 run 表示独立命名空间
+      - id: exact_comm_bytes
+        run: exact          # 省略 run 表示独立命名空间
         source: "E 阶段依赖边累计"
         value: 14692832968
     ```
@@ -50,7 +50,7 @@
 
 正文里的数值还必须与所在语境的运行标签一致：标签或 `prose_aliases` 只在
 数值前面找，表格按行、正文按段落/列表项取所在块；数值只归属**最近**的
-前置运行标签，防止同一块里把 dynamic/dense 的值对调。必需指标必须在它
+前置运行标签，防止同一块里把不同运行的值对调。必需指标必须在它
 自己的运行语境里出现，写在无标签前言里不算引用。带数值的大小结论（高于/
 低于等）由两侧数值与运行身份直接判定；「前者/后者」按块内最近的两个不同
 标签解析。

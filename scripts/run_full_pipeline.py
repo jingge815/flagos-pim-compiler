@@ -2849,10 +2849,6 @@ def main() -> int:
             return 2
         log_dir = Path(args.log_dir) if args.log_dir else _REPO_ROOT / "test-results" / f"ceva-{args.run_name}"
         log_dir.mkdir(parents=True, exist_ok=True)
-        # 与主链同一份解析真源：缺省语义（现为 exact）也要过 CEVA 边界防线，
-        # 不能让「未指定」以空语义静默溜过导出边界。
-        model_dir = Path(args.model_dir) if args.model_dir else llama2_7b_model_dir()
-        moe_execution = _resolve_moe_execution(model_dir)
         try:
             verdict_path = run_ceva(args, log_dir)
             token_lines = ceva_verdict(verdict_path)
