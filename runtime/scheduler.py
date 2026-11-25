@@ -6,7 +6,7 @@ import threading
 import weakref
 
 from contracts.exec_plan import ExecutionPlan
-from runtime.shape_bind import bind_command_shapes, dynamic_shape_enabled
+from runtime.shape_bind import bind_command_shapes
 
 # waits 引用校验按计划身份只做一次。条目以弱引用持有计划：计划被回收后
 # 自动清除，之后同地址的新计划不会被误判为「已校验」而跳过防线。
@@ -27,7 +27,7 @@ class EventScheduler:
     """按计划序把命令交给 HAL，完成等待直接落在命令 future 上。
 
     D1 的就绪驱动提交经剖析证伪（保序约束下相对全量提交无收益），调度器
-    保留的价值是逐命令形状绑定（PIM_DYN_SHAPE）与统一的动态入口。
+    保留的价值是逐命令形状绑定与统一的动态入口。
     """
 
     def __init__(self, plan: ExecutionPlan, hal, ctx=None) -> None:
@@ -65,7 +65,7 @@ class EventScheduler:
 
     def _loop(self) -> None:
         try:
-            env = self._shape_env() if dynamic_shape_enabled() else None
+            env = self._shape_env()
             for cmd in self.plan.commands:
                 if env:
                     cmd = bind_command_shapes(cmd, env)

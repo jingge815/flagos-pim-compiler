@@ -1,4 +1,4 @@
-"""MoE 动态分派（P1）：gate 跳过机制与 dispatch 命令的验证。"""
+"""MoE exact_dispatch：gate 跳过机制、行级分派命令与门控覆盖的验证。"""
 
 from __future__ import annotations
 
@@ -105,8 +105,8 @@ def test_skipped_launch_is_never_submitted() -> None:
     assert submitted == [0]
 
 
-def _compile_plan_fixture(tmp_path_factory, moe_execution=None, tag="plan"):
-    """小 MoE（4 层 × 8 专家）编译出 decode/prefill 计划；语义可指定。"""
+def _compile_plan_fixture(tmp_path_factory, tag="plan"):
+    """小 MoE（4 层 × 8 专家）编译出 decode/prefill 计划（exact_dispatch）。"""
     import torch
     from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
@@ -131,29 +131,19 @@ def _compile_plan_fixture(tmp_path_factory, moe_execution=None, tag="plan"):
         wram_bytes_per_dpu=65536, dma_align=64)
     compiled = compile_llama2(
         loaded, strategy, prefill_seq_len=4, max_seq=16,
-        hw=hw, hardware=hardware, num_request_slots=1, num_parallel_slots=1,
-        moe_execution=moe_execution)
+        hw=hw, hardware=hardware, num_request_slots=1, num_parallel_slots=1)
     return compiled, loaded
 
 
 @pytest.fixture(scope="module")
 def moe_compiled(tmp_path_factory):
-    """dynamic_dispatch 的计划（这族测试写的就是动态分派语义；
-    全局默认已转 exact_dispatch，语义必须显式钉住）。"""
-    return _compile_plan_fixture(
-        tmp_path_factory, moe_execution="dynamic_dispatch")
-
-
-@pytest.fixture(scope="module")
-def moe_exact_compiled(tmp_path_factory):
     """exact_dispatch 的计划：行级命令 + 每层一条 acc 归约。"""
-    return _compile_plan_fixture(
-        tmp_path_factory, moe_execution="exact_dispatch", tag="exact")
+    return _compile_plan_fixture(tmp_path_factory)
 
 
 def test_decode_plan_carries_dispatch_and_expert_tags(moe_compiled) -> None:
     """decode 计划：每层一个 dispatch host_op；专家 launch 带 gate/expert 且 waits 含 gate。"""
-    cmds = moe_compiled[0].decode_plans[0].commands
+    cmds = moe_compiled[0].decode.plan.commands
     dispatch = [c for c in cmds if c.op == "host_op"
                 and str(c.payload.get("node", "")).startswith("moe_dispatch")]
     assert len(dispatch) == 4  # 4 层各一个
@@ -204,13 +194,12 @@ def test_decode_and_prefill_dispatch_read_the_selected_mask(moe_compiled) -> Non
     """decode 与 prefill 图的 dispatch 都绑定到 top-k 选中掩码。"""
     compiled, _ = moe_compiled
     _assert_dispatch_reads_selected_mask(
-        compiled.decode_gm, compiled.decode_plans[0])
+        compiled.decode_gm, compiled.decode.plan)
     _assert_dispatch_reads_selected_mask(
-        compiled.prefill_gm,
-        compiled.prefill_plans[compiled.prefill_seq_len][0])
+        compiled.prefill_gm, compiled.prefill.plan)
 
 
-def _decode_three_tokens(compiled, *, moe_dispatch=None):
+def _decode_three_tokens(compiled):
     """装权重跑 3 步贪心 decode，返回 (token 列表, backend)。"""
     import numpy as np
     import torch
@@ -221,8 +210,7 @@ def _decode_three_tokens(compiled, *, moe_dispatch=None):
     from runtime.kernels import register_all
 
     backend = NumpyBackend(NumpyBackendConfig(
-        num_dpus=4, mram_bytes_per_dpu=1 << 28,
-        moe_dispatch=moe_dispatch))
+        num_dpus=4, mram_bytes_per_dpu=1 << 28))
     register_all(backend)
     load_weights(compiled, backend)
     got = run_decode_loop(
@@ -254,17 +242,6 @@ def test_dispatch_skips_and_matches_hf(moe_compiled) -> None:
     assert backend.gate_skips, "dispatch 应写入跳过集"
     for (lane, dispatch_id), skips in backend.gate_skips.items():
         assert len(skips) == 6, f"lane={lane} dispatch={dispatch_id}: {sorted(skips)}"
-
-
-def test_dispatch_disabled_matches_enabled(moe_compiled) -> None:
-    """关闭动态分派（退回稠密模拟）与开启时生成一致——跳过是纯运行期行为。
-
-    两种语义跑的是同一份已编译计划：计划始终携带 gate 标签，后端配置决定
-    是否执行跳过，A/B 才能只差一个变量。
-    """
-    enabled, _ = _decode_three_tokens(moe_compiled[0])
-    disabled, _ = _decode_three_tokens(moe_compiled[0], moe_dispatch=False)
-    assert enabled == disabled
 
 
 def test_dispatch_two_requests_match_single_runs(moe_compiled) -> None:
@@ -382,7 +359,7 @@ def _tiny_tiled_moe(tmp_path_factory):
     return model, path
 
 
-def _compile_tiled(loaded, wram=128, moe_execution="dynamic_dispatch"):
+def _compile_tiled(loaded, wram=128):
     from contracts.op_contract import PIMHardwareConfig
     from memory.mem_planner import HwBudget
     from runtime.compile import compile_llama2
@@ -393,8 +370,7 @@ def _compile_tiled(loaded, wram=128, moe_execution="dynamic_dispatch"):
         hardware=PIMHardwareConfig(
             num_dpus=2, num_tasklets=4, mram_bytes_per_dpu=1 << 24,
             wram_bytes_per_dpu=wram, dma_align=64),
-        num_request_slots=1, num_parallel_slots=1, graph_tiling=True,
-        moe_execution=moe_execution)  # 分块×exact 不支持，本族默认测 dynamic
+        num_request_slots=1, num_parallel_slots=1, graph_tiling=True)
 
 
 def ARCHITECTURES_loaded_strategy(loaded):
@@ -408,145 +384,17 @@ def _loaded_tiny_tiled(tmp_path_factory):
     return model, ARCHITECTURES["qwen3_moe"].load(str(path))
 
 
-@pytest.fixture(scope="module")
-def tiled_moe(tmp_path_factory):
-    """分块后的 MoE 编译结果与未静态化的 HF 参考模型。"""
-    model, loaded = _loaded_tiny_tiled(tmp_path_factory)
-    return model, loaded, _compile_tiled(loaded)
+def test_tiled_moe_rejected_at_compile(tmp_path_factory) -> None:
+    """tiled×exact 在编译入口指名拒绝，不是下游图分析的误导错。
 
-
-@pytest.mark.parametrize("moe_execution", ["exact_dispatch", None])
-def test_tiled_exact_dispatch_rejected_at_compile(
-        tmp_path_factory, monkeypatch, moe_execution) -> None:
-    """tiled×exact 在编译入口指名拒绝并给逃生口，不是下游图分析的误导错。
-
-    分块会把 router linear 拆碎，exact 的图分析只能报「找不到 router」；
-    缺省语义（现为 exact）同样要被拦在组合校验处。
+    分块会把 router linear 拆碎，exact 的图分析只能报「找不到 router」。
+    执行语义只剩 exact，缺省同样要被拦在组合校验处。
     """
-    monkeypatch.delenv("PIM_MOE_DISPATCH", raising=False)
     _, loaded = _loaded_tiny_tiled(tmp_path_factory)
-    with pytest.raises(ValueError, match="exact_dispatch.*graph_tiling"):
-        _compile_tiled(loaded, moe_execution=moe_execution)
+    with pytest.raises(ValueError, match="graph_tiling"):
+        _compile_tiled(loaded)
 
 
-def test_tiled_expert_subgraph_is_recognized_and_gated(tiled_moe) -> None:
-    """分块插入 slice/to_copy/cat 后，整条专家子图仍被识别并打上 gate。"""
-    import torch
-
-    from runtime.exec_plan_gen import _expert_provenance, _expert_tag_of
-
-    _, _, compiled = tiled_moe
-    nodes = list(compiled.decode_gm.graph.nodes)
-    provenance = _expert_provenance(nodes)
-    expert_linears = {
-        node.name for node in nodes
-        if node.target is torch.ops.aten.linear.default
-        and _expert_tag_of(provenance, node) is not None
-    }
-    # 2 层 × 2 专家 × 3 个 linear 被分块拆成更多子块。
-    assert len(expert_linears) > 2 * 2 * 3, (
-        f"分块后只识别出 {len(expert_linears)} 个专家 linear；"
-        "分块插入的 slice/to_copy 没有被穿透")
-
-    commands = compiled.decode_plans[0].commands
-    tagged_linears = {
-        cmd.payload["node"] for cmd in commands
-        if cmd.op == "launch" and "linear" in str(cmd.payload.get("kernel"))
-        and "expert" in cmd.payload
-    }
-    assert expert_linears <= tagged_linears, (
-        f"这些专家 linear 没有 gate：{sorted(expert_linears - tagged_linears)[:5]}")
-
-    # 分支内的非 linear 命令（视图/逐元素/通信）也在标签覆盖范围内。
-    tagged_nonlinear = {
-        str(cmd.payload.get("kernel", cmd.op)) for cmd in commands
-        if cmd.op == "launch" and "expert" in cmd.payload
-        and "linear" not in str(cmd.payload.get("kernel"))
-    }
-    assert tagged_nonlinear, "只有 linear 被打标，专家子图没有整条门控"
-    gated_comm = [cmd for cmd in commands
-                  if cmd.op != "launch" and "gate" in cmd.payload]
-    assert any(cmd.op in ("host_reduce", "host_concat", "dpu_slice")
-               for cmd in gated_comm), "专家通信命令没有 gate"
-
-
-def test_tiled_dispatch_tokens_match_hf(tiled_moe) -> None:
-    """强制分块下动态分派仍与 HF 原始稀疏前向逐 token 一致。"""
-    import numpy as np
-    import torch
-
-    from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
-    from runtime.compile import causal_mask_of, load_weights
-    from runtime.executor import run_decode_loop
-    from runtime.kernels import register_all
-
-    model, _, compiled = tiled_moe
-    backend = NumpyBackend(NumpyBackendConfig(
-        num_dpus=2, mram_bytes_per_dpu=1 << 24))
-    register_all(backend)
-    load_weights(compiled, backend)
-    prompt = torch.tensor([1, 2])
-    got = run_decode_loop(
-        compiled, backend, prompt_ids=prompt, max_new_tokens=2, eos_id=-1,
-        sample_fn=lambda logits: int(np.argmax(logits)),
-        causal_mask_of=causal_mask_of)
-    ref = model.generate(prompt.unsqueeze(0), max_new_tokens=2, do_sample=False)
-    assert got == ref[0][len(prompt):].tolist()
-    assert backend.gate_skips
-    # prefill 两个 token 可能命中全部专家；decode 每层应恰好跳过 1 个。
-    assert any(len(skips) == 1 for skips in backend.gate_skips.values()), (
-        f"没有任何一层在 decode 跳过 1 个专家："
-        f"{ {k: sorted(v) for k, v in backend.gate_skips.items()} }")
-    assert all(len(skips) <= 1 for skips in backend.gate_skips.values())
-    # 强制分块下同样要逐层生效：每层的 dispatch 都得挂上本层命令。
-    dispatch, gated = _gate_assignments(compiled.decode_plans[0].commands)
-    assert {layer for _, layer in gated} == set(range(2)), (
-        f"分块后只有部分层被门控：{sorted({layer for _, layer in gated})}")
-
-
-def test_tiled_dispatch_skips_expert_communication(
-        tmp_path_factory, monkeypatch) -> None:
-    """未命中专家的归约/收集命令真的不执行：通信次数随分派下降。"""
-    import numpy as np
-    import torch
-
-    import runtime.exec_plan_gen as epg
-    from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
-    from runtime.compile import causal_mask_of, load_weights
-    from runtime.executor import run_decode_loop
-    from runtime.kernels import register_all
-
-    model, loaded = _loaded_tiny_tiled(tmp_path_factory)
-    prompt = torch.tensor([1, 2])
-
-    counts = {"all_reduce": 0}
-    original = epg._REDISTRIBUTE_FN["all_reduce"]
-
-    def counted(entry, engine, rows=None):
-        counts["all_reduce"] += 1
-        return original(entry, engine, rows=rows)
-
-    # 计数函数要在编译前装上：计划构建时就把归约原语闭包进命令。
-    with monkeypatch.context() as patch:
-        patch.setitem(epg._REDISTRIBUTE_FN, "all_reduce", counted)
-        compiled = _compile_tiled(loaded)
-
-    def run(dispatch: bool) -> int:
-        counts["all_reduce"] = 0
-        backend = NumpyBackend(NumpyBackendConfig(
-            num_dpus=2, mram_bytes_per_dpu=1 << 24, moe_dispatch=dispatch))
-        register_all(backend)
-        load_weights(compiled, backend)
-        run_decode_loop(
-            compiled, backend, prompt_ids=prompt, max_new_tokens=2, eos_id=-1,
-            sample_fn=lambda logits: int(np.argmax(logits)),
-            causal_mask_of=causal_mask_of)
-        return counts["all_reduce"]
-
-    on = run(True)
-    off = run(False)
-    assert off > 0, "没有可比较的专家归约，用例失去意义"
-    assert on < off, f"开启动态分派后通信次数没有下降：on={on}, off={off}"
 
 
 def test_gate_skipped_host_command_returns_zero() -> None:
@@ -606,46 +454,13 @@ def test_gate_skipped_host_gather_does_not_transfer() -> None:
     assert np.all(hit == 1)
 
 
-def test_benchmark_harness_flips_modes_on_one_backend(moe_compiled) -> None:
-    """基准入口的计时口径：同一份计划与后端，只切换运行期分派开关。
 
-    `scripts/bench_moe_dispatch.py` 先预填计时再取中位数；这里验证它的
-    执行循环真的能在同一个后端上跑两种语义，且 token 一致、动态模式确实
-    写入了跳过集。
-    """
-    from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
-    from runtime.compile import load_weights
-    from runtime.kernels import register_all
-    from scripts.bench_moe_dispatch import _hit_expert_counts, _run_steps
-
-    compiled, _ = moe_compiled
-    backend = NumpyBackend(NumpyBackendConfig(
-        num_dpus=4, mram_bytes_per_dpu=1 << 28, moe_dispatch=False))
-    register_all(backend)
-    load_weights(compiled, backend)
-
-    dense_tokens, _, _ = _run_steps(compiled, backend, [1, 2, 3, 4], 2)
-    backend.config.moe_dispatch = True
-    backend.moe_dispatch = True
-    dynamic_tokens, _, _ = _run_steps(compiled, backend, [1, 2, 3, 4], 2)
-
-    assert dense_tokens == dynamic_tokens
-    assert backend.gate_skips, "动态模式下应写入跳过集"
-    assert _hit_expert_counts(backend), "命中专家数应可报告"
-    from scripts.bench_moe_dispatch import _dispatch_coverage
-    coverage = _dispatch_coverage(backend)
-    assert coverage, "逐层命令覆盖应可报告"
-    assert all(v["submitted"] > 0 and v["skipped"] > 0
-               for v in coverage.values()), (
-        f"有 dispatch 没拦下或没放行命令，逐层覆盖不成立：{coverage}")
-
-
-def test_dispatch_skips_expert_subgraph_commands_ratio(tiled_moe) -> None:
+def test_dispatch_skips_expert_subgraph_commands_ratio(moe_compiled) -> None:
     """剔除装载/编译后，未命中专家的整条子图命令按比例不执行。
 
     这是执行期加速的确定性口径：命令总数与跳过集合都来自同一份计划，
     不受计时噪声影响；decode 每层跳掉一部分专家，gated 命令的跳过比例
-    应与 top-k/E 同量级。
+    应与 (E-top_k)/E 同量级。
     """
     import numpy as np
     import torch
@@ -655,18 +470,19 @@ def test_dispatch_skips_expert_subgraph_commands_ratio(tiled_moe) -> None:
     from runtime.executor import run_decode_loop
     from runtime.kernels import register_all
 
-    _, _, compiled = tiled_moe
+    compiled, _ = moe_compiled
     backend = NumpyBackend(NumpyBackendConfig(
-        num_dpus=2, mram_bytes_per_dpu=1 << 24))
+        num_dpus=4, mram_bytes_per_dpu=1 << 28,
+        num_parallel_slots=compiled.num_parallel_slots))
     register_all(backend)
     load_weights(compiled, backend)
     run_decode_loop(
-        compiled, backend, prompt_ids=torch.tensor([1, 2]),
-        max_new_tokens=2, eos_id=-1,
+        compiled, backend, prompt_ids=torch.tensor([1, 2, 3, 4]),
+        max_new_tokens=3, eos_id=-1,
         sample_fn=lambda logits: int(np.argmax(logits)),
         causal_mask_of=causal_mask_of)
 
-    commands = compiled.decode_plans[0].commands
+    commands = compiled.decode.plan.commands
     gated = [cmd for cmd in commands if "expert" in cmd.payload]
     assert gated, "计划里没有专家子图命令"
     skip_by_gate: dict = {}
@@ -676,11 +492,11 @@ def test_dispatch_skips_expert_subgraph_commands_ratio(tiled_moe) -> None:
         1 for cmd in gated
         if cmd.payload["expert"] not in skip_by_gate.get(cmd.payload["gate"], ()))
     skipped = len(gated) - executed
-    # 2 专家 top-1、2 层：decode 每层恰好跳 1 个专家，整片子图命令
-    # 应有一半左右不执行；prefill 可能命中全部专家，所以不用精确值。
+    # 8 专家 top-2：decode 每层恰好命中 2 个、跳过 6 个；prefill 的 4 个
+    # token 命中的专家并集大、跳过少，会稀释整体比例，所以只锁量级。
     assert 0 < skipped < len(gated), (
         f"gated 命令 {len(gated)} 条，跳过 {skipped} 条")
-    assert 0.2 < skipped / len(gated) < 0.8, (
+    assert 0.4 < skipped / len(gated) < 0.9, (
         f"跳过比例 {skipped / len(gated):.2f} 不在预期量级")
 
 
@@ -717,8 +533,8 @@ def test_every_layer_gates_its_own_experts(moe_compiled) -> None:
 
     compiled = moe_compiled[0]
     for gm, plan in (
-            (compiled.decode_gm, compiled.decode_plans[0]),
-            (compiled.prefill_gm, compiled.prefill_plans[compiled.prefill_seq_len][0])):
+            (compiled.decode_gm, compiled.decode.plan),
+            (compiled.prefill_gm, compiled.prefill.plan)):
         nodes = {node.name: node for node in gm.graph.nodes}
         provenance = _expert_provenance(list(nodes.values()))
         dispatch, gated = _gate_assignments(plan.commands)
@@ -728,6 +544,8 @@ def test_every_layer_gates_its_own_experts(moe_compiled) -> None:
         per_layer: dict[int, int] = {}
         for cmd, layer in gated:
             if cmd.op == "launch":
+                if cmd.payload["node"] not in nodes:
+                    continue  # 行级命令（gather/scatter）无图节点可查
                 tag = _expert_tag_of(provenance, nodes[cmd.payload["node"]])
                 assert tag is not None, (
                     f"命令 {cmd.id}（{cmd.payload.get('node')}）带 gate 却没有"
@@ -745,44 +563,6 @@ def test_every_layer_gates_its_own_experts(moe_compiled) -> None:
             assert count >= 8 * 7, (
                 f"第 {layer} 层只有 {count} 条命令被门控，专家子图没有整条覆盖")
 
-
-def test_moe_tail_is_host_shared_work(moe_compiled) -> None:
-    """选择/加权累加是主机共享工作，设备侧只剩可门控的专家子图。
-
-    PIM 原语集没有逐元素 select（FlagTree 只有 eltwise 的加减乘除与加性
-    mask），把 `where` 留在设备上等于借一个语义不同的原语，还把这段设备工作
-    排除在 pimir 覆盖之外。计划里选择与随后融合的加权累加必须一起落在主机、
-    不挂 gate；设备侧的专家计算与视图则整条带 gate。
-    """
-    import torch
-
-    from runtime.exec_plan_gen import _expert_provenance, _expert_tag_of
-
-    compiled = moe_compiled[0]
-    nodes = {node.name: node for node in compiled.decode_gm.graph.nodes}
-    commands = compiled.decode_plans[0].commands
-    by_node = {cmd.payload.get("node"): cmd for cmd in commands}
-
-    selects = [node for node in nodes.values()
-               if node.target in (torch.ops.aten.ne.Scalar,
-                                  torch.ops.aten.where.ScalarOther)]
-    assert selects, "静态 MoE 前向应有路由掩码与选择节点"
-    for node in selects:
-        cmd = by_node.get(node.name)
-        assert cmd is not None and cmd.op == "host_op", (
-            f"选择节点 {node.name} 落在了设备上：没有对应原语")
-        assert "gate" not in cmd.payload, (
-            f"选择节点 {node.name} 被门控：它和加权累加在同一段主机闭包里")
-
-    provenance = _expert_provenance(list(nodes.values()))
-    ungated = [
-        cmd for cmd in commands
-        if cmd.op == "launch"
-        and _expert_tag_of(provenance, nodes[cmd.payload["node"]]) is not None
-        and "gate" not in cmd.payload
-    ]
-    assert not ungated, (
-        f"这些专家子图命令没有 gate：{[c.payload['node'] for c in ungated[:5]]}")
 
 
 @pytest.fixture(scope="module")
@@ -815,8 +595,7 @@ def moe_pp_compiled(tmp_path_factory):
         wram_bytes_per_dpu=65536, dma_align=64)
     compiled = compile_llama2(
         loaded, strategy, prefill_seq_len=4, max_seq=16,
-        hw=hw, hardware=hardware, num_request_slots=1, num_parallel_slots=1,
-        moe_execution="dynamic_dispatch")
+        hw=hw, hardware=hardware, num_request_slots=1, num_parallel_slots=1)
     return compiled, strategy
 
 
@@ -828,13 +607,15 @@ def test_pp_stages_each_gate_their_own_layers(moe_pp_compiled) -> None:
     assert strategy.num_stages == 2
     nodes = {node.name: node for node in compiled.decode_gm.graph.nodes}
     provenance = _expert_provenance(list(nodes.values()))
-    commands = compiled.decode_plans[0].commands
+    commands = compiled.decode.plan.commands
     dispatch, gated = _gate_assignments(commands)
     gated_layers = {layer for _, layer in gated}
     # 层 0/1 在 stage0（dpu0），层 2/3 在 stage1（dpu1）；四层都要有命令。
     assert gated_layers == {0, 1, 2, 3}, f"缺门控的层：{gated_layers}"
     for cmd, layer in gated:
         if cmd.op == "launch":
+            if cmd.payload["node"] not in nodes:
+                continue  # 行级命令（gather/scatter）无图节点可查
             tag = _expert_tag_of(provenance, nodes[cmd.payload["node"]])
             assert tag is not None and tag == (layer, cmd.payload["expert"])
         expected_dpu = 0 if layer < 2 else 1
@@ -867,18 +648,14 @@ def test_backend_records_per_dispatch_execution(moe_compiled) -> None:
             f"dispatch {dispatch_id} 没有拦下任何命令：gate 没有生效")
 
 
-@pytest.mark.parametrize(
-    "moe_execution", ["dense_sim", "dynamic_dispatch", "exact_dispatch"])
 def test_plan_and_genesim_ir_agree_on_moe_roles(
-        moe_compiled, moe_exact_compiled, tmp_path, moe_execution) -> None:
+        moe_compiled, tmp_path) -> None:
     """跨仓对拍：FX 计划的落点/门控与 GeneSim IR 的成本角色逐项一致。
 
-    IR 声明为 `expert_work` 的 (层, 专家) 组合必须整条带 gate；IR 声明为
-    host `shared_reduce` 的选择/加权累加必须落在主机侧。dense_sim 与
-    dynamic_dispatch 编译出同一份带 gate 的计划（跳过是运行期行为），共用
-    一份计划对拍；exact_dispatch 的专家工作对应行级 gather/scatter 命令，
-    where 主机闭包退役、每层只剩一条 acc 归约在主机收口。只对总时延或
-    「trace 全是 pimir」下结论看不出这类落点错配。
+    IR 声明为 `expert_work` 的 (层, 专家) 组合必须整条带 gate；exact_dispatch
+    的专家工作对应行级 gather/scatter 命令，where 主机闭包退役、每层只剩
+    一条 acc 归约在主机收口。只对总时延或「trace 全是 pimir」下结论看不出
+    这类落点错配。
     """
     import sys
 
@@ -895,13 +672,10 @@ def test_plan_and_genesim_ir_agree_on_moe_roles(
         sys.path.append(str(src))
     from ir.model_ir import build_from_hf_config
 
-    compiled, loaded = (moe_exact_compiled if moe_execution == "exact_dispatch"
-                        else moe_compiled)
+    compiled, loaded = moe_compiled
     config_path = tmp_path / "config.json"
     loaded.config.to_json_file(str(config_path))
-    ir = build_from_hf_config(
-        str(config_path), execution_dtype="float16",
-        moe_execution=moe_execution)
+    ir = build_from_hf_config(str(config_path), execution_dtype="float16")
 
     ir_work = {
         (layer, int(op.expert_id))
@@ -918,7 +692,7 @@ def test_plan_and_genesim_ir_agree_on_moe_roles(
 
     nodes = {node.name: node for node in compiled.decode_gm.graph.nodes}
     provenance = _expert_provenance(list(nodes.values()))
-    commands = compiled.decode_plans[0].commands
+    commands = compiled.decode.plan.commands
     # 行级命令（moe:gather/moe:scatter）不在 FX 图里，(层, 专家) 直接取
     # payload；图内命令仍走 provenance。两种来源汇成同一个门控集合。
     _, gated = _gate_assignments(commands)
@@ -935,33 +709,24 @@ def test_plan_and_genesim_ir_agree_on_moe_roles(
         f"计划多 {sorted(plan_gated - ir_work)[:5]}，"
         f"IR 多 {sorted(ir_work - plan_gated)[:5]}")
 
-    if moe_execution == "exact_dispatch":
-        # 尾链退役：where 主机闭包不再发射；每层一条 acc 归约落在主机。
-        host_nodes = {cmd.payload.get("node") for cmd in commands
-                      if cmd.op == "host_op"}
-        wheres = {n.name for n in nodes.values()
-                  if n.target == torch.ops.aten.where.ScalarOther}
-        assert wheres and not (wheres & host_nodes), (
-            "exact 计划不应发射 where 主机闭包")
-        reduces = [cmd for cmd in commands
-                   if str(cmd.payload.get("node", "")).startswith("moe:reduce:")]
-        assert len(reduces) == int(ir.num_layers), (
-            "exact 计划应每层一条 acc 归约")
-        assert all(cmd.op == "host_reduce" and cmd.dpu_id is None
-                   for cmd in reduces), "acc 归约必须是主机命令"
-        # 专家工作逐 (层, 专家) 落到行级 gather/scatter 命令上。
-        for kernel in (GATHER_ROWS_KERNEL, SCATTER_ADD_KERNEL):
-            rows = {(layer, cmd.payload["expert"]) for cmd, layer in gated
-                    if cmd.payload.get("kernel") == kernel}
-            assert rows == ir_work, (
-                f"{kernel} 的 (层, 专家) 与 IR 的 expert_work 不一致："
-                f"命令多 {sorted(rows - ir_work)[:5]}，"
-                f"IR 多 {sorted(ir_work - rows)[:5]}")
-    else:
-        selects = [node for node in nodes.values()
-                   if node.target in (torch.ops.aten.ne.Scalar,
-                                      torch.ops.aten.where.ScalarOther)]
-        host_nodes = {cmd.payload.get("node") for cmd in commands
-                      if cmd.op == "host_op"}
-        assert selects and {node.name for node in selects} <= host_nodes, (
-            "IR 把选择/加权累加记为 host，计划里这些节点却不是主机命令")
+    # 尾链退役：where 主机闭包不再发射；每层一条 acc 归约落在主机。
+    host_nodes = {cmd.payload.get("node") for cmd in commands
+                  if cmd.op == "host_op"}
+    wheres = {n.name for n in nodes.values()
+              if n.target == torch.ops.aten.where.ScalarOther}
+    assert wheres and not (wheres & host_nodes), (
+        "exact 计划不应发射 where 主机闭包")
+    reduces = [cmd for cmd in commands
+               if str(cmd.payload.get("node", "")).startswith("moe:reduce:")]
+    assert len(reduces) == int(ir.num_layers), (
+        "exact 计划应每层一条 acc 归约")
+    assert all(cmd.op == "host_reduce" and cmd.dpu_id is None
+               for cmd in reduces), "acc 归约必须是主机命令"
+    # 专家工作逐 (层, 专家) 落到行级 gather/scatter 命令上。
+    for kernel in (GATHER_ROWS_KERNEL, SCATTER_ADD_KERNEL):
+        rows = {(layer, cmd.payload["expert"]) for cmd, layer in gated
+                if cmd.payload.get("kernel") == kernel}
+        assert rows == ir_work, (
+            f"{kernel} 的 (层, 专家) 与 IR 的 expert_work 不一致："
+            f"命令多 {sorted(rows - ir_work)[:5]}，"
+            f"IR 多 {sorted(ir_work - rows)[:5]}")

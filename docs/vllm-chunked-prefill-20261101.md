@@ -1,5 +1,7 @@
 # 分块 prefill（2026-11-01）
 
+> **2026-11-24 状态更新**：`PIM_DYN_SHAPE` / `PIM_RUNTIME_MODE` / `PIM_MOE_DISPATCH` 三个回退开关已删除，动态图编译与 MoE exact_dispatch 是唯一路径；本文中静态基线对照、多模式语义与开关用法为历史记录，现行口径见 `docs/switch-removal-20261124.md`。
+
 ## 改了什么
 
 此前 worker 要求一步调度完整个 prompt：`scheduled != len(prompt)` 直接抛

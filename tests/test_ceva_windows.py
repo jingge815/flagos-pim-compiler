@@ -97,23 +97,21 @@ def _write_mini_graph(bundle: Path) -> Path:
 # ---- exact 防线 ----
 
 
-def test_exact_dispatch_rejected_at_boundary() -> None:
-    """exact_dispatch 直接抛错并引用 M0 结论；dense/dynamic/未指定都放行。"""
+def test_moe_execution_rejected_at_boundary() -> None:
+    """MoE 执行语义（非空）直接抛错并引用 M0 结论；dense（空/None）放行。"""
     from gml_bridge.ceva import require_supported_moe_execution
 
     with pytest.raises(ValueError, match="docs/m0-ceva-probe-20261118.md"):
         require_supported_moe_execution("exact_dispatch")
-    with pytest.raises(ValueError, match="dense_sim / dynamic_dispatch"):
-        require_supported_moe_execution("exact_dispatch")
-    for allowed in (None, "dense_sim", "dynamic_dispatch"):
+    for allowed in (None, ""):
         require_supported_moe_execution(allowed)
 
 
-def test_bundle_rejects_exact_before_any_work(tmp_path) -> None:
-    """export_ceva_bundle 把 exact 拦在第一句：不碰模型、不落任何文件。"""
+def test_bundle_rejects_moe_before_any_work(tmp_path) -> None:
+    """export_ceva_bundle 把 MoE 拦在第一句：不碰模型、不落任何文件。"""
     from gml_bridge.ceva import export_ceva_bundle
 
-    with pytest.raises(ValueError, match="exact_dispatch"):
+    with pytest.raises(ValueError, match="MoE"):
         export_ceva_bundle(None, tmp_path / "ref", tmp_path / "out", [],
                            moe_execution="exact_dispatch")
     assert not (tmp_path / "out").exists()
@@ -218,9 +216,8 @@ def test_bundle_records_windows(tmp_path, monkeypatch) -> None:
     manifest_path = ceva.export_ceva_bundle(
         model, reference, out, [("decode", 0)],
         use_opcompiler=False, calibration=LlamaCalibration(kv=[(0.1, 0.2)]),
-        moe_execution="dynamic_dispatch", window_pool=2, log=lambda *_: None)
+        window_pool=2, log=lambda *_: None)
     manifest = json.loads(manifest_path.read_text())
-    assert manifest["moe_execution"] == "dynamic_dispatch"
     entry = manifest["graphs"][0]
     windows = entry["windows"]
     assert (windows["pool"], windows["act_stride"], windows["bt_stride"]) == (2, 16384, 0)
@@ -244,39 +241,38 @@ def _write_mini_graph_spec(spec, out_dir) -> dict:
     return {"stage": spec.stage, "layer_id": spec.layer_id, "files": files}
 
 
-def test_cli_window_and_moe_flags() -> None:
-    """--moe-execution/--window-pool 可解析，默认不派生；只用于 CEVA 模式。"""
+def test_cli_window_flag() -> None:
+    """--window-pool 可解析，默认 1；只用于 CEVA 模式。"""
     from scripts.export_gml import build_parser
 
-    args = build_parser().parse_args(
-        ["--ceva-reference", "/r", "--moe-execution", "dynamic_dispatch",
-         "--window-pool", "3"])
-    assert (args.moe_execution, args.window_pool) == ("dynamic_dispatch", 3)
+    args = build_parser().parse_args(["--ceva-reference", "/r", "--window-pool", "3"])
+    assert args.window_pool == 3
     defaults = build_parser().parse_args([])
-    assert defaults.moe_execution is None and defaults.window_pool == 1
+    assert defaults.window_pool == 1
 
 
-def test_cli_rejects_moe_flags_without_ceva(monkeypatch, capsys) -> None:
-    """非 CEVA 模式给 --moe-execution 直接报参数错误，不静默接受。"""
+def test_cli_rejects_window_flag_without_ceva(monkeypatch, capsys) -> None:
+    """非 CEVA 模式给 --window-pool 直接报参数错误，不静默接受。"""
     from scripts import export_gml
 
-    monkeypatch.setattr(sys, "argv",
-                        ["export_gml.py", "--moe-execution", "dense_sim"])
+    monkeypatch.setattr(sys, "argv", ["export_gml.py", "--window-pool", "2"])
     with pytest.raises(SystemExit) as exc:
         export_gml.main()
     assert exc.value.code == 2 and "--ceva-reference" in capsys.readouterr().err
 
 
-def test_cli_ceva_exact_fails_before_model_load(monkeypatch) -> None:
-    """CEVA 模式 + exact_dispatch 在加载模型前就抛 M0 结论，不白载权重。"""
+def test_cli_ceva_moe_fails_before_calibration(monkeypatch) -> None:
+    """CEVA 模式加载 MoE 模型后立即被边界防线拒绝（resolve 出非空语义）。"""
+    import types
+
     from scripts import export_gml
 
-    def boom(*a, **k):
-        raise AssertionError("不应加载模型")
-
-    monkeypatch.setattr(export_gml, "_load_model", boom)
+    model = types.SimpleNamespace()
+    model.config = types.SimpleNamespace(
+        model_type="qwen3_moe", num_experts=2, num_experts_per_tok=1)
+    monkeypatch.setattr(export_gml, "_load_model", lambda *a, **k: model)
     monkeypatch.setattr(
         sys, "argv", ["export_gml.py", "--ceva-reference", "/r",
-                      "--use-opcompiler", "--moe-execution", "exact_dispatch"])
+                      "--use-opcompiler"])
     with pytest.raises(ValueError, match="docs/m0-ceva-probe-20261118.md"):
         export_gml.main()

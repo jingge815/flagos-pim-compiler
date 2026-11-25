@@ -1,5 +1,7 @@
 # M4a GeneSim 接线：exact_dispatch 进仿真链路（2026-11-18）
 
+> **2026-11-24 状态更新**：`PIM_DYN_SHAPE` / `PIM_RUNTIME_MODE` / `PIM_MOE_DISPATCH` 三个回退开关已删除，动态图编译与 MoE exact_dispatch 是唯一路径；本文中静态基线对照、多模式语义与开关用法为历史记录，现行口径见 `docs/switch-removal-20261124.md`。
+
 ## 做了什么
 
 两仓枚举锁步加 `exact_dispatch`，GeneSim 的 MoE 计费从「命中集×T 包络」

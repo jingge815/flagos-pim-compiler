@@ -25,7 +25,6 @@ from graph.strategy import ShardStrategy
 from memory.kv_layout import KVRegionSpec, kv_specs_from_strategy
 from memory.mem_planner import (
     DPUPlan, HwBudget, fit_activation_windows, fit_pool_slots, plan_dpu)
-from runtime.binding import bind_plan
 from runtime.exec_plan_gen import (
     CompiledPlan, build_execution_plan, is_moe_config,
     resolve_moe_execution)
@@ -54,17 +53,9 @@ class CompiledModel:
     num_parallel_slots: int = 1            # 同一步并发执行的请求窗口数。
     act_stride: int = 0                    # 相邻激活窗口的统一步长。
     block_table_bytes: int = 0             # 单份块表窗口的字节数。
-    prefill_seq_lens: tuple[int, ...] = ()        # 可用的 prefill 桶（升序）。
-    prefill_plans: dict[int, list] | None = None  # 桶长 → 各窗口的 prefill 计划。
-    prefill_cmd_ids: dict[int, int] | None = None  # 桶长 → 输出命令编号。
-    decode_plans: list | None = None
-    # MoE 执行语义：dense_sim / dynamic_dispatch；非 MoE 模型为空串。
-    # 执行后端未显式配置时按它决定是否执行动态分派。
+    # MoE 执行语义：MoE 模型为 "exact_dispatch"，非 MoE 模型为空串。
     moe_execution: str = ""
-    # 动态图路径：static 走现有静态蓝图；dynamic 编译单张符号 T 图，窗口
-    # 计划运行期按模板物化（runtime/materialize.py）。
-    compile_mode: str = "static"
-    # 动态路径的窗口 0 模板：静态路径为 None，执行器退回上面的窗口表。
+    # 窗口 0 模板：执行器按它运行期物化各窗口（runtime/materialize.py）。
     prefill_window_template: WindowTemplate | None = None
     decode_window_template: WindowTemplate | None = None
 
@@ -362,16 +353,6 @@ def peak_kernel_mram_bytes(nodes, *, hardware: PIMHardwareConfig,
     return peak
 
 
-DEFAULT_PREFILL_BUCKETS = (128, 512, 2048)
-
-
-def default_prefill_buckets(max_len: int) -> tuple[int, ...]:
-    """默认按 128/512/2048 分桶，末项恒为 `max_len`；超过它的桶丢弃。"""
-    return tuple(sorted(
-        {bucket for bucket in DEFAULT_PREFILL_BUCKETS if bucket < max_len}
-        | {max_len}))
-
-
 def graph_tiling_enabled(cfg, tile: bool | None) -> bool:
     """图级分块开关：显式参数 > `PIM_DISABLE_TILE` > 按架构的默认值。
 
@@ -403,41 +384,27 @@ def compile_llama2(
     kv_pool_slots: int | None = None,
     num_parallel_slots: int | None = None,
     block_table_slots: int | None = None,
-    prefill_seq_lens: tuple[int, ...] = (),
     graph_tiling: bool | None = None,
     moe_execution: str | None = None,
-    dynamic: bool = False,
     act_pool_slots: int | None = None,
 ) -> CompiledModel:
-    """编译 Llama 的 decode 图与一组按长度分桶的 prefill 图。
+    """编译 decode 图与单张符号 T 的 prefill 图（动态图，运行期绑定实际长度）。
 
-    `prefill_seq_len` 是最长桶，始终参与编译；`prefill_seq_lens` 是额外桶。
-    各桶共享权重区与 KV 区（`kv_base` 一致），激活区按最长桶规划出统一步长
-    `act_stride`，短桶只用到窗口的前一段，不额外占内存。
-    `num_request_slots` 只做 host 侧并发上限记账；设备侧有
-    `num_parallel_slots` 份激活窗口与块表窗口，供同一步的多个请求并行使用，
-    物理槽池仍是全局一份（`kv_pool_slots`）。
-    `num_parallel_slots` 为空时取 `min(2, num_request_slots)`，放不下时自动减到 1；
-    `block_table_slots` 为空时等于它。`kv_pool_slots` 为空时按 MRAM 剩余空间
-    自动定容（上限是 `num_request_slots` 个满长请求的块数再加一块）。
+    `prefill_seq_len` 是编译包络 T_max，运行期把实际长度绑进形状
+    （runtime/shape_bind.py）。
+    `num_request_slots` 只做 host 侧并发上限记账；设备侧激活区与块表按窗口
+    池深规划（`act_pool_slots`，默认 8，`PIM_ACT_POOL_SLOTS` 可覆盖，MRAM
+    放不下自动收缩），编译产物只留窗口 0 模板，其余窗口运行期物化
+    （runtime/materialize.py）；并发宽度默认 min(4, 池深, num_request_slots)。
+    物理槽池仍是全局一份（`kv_pool_slots`），为空时按 MRAM 剩余空间自动定容
+    （上限是 `num_request_slots` 个满长请求的块数再加一块）。
     `graph_tiling` 控制图级分块：缺省按架构定（MoE 关闭，其余打开），
     显式 True/False 可覆盖；`PIM_DISABLE_TILE=1` 也走关闭。
 
-    `moe_execution` 是 MoE 的执行语义（`dense_sim` / `dynamic_dispatch` /
-    `exact_dispatch`），缺省跟随 `PIM_MOE_DISPATCH`。这一份值随
-    CompiledModel 交给放置导出与仿真配置，主链各入口不再各自读环境变量或
-    写死。
-
-    `dynamic=True` 编译单张符号 T 的 prefill 图，运行期把实际长度绑进形状
-    （runtime/shape_bind.py）。激活区与块表按窗口池深规划（`act_pool_slots`，
-    默认 8，`PIM_ACT_POOL_SLOTS` 可覆盖，MRAM 放不下自动收缩），编译产物只留
-    窗口 0 模板，其余窗口运行期物化（runtime/materialize.py）；并发宽度默认
-    min(4, 池深, num_request_slots)。静态路径不受这些参数影响，行为不变。
+    `moe_execution` 是 MoE 的执行语义，只支持 `exact_dispatch`（缺省即它，
+    非 MoE 模型必须为空）。这一份值随 CompiledModel 交给放置导出与仿真配置，
+    主链各入口不再各自读环境变量或写死。
     """
-    if dynamic and prefill_seq_lens:
-        raise ValueError(
-            "dynamic=True 只编译单张符号 T 的 prefill 图；额外的桶请留空 "
-            "prefill_seq_lens")
     cfg = model.config
     # 容量与对齐是同一份契约：HwBudget 决定三区偏移，PIMHardwareConfig 决定
     # 算子编译的 DMA 对齐，两者不一致时 sidecar 自报与真实 MLIR 会各说一套。
@@ -450,38 +417,30 @@ def compile_llama2(
     do_tiling = graph_tiling_enabled(cfg, graph_tiling)
     # 不支持组合在编译入口指名拒绝：分块会把 router linear 拆碎，exact 的
     # 图分析只能报「找不到 router」，误导排障。
-    if moe_execution == "exact_dispatch" and do_tiling:
+    if moe_execution and do_tiling:
         raise ValueError(
-            "exact_dispatch 与 graph_tiling=True 是不支持组合（分块会把 "
-            "router linear 拆碎）。请改 graph_tiling=False，或 "
-            "PIM_MOE_DISPATCH=1 回 dynamic_dispatch。")
-    seq_lens = ((prefill_seq_len,) if dynamic
-                else tuple(sorted({*prefill_seq_lens, prefill_seq_len})))
-    if seq_lens[-1] != prefill_seq_len:
-        raise ValueError(
-            f"最长的 prefill 桶 {seq_lens[-1]} 与 prefill_seq_len="
-            f"{prefill_seq_len} 不一致；把最长长度传给 prefill_seq_len")
+            "MoE（exact_dispatch）与 graph_tiling=True 是不支持组合（分块会把 "
+            "router linear 拆碎）。请改 graph_tiling=False。")
+    seq_len = prefill_seq_len
 
-    def _export_prefill(seq_len: int) -> GraphModule:
-        shapes = None
-        if dynamic:
-            from torch.export import Dim
-            t_dim = Dim("T", min=1, max=seq_len)
-            shapes = {"input_ids": {1: t_dim}, "causal_mask": {2: t_dim, 3: t_dim},
-                      "position_ids": {1: t_dim}}
+    def _export_prefill() -> GraphModule:
+        from torch.export import Dim
+        t_dim = Dim("T", min=1, max=seq_len)
+        shapes = {"input_ids": {1: t_dim}, "causal_mask": {2: t_dim, 3: t_dim},
+                  "position_ids": {1: t_dim}}
         return export_annotated_graph(
             model, seq_len,
             torch.arange(seq_len, dtype=torch.long).unsqueeze(0), dtype=dtype,
             dynamic_shapes=shapes)
 
-    prefill_gms = {seq_len: _export_prefill(seq_len) for seq_len in seq_lens}
+    prefill_gm = _export_prefill()
     decode_gm = export_annotated_graph(
         model, 1, torch.tensor([[0]], dtype=torch.long), dtype=dtype
     )
     # 切分传播看到的必须是优化后的图，否则分块拆出的子节点没有布局。
     # 没有流水并行时各层在同一组 DPU 上，各层重复的形状类算子可以合并。
     single_stage = strategy.num_stages == 1
-    for gm in [*prefill_gms.values(), decode_gm]:
+    for gm in (prefill_gm, decode_gm):
         optimize_graph(gm, wram_bytes=hardware.wram_bytes_per_dpu,
                        tp_width=strategy.tp_width, merge_shape_ops=single_stage,
                        graph_tiling=do_tiling)
@@ -489,28 +448,25 @@ def compile_llama2(
     # PP×EP：专家输出落在互不相交的 DPU，先把 MoE 累加链改标 host 再传播规格。
     if getattr(strategy, "ep_width", 1) > 1:
         from graph.spec_prop import remark_moe_aggregation_for_ep
-        for gm in [*prefill_gms.values(), decode_gm]:
+        for gm in (prefill_gm, decode_gm):
             remark_moe_aggregation_for_ep(gm)
-    prefill_edges_of = {
-        seq_len: propagate_specs(gm, strategy) for seq_len, gm in prefill_gms.items()}
+    prefill_edges = propagate_specs(prefill_gm, strategy)
     decode_edges = propagate_specs(decode_gm, strategy)
     # 融合标注要看传播出来的重分布边，所以放在 `propagate_specs` 之后。
-    for gm in [*prefill_gms.values(), decode_gm]:
+    for gm in (prefill_gm, decode_gm):
         fuse_rms_norms(gm)
 
     # 门控 silu 折进 linear，A 路编译内核按 activation 参数算。必须放在
     # 切分传播之后：部分和的 gate 投影（行切）经 silu 会直接报错，传播
     # 通过说明这里的 linear 输出都不是部分和。
-    for seq_len, gm in prefill_gms.items():
-        fuse_linear_activation(gm, prefill_edges_of[seq_len])
+    fuse_linear_activation(prefill_gm, prefill_edges)
     fuse_linear_activation(decode_gm, decode_edges)
 
     # Qwen3 显式声明 head_dim 且可以不等于 hidden/heads；未声明的架构（Llama、
     # Qwen2）才按老口径推导。
     head_dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
-    # KV 几何与序列长度无关，用最长桶的图推一次即可。
     kv_specs = kv_specs_from_strategy(
-        prefill_gms[prefill_seq_len],
+        prefill_gm,
         strategy,
         num_layers=cfg.num_hidden_layers,
         num_kv_heads=cfg.num_key_value_heads,
@@ -521,52 +477,38 @@ def compile_llama2(
         slot_tokens=kv_slot_tokens,
     )
 
-    prefill_nodes_of = {
-        seq_len: list(gm.graph.nodes) for seq_len, gm in prefill_gms.items()}
+    prefill_nodes = list(prefill_gm.graph.nodes)
     decode_nodes = list(decode_gm.graph.nodes)
-    # exact_dispatch：每张导出图各分析一次 MoE 拓扑（节点名随桶不同），
-    # 内存规划按它预留路由/紧凑/累加缓冲。
+    # exact_dispatch：每张导出图各分析一次 MoE 拓扑，内存规划按它预留
+    # 路由/紧凑/累加缓冲。
     moe_topo_prefill: dict = {}
     moe_topo_decode: dict = {}
-    if moe_execution == "exact_dispatch":
+    if moe_execution:
         from graph.moe_exact import moe_exact_topology
-        moe_topo_prefill = {
-            seq_len: moe_exact_topology(nodes)
-            for seq_len, nodes in prefill_nodes_of.items()}
+        moe_topo_prefill = moe_exact_topology(prefill_nodes)
         moe_topo_decode = moe_exact_topology(decode_nodes)
     # 内核 tile 占的是与三区同一块 MRAM，所以容量判据要把两者相加。那份占用只有
     # 算子编译器知道（它定分块），这里问它回传；工具链不在位时退回 0，判据只看
-    # 三区，与改动前逐字节等价。多桶取峰值，不是求和。
+    # 三区，与改动前逐字节等价。
     kernel_mram = peak_kernel_mram_bytes(
-        [node for nodes in prefill_nodes_of.values() for node in nodes] + decode_nodes,
-        hardware=hardware)
+        prefill_nodes + decode_nodes, hardware=hardware)
     blocks_per_request = -(-max_seq // kv_slot_tokens)
-    # 同一步最多并飞几个请求：host 请求槽仍是上限，激活窗口与它对齐。
-    parallel_slots = min(num_parallel_slots or 2, num_request_slots)
-    auto_parallel = num_parallel_slots is None
     auto_block_table = block_table_slots is None
-    # 动态路径多一层窗口池：激活区/块表按池深规划地址，运行期并发宽度另行
-    # 取值；静态路径两者同一个数，行为不变。
-    window_pool = parallel_slots
-    auto_pool = False
-    if act_pool_slots is not None and not dynamic:
-        raise ValueError("act_pool_slots 只在 dynamic=True 的动态路径生效")
-    if dynamic:
-        if act_pool_slots is not None:
-            if act_pool_slots < 1:
-                raise ValueError(f"act_pool_slots={act_pool_slots} 必须为正")
-            window_pool = act_pool_slots
-        else:
-            env_pool = os.environ.get("PIM_ACT_POOL_SLOTS")
-            window_pool = int(env_pool) if env_pool else 8
-            auto_pool = True
-        parallel_slots = min(num_parallel_slots or 4, window_pool, num_request_slots)
+    # 激活区/块表按窗口池深规划地址，运行期并发宽度另行取值。
+    if act_pool_slots is not None:
+        if act_pool_slots < 1:
+            raise ValueError(f"act_pool_slots={act_pool_slots} 必须为正")
+        window_pool = act_pool_slots
+    else:
+        env_pool = os.environ.get("PIM_ACT_POOL_SLOTS")
+        window_pool = int(env_pool) if env_pool else 8
+    auto_pool = act_pool_slots is None
+    parallel_slots = min(num_parallel_slots or 4, window_pool, num_request_slots)
     if auto_block_table:
-        block_table_slots = window_pool if dynamic else parallel_slots
-    if block_table_slots < (window_pool if dynamic else parallel_slots):
+        block_table_slots = window_pool
+    if block_table_slots < window_pool:
         raise ValueError(
-            f"block_table_slots={block_table_slots} 小于并行窗口数 "
-            f"{window_pool if dynamic else parallel_slots}")
+            f"block_table_slots={block_table_slots} 小于并行窗口数 {window_pool}")
 
     def _plan(nodes, pool_slots, bt_slots, moe_topo_p=None):
         return {
@@ -587,24 +529,16 @@ def compile_llama2(
 
     # 自动定容：先用最小槽池探一次几何，再按剩余 MRAM 收窗口数、定槽数。
     # 槽池与窗口都不改变权重占用，所以探测得到的蓝图就能反推容量。
-    # 动态路径容量由窗口池深决定（宽度不占额外激活区），只收池深。
-    if kv_pool_slots is None or auto_parallel or auto_pool:
-        probe = _plan(prefill_nodes_of[prefill_seq_len],
-                      blocks_per_request, block_table_slots,
-                      moe_topo_prefill.get(prefill_seq_len))
+    # 容量由窗口池深决定（宽度不占额外激活区），只收池深。
+    if kv_pool_slots is None or auto_pool:
+        probe = _plan(prefill_nodes, blocks_per_request, block_table_slots,
+                      moe_topo_prefill)
         if auto_pool:
             while window_pool > 1 and _max_slots(probe) < blocks_per_request:
                 window_pool -= 1
                 if auto_block_table:
                     block_table_slots = window_pool
             parallel_slots = min(parallel_slots, window_pool)
-        if auto_parallel and not dynamic:
-            # 静态路径窗口数=池深，收缩时两者同步减。
-            while window_pool > 1 and _max_slots(probe) < blocks_per_request:
-                window_pool -= 1
-                parallel_slots = window_pool
-                if auto_block_table:
-                    block_table_slots = parallel_slots
         if kv_pool_slots is None:
             # vLLM 的块池永久留一块当 null 块，槽池比满并发容量多留一块。
             request_capacity = num_request_slots * blocks_per_request + 1
@@ -617,18 +551,8 @@ def compile_llama2(
                     f"调小 max_model_len、num_request_slots 或 PIM_MRAM_BYTES 不够"
                     f"时调大 PIM_MRAM_BYTES")
 
-    mem_plans_of = {
-        seq_len: _plan(nodes, kv_pool_slots, block_table_slots,
-                       moe_topo_prefill.get(seq_len))
-        for seq_len, nodes in prefill_nodes_of.items()}
-    mem_plans = mem_plans_of[prefill_seq_len]
-    # 权重区和 KV 区只按一遍算，短桶必须落在同一组地址上，否则窗口平移失效。
-    for seq_len, plans in mem_plans_of.items():
-        for dpu_id, plan in plans.items():
-            base = mem_plans[dpu_id]
-            if plan.weight != base.weight or plan.kv_base != base.kv_base:
-                raise ValueError(
-                    f"prefill 桶 {seq_len} 的权重/KV 布局与最长桶不一致（dpu{dpu_id}）")
+    mem_plans = _plan(prefill_nodes, kv_pool_slots, block_table_slots,
+                      moe_topo_prefill)
     act_stride = fit_activation_windows(mem_plans, window_pool, hw, kernel_mram)
 
     bt_bytes = {spec.block_table_bytes for spec in kv_specs.values()}
@@ -642,8 +566,7 @@ def compile_llama2(
             f"各 DPU 的物理槽数 {pool_slots} 与 kv_pool_slots={kv_pool_slots} 不一致")
     # `plan_dpu` 收的是节点列表、手里没有 gm，所以阶段标记落在这里 ——
     # 所有图的 mram_offset 都已回填。
-    for gm in prefill_gms.values():
-        mark_stage(gm, STAGE_PLANNED)
+    mark_stage(prefill_gm, STAGE_PLANNED)
     mark_stage(decode_gm, STAGE_PLANNED)
 
     np_dtype = np.dtype(np.float16 if dtype == torch.float16 else np.float32)
@@ -664,42 +587,22 @@ def compile_llama2(
 
         return sdpa_info_of
 
-    # 每个窗口一份计划：0 号就是原计划（零拷贝），其余把激活地址和块表基址平移到
-    # 自己的窗口。所有图共用同一份激活布局，所以窗口步长完全一致。
-    # 动态路径例外：编译期只留窗口 0 模板，其余窗口运行期物化。
+    # 编译期只留窗口 0 计划，其余窗口由执行器按模板运行期物化
+    # （runtime/materialize.py）。
     act_base_by_dpu = {dpu_id: plan.act_base for dpu_id, plan in mem_plans.items()}
 
-    def _windows(plan):
-        if dynamic:
-            return [plan]
-        return [
-            bind_plan(plan, act_base_by_dpu=act_base_by_dpu,
-                      act_shift=k * act_stride, block_slot=k,
-                      bt_stride=block_table_bytes)
-            for k in range(parallel_slots)
-        ]
-
-    prefill_plans: dict[int, list] = {}
-    prefill_cmd_ids: dict[int, int] = {}
-    prefill_plan_max = None
-    for seq_len in seq_lens:
-        entries = {e.edge_id: e for e in build_comm_plan(
-            prefill_edges_of[seq_len], _shape_exprs_of(prefill_gms[seq_len]))}
-        pending: dict = {}
-        for plan in mem_plans_of[seq_len].values():
-            pending.update(plan.pending_readers_prefill)
-        compiled_plan = build_execution_plan(
-            prefill_nodes_of[seq_len], prefill_gms[seq_len], entries, pending,
-            hardware=hardware, sdpa_info_of=sdpa_info_for(prefill_gms[seq_len]),
-            moe_execution=moe_execution,
-            moe_buffers=({d: p.moe_prefill
-                          for d, p in mem_plans_of[seq_len].items()}
-                         if moe_execution == "exact_dispatch" else None),
-        )
-        prefill_plans[seq_len] = _windows(compiled_plan.plan)
-        prefill_cmd_ids[seq_len] = compiled_plan.output_cmd_id
-        if seq_len == prefill_seq_len:
-            prefill_plan_max = compiled_plan
+    prefill_entries = {e.edge_id: e for e in build_comm_plan(
+        prefill_edges, _shape_exprs_of(prefill_gm))}
+    pending: dict = {}
+    for plan in mem_plans.values():
+        pending.update(plan.pending_readers_prefill)
+    prefill = build_execution_plan(
+        prefill_nodes, prefill_gm, prefill_entries, pending,
+        hardware=hardware, sdpa_info_of=sdpa_info_for(prefill_gm),
+        moe_execution=moe_execution,
+        moe_buffers=({d: p.moe_prefill for d, p in mem_plans.items()}
+                     if moe_execution else None),
+    )
 
     decode_entries = {e.edge_id: e for e in build_comm_plan(
         decode_edges, _shape_exprs_of(decode_gm))}
@@ -711,32 +614,29 @@ def compile_llama2(
         hardware=hardware, sdpa_info_of=sdpa_info_for(decode_gm),
         moe_execution=moe_execution,
         moe_buffers=({d: p.moe_decode for d, p in mem_plans.items()}
-                     if moe_execution == "exact_dispatch" else None),
+                     if moe_execution else None),
     )
 
-    # 动态路径：把窗口 0 计划连同激活区访问的 RegionRef 符号表存成模板，
+    # 把窗口 0 计划连同激活区访问的 RegionRef 符号表存成模板，
     # 其余窗口由执行器按窗口号现算（runtime/materialize.py）。
-    prefill_window_template = None
-    decode_window_template = None
-    if dynamic:
-        prefill_window_template = build_window_template(
-            prefill_plans[prefill_seq_len][0],
-            act_base_by_dpu=act_base_by_dpu, act_stride=act_stride,
-            bt_stride=block_table_bytes, pool=window_pool)
-        decode_window_template = build_window_template(
-            decode.plan, act_base_by_dpu=act_base_by_dpu,
-            act_stride=act_stride, bt_stride=block_table_bytes,
-            pool=window_pool)
+    prefill_window_template = build_window_template(
+        prefill.plan,
+        act_base_by_dpu=act_base_by_dpu, act_stride=act_stride,
+        bt_stride=block_table_bytes, pool=window_pool)
+    decode_window_template = build_window_template(
+        decode.plan, act_base_by_dpu=act_base_by_dpu,
+        act_stride=act_stride, bt_stride=block_table_bytes,
+        pool=window_pool)
 
     return CompiledModel(
         strategy=strategy,
-        prefill_gm=prefill_gms[prefill_seq_len],
+        prefill_gm=prefill_gm,
         decode_gm=decode_gm,
-        prefill_edges=prefill_edges_of[prefill_seq_len],
+        prefill_edges=prefill_edges,
         decode_edges=decode_edges,
         kv_specs=kv_specs,
         mem_plans=mem_plans,
-        prefill=prefill_plan_max,
+        prefill=prefill,
         decode=decode,
         hw=hw,
         hardware=hardware,
@@ -747,12 +647,7 @@ def compile_llama2(
         num_parallel_slots=parallel_slots,
         act_stride=act_stride,
         block_table_bytes=block_table_bytes,
-        prefill_seq_lens=seq_lens,
-        prefill_plans=prefill_plans,
-        prefill_cmd_ids=prefill_cmd_ids,
-        decode_plans=_windows(decode.plan),
         moe_execution=moe_execution,
-        compile_mode="dynamic" if dynamic else "static",
         prefill_window_template=prefill_window_template,
         decode_window_template=decode_window_template,
     )

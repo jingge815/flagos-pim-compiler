@@ -2,14 +2,12 @@
   {
     "name": "baseline_fill4",
     "env": {
-      "PIM_DYN_SHAPE": "1",
       "PIM_ACT_POOL_SLOTS": "8"
     }
   },
   {
     "name": "greedy8",
     "env": {
-      "PIM_DYN_SHAPE": "1",
       "PIM_ACT_POOL_SLOTS": "8",
       "PIM_WIDTH_POLICY": "greedy"
     }
@@ -17,7 +15,6 @@
   {
     "name": "cost_aware",
     "env": {
-      "PIM_DYN_SHAPE": "1",
       "PIM_ACT_POOL_SLOTS": "8",
       "PIM_WIDTH_POLICY": "cost_aware",
       "PIM_WIDTH_COSTS": "1:3228,2:5825,4:11545,8:20924"
@@ -26,7 +23,6 @@
   {
     "name": "fixed2",
     "env": {
-      "PIM_DYN_SHAPE": "1",
       "PIM_ACT_POOL_SLOTS": "8",
       "PIM_PARALLEL_SLOTS": "2"
     }

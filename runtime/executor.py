@@ -14,7 +14,6 @@ from backend.hal_numpy import ExecutionContext
 from contracts.exec_plan import ExecutionPlan
 from memory.kv_layout import write_block_table
 from runtime.materialize import materialize
-from runtime.shape_bind import dynamic_shape_enabled, runtime_static_mode
 
 T = TypeVar("T")
 
@@ -172,17 +171,6 @@ class RequestTable:
         return None if self._pool is None else self._pool.num_free
 
 
-def _apply_moe_execution(compiled, hal) -> None:
-    """后端未显式配置分派开关时，按编译时的执行语义决定是否跳过未命中专家。
-
-    显式配置（NumpyBackendConfig.moe_dispatch）优先，供 A/B 基准在同一份
-    计划上切换两种语义。
-    """
-    if getattr(hal.config, "moe_dispatch", None) is not None:
-        return
-    hal.moe_dispatch = getattr(compiled, "moe_execution", "") != "dense_sim"
-
-
 def step_request(
     compiled,
     hal,
@@ -190,13 +178,12 @@ def step_request(
     causal_mask_of,
     *,
     sample_fn=None,
-    pad_id: int = 0,
     slot_index: int = 0,
 ) -> int:
     """对单个请求执行一步（未 prefill 则整段 prefill，否则 decode），返回新 token。
 
     每次调用只产生一个 token。分块 prefill 走 `prefill_chunk` 自己拼段，
-    这里只处理「一次跑完整段 prompt」，桶按 prompt 长度选，补齐位置不写 KV。
+    这里只处理「一次跑完整段 prompt」。
 
     `slot_index` 指定本次用的激活窗口和块表窗口（0..并行窗口数-1）。同一步
     并发的请求各用各的窗口，激活、块表都不相交；物理块号由块表决定（外部块号
@@ -204,12 +191,11 @@ def step_request(
     """
     if sample_fn is None:
         sample_fn = lambda logits: int(np.argmax(logits))
-    _apply_moe_execution(compiled, hal)
 
     if not slot.is_prefill_done:
         logits = prefill_chunk(
             compiled, hal, slot, slot.prompt_ids, 0, causal_mask_of,
-            pad_id=pad_id, slot_index=slot_index)
+            slot_index=slot_index)
         slot.is_prefill_done = True
         token = sample_fn(logits[0, len(slot.prompt_ids) - 1])
     else:
@@ -227,7 +213,6 @@ def step_request(
             pos=slot.valid_len,
             num_tokens=1,
             causal_mask_standard=True,
-            mode=compiled.compile_mode,
         )
         logits = hal.wait(events[compiled.decode.output_cmd_id])
         slot.valid_len += 1
@@ -245,103 +230,65 @@ def prefill_chunk(
     pos: int,
     causal_mask_of,
     *,
-    pad_id: int = 0,
     slot_index: int = 0,
 ) -> np.ndarray:
     """把 `[pos, pos+len(token_ids))` 这段 token 写进 KV，返回逐 token 的 logits。
 
-    静态路径按**本段长度**选桶，右侧补 pad（不参与计算、不写 KV）；动态路径
-    只有一张符号 T 图，输入按实际长度建，掩码仍取包络形状。`pos` 之前的
-    历史已在 KV 里，注意力按绝对位置读取。`causal_mask_of` 生成标准因果掩码，
-    据此走融合内核。分块 prefill 的中间段不采样，由调用方决定。
+    动态图只有一张符号 T 图：输入按实际长度建，掩码取包络形状——掩码行宽
+    随 T 变，不能按前缀收缩，注意力走标准因果掩码的融合路径，不读值。
+    `pos` 之前的历史已在 KV 里，注意力按绝对位置读取。`causal_mask_of`
+    生成标准因果掩码，据此走融合内核。分块 prefill 的中间段不采样，由调用方
+    决定。
     """
     length = len(token_ids)
-    _apply_moe_execution(compiled, hal)
-    seq_len = prefill_bucket(compiled, length)
-    ids = list(token_ids) + [pad_id] * (seq_len - length)
-    # 形状绑定开启时动态图只把输入建到实际长度；掩码保持包络形状，掩码
-    # 行宽随 T 变，不能按前缀收缩，注意力走标准因果掩码的融合路径，不读值。
-    # 绑定关闭时整个执行回退包络（含补 pad），与通信的严格检查一致。
-    mask_len = (compiled.prefill_seq_len
-                if getattr(compiled, "compile_mode", "static") == "dynamic"
-                and dynamic_shape_enabled()
-                else seq_len)
+    check_prefill_length(compiled, length)
     slot.blocks.ensure(_blocks_for(pos + length, compiled.kv_slot_tokens))
     _write_block_table(compiled, hal, slot, slot_index)
     events = execute_plan(
-        _prefill_plan(compiled, seq_len, slot_index), hal,
+        _prefill_plan(compiled, slot_index), hal,
         ctx=ExecutionContext(lane_key=slot_index),
         values={
-            "input_ids": _as_batch_tensor(ids),
-            "causal_mask": causal_mask_of(mask_len),
+            "input_ids": _as_batch_tensor(list(token_ids)),
+            "causal_mask": causal_mask_of(compiled.prefill_seq_len),
             "position_ids": torch.arange(
-                pos, pos + seq_len, dtype=torch.long).unsqueeze(0),
+                pos, pos + length, dtype=torch.long).unsqueeze(0),
         },
         pos=pos,
         num_tokens=length,
         causal_mask_standard=True,
-        mode=compiled.compile_mode,
     )
-    logits = np.asarray(hal.wait(events[_prefill_output_cmd(compiled, seq_len)]))
+    logits = np.asarray(hal.wait(events[compiled.prefill.output_cmd_id]))
     slot.valid_len = pos + length
     return logits
 
 
-def prefill_bucket(compiled, n_tokens: int) -> int:
-    """选能放下 n_tokens 行的 prefill 桶；动态图开绑定时只有一张 T_max 图，按原长。
-
-    两种模式共用入口防线：token 数超过最长桶（动态即 T_max 包络）直接抛错，
-    不让越界形状进内核。静态路径没有桶表时也按原长（手搓蓝图）。
-    """
-    lengths = getattr(compiled, "prefill_seq_lens", ()) or ()
-    if lengths and n_tokens > lengths[-1]:
+def check_prefill_length(compiled, n_tokens: int) -> None:
+    """token 数超过编译包络（T_max）直接抛错，不让越界形状进内核。"""
+    if n_tokens > compiled.prefill_seq_len:
         raise ValueError(
-            f"token 数 {n_tokens} 超过最长 prefill 桶 {lengths[-1]}；"
+            f"token 数 {n_tokens} 超过 prefill 编译包络 {compiled.prefill_seq_len}；"
             f"建议调大 PIM_PREFILL_SEQ_LEN 或调小 --max-num-batched-tokens")
-    if getattr(compiled, "compile_mode", "static") == "dynamic" \
-            and dynamic_shape_enabled():
-        return n_tokens
-    if not lengths:
-        return n_tokens
-    return next(length for length in lengths if n_tokens <= length)
 
 
-def _prefill_plan(compiled, seq_len: int, slot_index: int):
-    """取第 `seq_len` 桶第 `slot_index` 号窗口的计划。
+def _prefill_plan(compiled, slot_index: int):
+    """取 prefill 第 `slot_index` 号窗口的计划。
 
-    动态图只有一张 T_max 图，实际长度不是桶键，落到唯一的计划上；窗口计划
-    运行期按模板物化（runtime/materialize.py）。
+    窗口计划运行期按模板物化（runtime/materialize.py）；手搓蓝图没有模板
+    时退回编译产物本身的窗口 0 计划。
     """
-    template = getattr(compiled, "prefill_window_template", None)
-    if template is not None:
-        return materialize(template, slot_index)
-    plans = getattr(compiled, "prefill_plans", None) or {}
-    windows = plans.get(seq_len)
-    if windows and slot_index < len(windows):
-        return windows[slot_index]
-    for windows in plans.values():
-        if slot_index < len(windows):
-            return windows[slot_index]
-    return _window_plan(compiled, "prefill", slot_index)
-
-
-def _prefill_output_cmd(compiled, seq_len: int) -> int:
-    """取第 `seq_len` 桶输出节点对应的命令编号。"""
-    ids = getattr(compiled, "prefill_cmd_ids", None) or {}
-    return ids.get(seq_len, compiled.prefill.output_cmd_id)
+    if compiled.prefill_window_template is not None:
+        return materialize(compiled.prefill_window_template, slot_index)
+    return compiled.prefill.plan
 
 
 def _window_plan(compiled, phase: str, slot_index: int):
-    """取某阶段第 `slot_index` 号窗口的计划；手搓蓝图没有窗口表时退回原计划。
+    """取某阶段第 `slot_index` 号窗口的计划。
 
-    动态路径先查窗口模板：编译产物只有窗口 0，其余窗口运行期物化。
+    窗口计划运行期按模板物化；手搓蓝图没有模板时退回窗口 0 计划。
     """
     template = getattr(compiled, f"{phase}_window_template", None)
     if template is not None:
         return materialize(template, slot_index)
-    plans = getattr(compiled, f"{phase}_plans", None)
-    if plans:
-        return plans[slot_index]
     return getattr(compiled, phase).plan
 
 
@@ -441,52 +388,28 @@ def execute_plan(plan: ExecutionPlan, hal, *, ctx=None,
                  values: dict[str, object] | None = None,
                  pos: int | None = None,
                  num_tokens: int | None = None,
-                 causal_mask_standard: bool = False,
-                 mode: str = "static") -> dict[int, object]:
+                 causal_mask_standard: bool = False) -> dict[int, object]:
     """执行计划并返回按命令编号索引的事件。
 
-    命令按计划顺序全部提交即可：`hal.submit` 内部会让每个 worker 先等
-    自己的依赖完成，主线程不必逐条前置等待，否则提交无法提前、DPU 排不满。
+    提交经 `EventScheduler` 在后台线程按计划序进行：`hal.submit` 内部会让
+    每个 worker 先等自己的依赖完成，主线程拿事件表按需等待即可。
     `ctx` 非空时输入值、事件表和泳道都走该上下文，多个请求才能同时在飞；
-    为空时沿用全局事件表，保持旧的单请求语义。
+    为空时沿用全局事件表，保持单请求语义。
     `causal_mask_standard` 声明本次传入的掩码就是标准因果掩码，注意力内核
     据此走融合路径；自定义掩码（滑动窗口、bias）不要置位。
-    `mode` 是静态/动态执行路径的显式入口；dynamic 走事件驱动调度，
-    `PIM_RUNTIME_MODE=static` 时整体回退静态全量提交与包络执行。
     """
-    if mode not in ("static", "dynamic"):
-        raise ValueError(f"未知执行模式：{mode!r}")
     if causal_mask_standard:
         values = {**(values or {}), "causal_mask_standard": True}
-    if mode == "dynamic" and not runtime_static_mode():
-        if ctx is None:
-            hal.reset_events()
-            hal.bind_inputs(values or {}, pos=pos, num_tokens=num_tokens)
-        else:
-            ctx.events.clear()
-            ctx.values = values or {}
-            ctx.pos = pos
-            ctx.num_tokens = num_tokens
-        from runtime.scheduler import EventScheduler
-        return EventScheduler(plan, hal, ctx).run()
     if ctx is None:
         hal.reset_events()
         hal.bind_inputs(values or {}, pos=pos, num_tokens=num_tokens)
-        events: dict[int, object] = {}
-        for cmd in plan.commands:
-            events[cmd.id] = hal.submit(cmd)
     else:
         ctx.events.clear()
         ctx.values = values or {}
         ctx.pos = pos
         ctx.num_tokens = num_tokens
-        for cmd in plan.commands:
-            hal.submit(cmd, ctx)
-        events = dict(ctx.events)
-    # 等待当前计划的全部命令。
-    for event in events.values():
-        hal.wait(event)
-    return events
+    from runtime.scheduler import EventScheduler
+    return EventScheduler(plan, hal, ctx).run()
 
 
 def run_decode_loop(

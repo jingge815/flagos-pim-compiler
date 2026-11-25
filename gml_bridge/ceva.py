@@ -1025,13 +1025,12 @@ M0_CEVA_PROBE_DOC = "docs/m0-ceva-probe-20261118.md"
 
 
 def require_supported_moe_execution(moe_execution: str | None) -> None:
-    """exact_dispatch 在导出边界直接拒绝：厂商不支持运行期行级 gather（M0-①）。"""
-    if moe_execution == "exact_dispatch":
+    """MoE 模型在导出边界直接拒绝：厂商不支持运行期行级 gather（M0-①）。"""
+    if moe_execution:
         raise ValueError(
-            "CEVA 链路不支持 moe_execution='exact_dispatch'：厂商不支持运行期"
-            "行级 gather，MoE 只允许 dense_sim / dynamic_dispatch"
-            f"（{M0_CEVA_PROBE_DOC}）。exact 的交付口径 = numpy 数值真源 + "
-            "GeneSim 计费，CEVA 边界登记为降级项。")
+            "CEVA 链路不支持 MoE 模型：执行语义只剩 exact_dispatch，厂商不支持"
+            f"运行期行级 gather（{M0_CEVA_PROBE_DOC}）。exact 的交付口径 = "
+            "numpy 数值真源 + GeneSim 计费，CEVA 边界登记为降级项。")
 
 
 @dataclass(frozen=True)
@@ -1115,7 +1114,7 @@ def export_ceva_bundle(model, reference_root: Path, out_dir: Path,
 
     `calibration`（`quant.calibration.LlamaCalibration`）是整模型标定结果：每张层子图取
     本层的 KV scale，输出头取 final norm 的输入作标定样本。不给则在本模型上现标定。
-    `moe_execution` 在此边界校验（exact_dispatch 直接拒绝）；`window_pool` 是
+    `moe_execution` 在此边界校验（非空即 MoE，直接拒绝）；`window_pool` 是
     窗口变体份数（池深），每张图按它派生变体并记进清单的 windows 字段。
     """
     require_supported_moe_execution(moe_execution)
@@ -1147,7 +1146,7 @@ def export_ceva_bundle(model, reference_root: Path, out_dir: Path,
                          f"不能只重导部分图；未覆盖的有 "
                          f"{sorted((g['stage'], g['layer_id']) for g in kept_graphs)[:3]}")
     manifest.update(compiler_revision=revision, opcompiler_revision=opcompiler,
-                    generation_digest=digest, moe_execution=moe_execution or "",
+                    generation_digest=digest,
                     calibration={"kv": [list(pair) for pair in calibration.kv]})
     for stage, layer_id in targets:
         spec = load_ceva_spec(reference_root, stage, layer_id, slots)

@@ -1,5 +1,7 @@
 # M4b 首片：CEVA 窗口变体静态派生 + exact 降级防线（2026-11-18）
 
+> **2026-11-24 状态更新**：`PIM_DYN_SHAPE` / `PIM_RUNTIME_MODE` / `PIM_MOE_DISPATCH` 三个回退开关已删除，动态图编译与 MoE exact_dispatch 是唯一路径；本文中静态基线对照、多模式语义与开关用法为历史记录，现行口径见 `docs/switch-removal-20261124.md`。
+
 依据 M0 探路结论（`docs/m0-ceva-probe-20261118.md`）两条裁决：①厂商不支持
 运行期行级 gather，CEVA 侧 MoE 只允许 dense_sim / dynamic_dispatch；②
 mram_offset 不烧进内核，窗口变体图共享同一份内核。本片只做导出侧与契约，

@@ -49,7 +49,6 @@ from graph.strategy import (
 from graph.fuse_pim import fuse_for_pim
 from memory.mem_planner import default_site_capacity
 from runtime.compile import compile_llama2
-from runtime.exec_plan_gen import MOE_EXECUTION_MODES
 
 NUM_DPUS = 8
 NUM_TASKLETS = 4
@@ -111,14 +110,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--out-dir", default=None,
         help="产物目录，默认取 <genesim>/models",
-    )
-    parser.add_argument(
-        "--moe-execution", default=None,
-        choices=MOE_EXECUTION_MODES,
-        help=(
-            "MoE 执行语义；缺省跟随 PIM_MOE_DISPATCH。这份值随 sidecar 的 "
-            "moe_config.execution 下发给 GeneSim，必须与图骨架 IR 一致。"
-        ),
     )
     parser.add_argument(
         "--measure-kernel-tiles", action="store_true",
@@ -200,7 +191,7 @@ def main() -> None:
         num_dpus=num_dpus, num_tasklets=NUM_TASKLETS)
     compiled = compile_llama2(
         model, strategy, prefill_seq_len=PREFILL_SEQ_LEN, max_seq=MAX_SEQ,
-        hw=hw, hardware=hardware, moe_execution=args.moe_execution,
+        hw=hw, hardware=hardware,
     )
     if compiled.moe_execution:
         print(f"MoE 执行语义: {compiled.moe_execution}")

@@ -25,7 +25,7 @@ K 路 RoPE 的锚点同时带 `ROPE_META_KEY` 和 `DQ_META_KEY`（对应 GML 的
 （`lib/Dialect/Triton/IR/Traits.cpp`）。不写它，llama2 的 11008 宽张量会被
 `tt.store` 的校验拒掉。
 
-**形状口径按算子分别定**，逐条实测过（见 docs/gml-expand-phases-20260918.md）：
+**形状口径按算子分别定**，逐条实测过：
 
     DQ       压成 [1, numel]    让校验器算出的组数与 DynamicScalingSpec 一致
     Softmax  压成 [rows, S]     保住归约轴；压成 [1, rows*S] 会让归约跨行

@@ -18,9 +18,6 @@ class NumpyBackendConfig:
     wram_bytes_per_dpu: int = 65536
     allow_device_to_device: bool = False
     num_parallel_slots: int = 1       # 同一步并发的请求上下文数，只影响线程池尺寸。
-    # MoE 动态分派是否生效：None=跟随编译时的执行语义（run_decode_loop 会按
-    # CompiledModel.moe_execution 设定），True/False=显式覆盖（A/B 基准用）。
-    moe_dispatch: bool | None = None
 
 
 @dataclass
@@ -151,9 +148,6 @@ class NumpyBackend:
         # 每个 (泳道, dispatch) 实际放行/拦下的命令数。跳过比例与总时延都
         # 看不出「某一层根本没挂上 gate」，计数落在提交侧才能逐层核对。
         self.gate_stats: dict[tuple[int, int], dict[str, int]] = {}
-        # 生效值：None 时按 True 处理（计划里的门控标签默认生效），
-        # run_decode_loop 会先按编译语义把 None 解析掉。
-        self.moe_dispatch = config.moe_dispatch
         self._events_by_id: dict[int, Event] = {}
         self._ctx_local = threading.local()
         self._dpu_set: DpuSet = dpu_alloc(
@@ -247,7 +241,7 @@ class NumpyBackend:
         # MoE 动态分派：命令带 gate 标签时，先等 dispatch 算出本步命中集，再决定
         # 要不要提交。未命中的命令根本不进执行队列——这是分派真正省时间的地方，
         # 只在内核入口查跳过集仍要为每条命令付一次调度与清零成本。
-        if "gate" in cmd.payload and self.moe_dispatch is not False:
+        if "gate" in cmd.payload:
             gate_id = int(cmd.payload["gate"])
             gate_event = events.get(gate_id)
             if gate_event is None:

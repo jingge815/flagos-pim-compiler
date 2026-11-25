@@ -636,12 +636,12 @@ def test_sidecar_freshness_rejects_swapped_expert_identity(
         ],
         "dependencies": [], "subgraphs": [[1, 2]],
         "moe_num_experts": 2, "moe_top_k": 1, "moe_intermediate_size": 16,
-        "moe_execution": "dynamic_dispatch",
+        "moe_execution": "exact_dispatch",
     }))
     (models / "placement.json").write_text(json.dumps({
         "moe_config": {"num_experts": 2, "top_k": 1,
                        "intermediate_size": 16,
-                       "execution": "dynamic_dispatch"},
+                       "execution": "exact_dispatch"},
         "operators": {
             "1": {"op_type": "GEMM", "semantic_role": "gate_proj",
                   "expert_id": 1,
@@ -680,12 +680,12 @@ def test_trace_provenance_rejects_swapped_expert_identity(
         ],
         "dependencies": [], "subgraphs": [[1, 2]],
         "moe_num_experts": 2, "moe_top_k": 1, "moe_intermediate_size": 16,
-        "moe_execution": "dynamic_dispatch",
+        "moe_execution": "exact_dispatch",
     }))
     (models / "placement.json").write_text(json.dumps({
         "moe_config": {"num_experts": 2, "top_k": 1,
                        "intermediate_size": 16,
-                       "execution": "dynamic_dispatch"},
+                       "execution": "exact_dispatch"},
         "operators": {
             "1": {"op_type": "GEMM", "semantic_role": "gate_proj",
                   "expert_id": 1,
@@ -759,7 +759,7 @@ def test_skip_simulation_runs_the_coverage_audit(tmp_path, monkeypatch) -> None:
     args = SimpleNamespace(
         backend="genesim", run_name=None, token_check="warn",
         decode_steps=1, num_stages=2, num_dpus=4,
-        model_dir=str(tmp_path / "model"), moe_execution=None,
+        model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
     )
@@ -1155,14 +1155,12 @@ def test_run_directory_is_derived_from_artifact_and_strategy(tmp_path: Path) -> 
     assert a != b
     assert a.parent == b.parent == tmp_path
     assert "tp4_pp2" in a.name and "tp1_pp4" in b.name
-    dynamic = run_directory(
+    # MoE 目录带执行语义标签；显式 run_id 也进名字。
+    exact = run_directory(
         tmp_path, "qwen3_moe", 8, 2,
-        moe_execution="dynamic_dispatch", run_id="run-a")
-    dense = run_directory(
-        tmp_path, "qwen3_moe", 8, 2,
-        moe_execution="dense_sim", run_id="run-b")
-    assert len({dynamic, dense}) == 2
-    assert "dynamic_dispatch" in dynamic.name and "run-a" in dynamic.name
+        moe_execution="exact_dispatch", run_id="run-a")
+    assert "exact_dispatch" in exact.name and "run-a" in exact.name
+    assert exact != a
 
 
 def test_simulation_step_never_deletes_shared_outputs(
@@ -1503,7 +1501,7 @@ def _contract_case(tmp_path: Path, *, with_fingerprint: bool = False):
         "moe_num_experts": 1,
         "moe_top_k": 1,
         "moe_intermediate_size": 16,
-        "moe_execution": "dynamic_dispatch",
+        "moe_execution": "exact_dispatch",
     }
     if with_fingerprint:
         ir["model_fingerprint"] = fingerprint_ir(ir)
@@ -1540,7 +1538,7 @@ def _contract_case(tmp_path: Path, *, with_fingerprint: bool = False):
         },
         "moe_config": {
             "num_experts": 1, "top_k": 1, "intermediate_size": 16,
-            "execution": "dynamic_dispatch",
+            "execution": "exact_dispatch",
         },
         "operators": {
             "1": gemm_entry(64, 2, semantic_role="router", expert_id=-1),
@@ -1950,7 +1948,7 @@ def _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch):
     args = SimpleNamespace(
         backend="genesim", run_name=None, token_check="warn",
         decode_steps=1, num_stages=2, num_dpus=4,
-        model_dir=str(tmp_path / "model"), moe_execution=None,
+        model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
     )
@@ -2859,7 +2857,7 @@ def test_checked_in_qwen3_standalone_products_match_the_compiler_default(
     import yaml
 
     from genesim_bridge.paths import genesim_root
-    from runtime.exec_plan_gen import moe_execution_default
+    from runtime.exec_plan_gen import EXACT_DISPATCH
     from scripts.run_full_pipeline import audit_sidecar_coverage
 
     genesim = genesim_root(required=False)
@@ -2878,7 +2876,7 @@ def test_checked_in_qwen3_standalone_products_match_the_compiler_default(
     sidecar = json.loads(sidecar_path.read_text())
     assert sidecar.get("moe_config", {}).get("execution") == ir.get(
         "moe_execution"), "IR 与 sidecar 的执行语义不一致"
-    assert ir.get("moe_execution") == moe_execution_default(), (
+    assert ir.get("moe_execution") == EXACT_DISPATCH, (
         "共享产物的执行语义与编译器默认不一致；请重跑主链刷新 models/")
     assert sidecar.get("ir_fingerprint") == ir.get("model_fingerprint"), (
         "共享 IR 与 sidecar 不是同一次导出；请重跑主链")

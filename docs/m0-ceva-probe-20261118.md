@@ -1,5 +1,7 @@
 # M0 CEVA 探路结论（2026-11-18，两问全答）
 
+> **2026-11-24 状态更新**：`PIM_DYN_SHAPE` / `PIM_RUNTIME_MODE` / `PIM_MOE_DISPATCH` 三个回退开关已删除，动态图编译与 MoE exact_dispatch 是唯一路径；本文中静态基线对照、多模式语义与开关用法为历史记录，现行口径见 `docs/switch-removal-20261124.md`。
+
 M0 的使命：回答 D4b 两条前置确认，定 M4b（CEVA 接线）路线。当日完成。
 
 ## 问② mram_offset 是否烧死在编译内核里 → **不烧死**

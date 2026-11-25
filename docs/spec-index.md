@@ -19,11 +19,30 @@
 | 附录 A 布局推演 | 2358 | Shard/Replicate/Partial 手推数值 —— **问题 2 的验收基准** | `tests/` |
 | 附录 B redistribute 实例 | 2429 | 从编译期计划表到运行时 DMA 的完整下降实例 —— **问题 3 的验收基准** | `tests/` |
 
-## 阶段范围
+## 阶段范围（2026-11-24 更新）
 
-**第 1 阶段（当前）**：固定 shape 全链路打通，Llama‑2‑7B(HuggingFace获取静态模型)，NumpyBackend 上跑通 prefill + 完整 decode，与单卡 PyTorch 逐元素对齐。
+**第 1 阶段已完成并大幅超出**。当前实际状态：
 
-代价模型已进入实现，见 docs/request-ir-cost-20261012.md。序列变长、自动切分、激活区紧凑复用、算子融合、异步 dispatch 属第 2/3 阶段，当前不实现、不预留抽象。
+- **对齐基线**：Llama-2-7B / Qwen2 / Qwen3-MoE（dense + MoE），NumpyBackend 上
+  prefill + 完整 decode 与 HF 逐 token 对齐（token 级，非仅 logits 容差）。
+- **动态图是唯一编译路径**（2026-11-16 起落地，2026-11-24 删静态回退）：单张符号 T
+  的 prefill 图 + 运行期形状绑定 + 窗口运行期物化（`runtime/materialize.py`）。
+  静态按桶编译路径与 `PIM_DYN_SHAPE` / `PIM_RUNTIME_MODE` 开关已删除，见
+  `docs/switch-removal-20261124.md`。
+- **MoE 只剩 exact_dispatch**（2026-11-19 拍板精确行数，2026-11-24 删 dense_sim /
+  dynamic_dispatch 两路与 `PIM_MOE_DISPATCH` 开关）：行级 gather/scatter、设备路由表、
+  `PIM_KV_*` 之外另有 EP/PP 宿主集与 acc 归约；见 `docs/moe-exact-dispatch-20261117.md`。
+- **切分**：TP/PP/混合（`docs/split-pp-20260830.md`）、执行并行多窗口
+  （`docs/executor-parallel-phase1-20261026.md`）、激活区紧凑复用。
+- **调度套件**（2026-11-20）：弹性选宽（fill/greedy/cost_aware）、低水位、抢占 KV
+  retain 影子恢复，见 `docs/sched-suite-20261120.md`。
+- **vLLM 0.14 集成**：块表唯一真源、分块 prefill、前缀缓存、抢占、采样、指标、
+  自动定容（台账见 `TODO.md`，状态注记在文首）。
+- **成本与仿真**：GeneSim 成本桥接（问题 4）、GNN predictor、autotune、
+  CEVA/GML 链路（dense Llama-2 W4A8，`docs/techdoc-ceva-llama2-7b-20261104.md`）。
+
+**仍未实现**：真硬件 `hal_vendor`（G4）、多进程服务形态（G6）、运行期设备端分配器
+（G2.3 只出设计）。异步 dispatch 经 D1 剖析证伪（保序约束下无收益），不再排期。
 
 ## 实施步骤（`docs/spec.md:2204` 展开）
 

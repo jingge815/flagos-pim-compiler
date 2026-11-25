@@ -6,6 +6,12 @@
 >
 > **2026-11-02 重写**：A–F 已完成任务压缩成「台账」，删掉逐条子任务与旧「当前问题」；新增 G 段
 > （并行与内存的下一阶段），每项给出可执行的验收依据。
+>
+> **2026-11-24 状态更新**：本台账记录到 2026-11-02 为止的 vLLM 轨状态。其后动态图
+> （单张符号 T 图 + 运行期形状绑定）成为唯一编译路径，`PIM_DYN_SHAPE` /
+> `PIM_RUNTIME_MODE` / `PIM_MOE_DISPATCH` 三个回退开关与 prefill 分桶机制已删除，
+> 见 `docs/switch-removal-20261124.md`；台账中 B1 分桶、D1 的「按段长选桶」等提法
+> 为当时口径。G 段状态与下列已完成项不再反映最新代码，以 docs/ 各日期文档为准。
 
 ---
 
@@ -63,7 +69,7 @@
 | 多 DPU 并行吞吐 | P=1 24 184 ms / 54.0%；P=2 20 855 ms / 71.2%；P=4 20 015 ms / 79.6%（三次中位数） | `scripts/bench_parallel.py --repeat 3`，2026-11-02 |
 | 并行的真实上限 | 进程只用 1.38–1.63 个核（4 DPU × 4 泳道）；内核 CPU 总量恒定 26–28 s | `docs/executor-parallel-bottleneck-20261102.md`，2026-11-02 |
 | 自动定容 | `max_model_len=32`、块 16、`max_num_seqs=2` → 每请求 2 块，`pool=5=2×2+1`，`P=2` | `test_auto_capacity.py`，2026-11-02 |
-| 分桶收益 | 100 token prompt：7 675.0 → 3 102.7 ms（−59.6%） | `docs/vllm-prefill-buckets-20261101.md` |
+| ~~分桶收益~~（机制已删除） | 100 token prompt：7 675.0 → 3 102.7 ms（−59.6%，当时口径） | 动态图现为唯一路径，见 `docs/switch-removal-20261124.md` |
 | 融合 prefill | 3 102.7 → 2 846.6 ms（−8.3%）；比强制主机快 56.8% | `docs/vllm-fused-prefill-20261101.md` |
 | 指标开销 | 3.2 µs / 步（远低于 2% 门槛） | `docs/vllm-metrics-20261102.md` |
 | 融合 vs 四节点 attention（GeneSim） | 196 s → 78 s；总时间 −5.1%、TTFT −17.2%、TPOT +25% | `genesim/results*.20261102/`，2026-11-02 |
@@ -101,7 +107,7 @@
 | A1 采样贯通 + logprobs | vLLM `SamplingParams` 全量生效，不支持项显式报错 | `vllm-sampling-20261101.md` | `test_vllm_sampling.py`（16） | 温度/seed 复现、logprob 误差 < 1e-3 |
 | A2 启动期能力矩阵 | TP/PP/LoRA/投机/量化/dtype/架构逐项点名报错 | `vllm-capabilities-20261101.md` | `test_vllm_capabilities.py`（18） | 报错含参数名与建议 |
 | A3 `serve_pim` 预检与 CLI | 槽池、MRAM、图长、分块预算一次性列全 | `vllm-serving-preflight-20261101.md` | `test_serve_pim_preflight.py`（11） | 多个问题一次列全 |
-| B1 prefill 分桶 | 按 prompt 长度选桶，短 prompt 不再付最长图代价 | `vllm-prefill-buckets-20261101.md` | `test_prefill_buckets.py`（21） | 7 675 → 3 102.7 ms（−59.6%） |
+| ~~B1 prefill 分桶~~（机制已删除） | 动态图按实际长度绑定形状替代分桶 | `docs/switch-removal-20261124.md` | `test_dynamic_shape_compile.py` | 2026-11-24 移除 |
 | B2 prefill 走融合内核 | 标准因果掩码走 `pim.paged_attn`，自定义掩码回退 | `vllm-fused-prefill-20261101.md` | `test_kernels.py`（21） | hit=384 / fallback=384；−8.3% |
 | C1 vLLM 块表唯一真源 | 新请求采用、cached 追加、resumed 替换 | `vllm-block-table-20261101.md` | `test_vllm_block_table.py`（7） | 外部块号不改变 token |
 | D1 分块 prefill | 任意 `pos` 起跑一段，按段长选桶 | `vllm-chunked-prefill-20261101.md` | `test_chunked_prefill.py`（12，2 slow） | 3000 token 的 64/512 切法与整段逐 token 一致 |

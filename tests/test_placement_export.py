@@ -1853,13 +1853,10 @@ def test_pipeline_resolves_one_moe_execution_for_all_stages(tmp_path) -> None:
     config.write_text(json.dumps({
         "model_type": "qwen3_moe", "num_experts": 128,
         "num_experts_per_tok": 8}))
-    assert pipeline._resolve_moe_execution(tmp_path, None) == "exact_dispatch"
-    assert pipeline._resolve_moe_execution(tmp_path, "dense_sim") == "dense_sim"
+    assert pipeline._resolve_moe_execution(tmp_path) == "exact_dispatch"
 
     config.write_text(json.dumps({"model_type": "llama"}))
-    assert pipeline._resolve_moe_execution(tmp_path, None) == ""
-    with pytest.raises(ValueError, match="非 MoE"):
-        pipeline._resolve_moe_execution(tmp_path, "dense_sim")
+    assert pipeline._resolve_moe_execution(tmp_path) == ""
 
 
 def test_model_level_lm_head_is_exported_with_its_own_weight(

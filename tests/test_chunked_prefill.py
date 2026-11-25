@@ -18,20 +18,17 @@ from contracts.op_contract import PIMHardwareConfig
 from graph.strategy import llama_strategies
 from memory.mem_planner import HwBudget
 from runtime.compile import causal_mask_of, compile_llama2, load_weights
-from runtime.executor import RequestTable, prefill_bucket, prefill_chunk, step_request
+from runtime.executor import RequestTable, prefill_chunk, step_request
 from runtime.kernels import register_all
 
 NUM_DPUS = 4
 MAX_SEQ = 16
-BUCKETS = (2, 4, 8)
 NEW_TOKENS = 3
 LONG_SEQ = 3072
-LONG_BUCKETS = (64, 512, 2048)
 LONG_PROMPT_LEN = 3000
 
 
-def _build(max_seq: int, buckets: tuple[int, ...], kv_slot_tokens: int,
-           kv_pool_slots: int, dynamic: bool = False):
+def _build(max_seq: int, kv_slot_tokens: int, kv_pool_slots: int):
     """编译一个微型 Llama 并装好后端，供同模块的用例共用。"""
     torch.manual_seed(0)
     model = LlamaForCausalLM(LlamaConfig(
@@ -49,8 +46,7 @@ def _build(max_seq: int, buckets: tuple[int, ...], kv_slot_tokens: int,
     compiled = compile_llama2(
         model, strategy, prefill_seq_len=max_seq, max_seq=max_seq, hw=hw,
         hardware=hardware, num_request_slots=2, kv_slot_tokens=kv_slot_tokens,
-        kv_pool_slots=kv_pool_slots,
-        prefill_seq_lens=() if dynamic else buckets, dynamic=dynamic)
+        kv_pool_slots=kv_pool_slots)
     backend = NumpyBackend(NumpyBackendConfig(
         num_dpus=NUM_DPUS, mram_bytes_per_dpu=hw.mram_bytes,
         num_parallel_slots=compiled.num_parallel_slots))
@@ -61,20 +57,14 @@ def _build(max_seq: int, buckets: tuple[int, ...], kv_slot_tokens: int,
 
 @pytest.fixture(scope="module")
 def compiled_and_backend():
-    """短句用的编译产物：桶 (2, 4, 8, 16)，KV 每块 4 个 token。"""
-    return _build(MAX_SEQ, BUCKETS, kv_slot_tokens=4, kv_pool_slots=8)
+    """短句用的编译产物：单张符号 T 图（包络 16），KV 每块 4 个 token。"""
+    return _build(MAX_SEQ, kv_slot_tokens=4, kv_pool_slots=8)
 
 
 @pytest.fixture(scope="module")
 def long_compiled_and_backend():
-    """长句用的编译产物：桶 (64, 512, 2048, 3072)，KV 每块 128 个 token。"""
-    return _build(LONG_SEQ, LONG_BUCKETS, kv_slot_tokens=128, kv_pool_slots=32)
-
-
-@pytest.fixture(scope="module")
-def dynamic_compiled_and_backend():
-    """动态编译产物：单张符号 T 图，KV 几何与静态短句产物一致。"""
-    return _build(MAX_SEQ, (), kv_slot_tokens=4, kv_pool_slots=8, dynamic=True)
+    """长句用的编译产物：包络 3072，KV 每块 128 个 token。"""
+    return _build(LONG_SEQ, kv_slot_tokens=128, kv_pool_slots=32)
 
 
 def _whole(compiled, backend, prompt: list[int]) -> list[int]:
@@ -126,42 +116,34 @@ def test_chunked_prefill_matches_whole(prompt_len: int, chunk: int,
 
 
 @pytest.mark.parametrize("chunk", [12, [5, 7], [1, 8, 3], 8])
-def test_dynamic_chunked_prefill_matches_static(
-        chunk, monkeypatch, compiled_and_backend,
-        dynamic_compiled_and_backend) -> None:
-    """动态编译 × 分块 prefill：任意分段与静态整段逐 token 一致。
+def test_chunked_prefill_matches_whole(chunk, compiled_and_backend) -> None:
+    """分块 prefill：任意分段与整段逐 token 一致。
 
-    分段形态覆盖整段锚点、首段 1 token（[1, 8, 3]）与尾段非整桶（[5, 7]、
-    8+4）两种评审点名形态；用例自带 PIM_DYN_SHAPE 开运行期绑定。
+    分段形态覆盖整段锚点、首段 1 token（[1, 8, 3]）与尾段非整块（[5, 7]、
+    8+4）两种评审点名形态。
     """
-    monkeypatch.setenv("PIM_DYN_SHAPE", "1")
-    static_compiled, static_backend = compiled_and_backend
-    dyn_compiled, dyn_backend = dynamic_compiled_and_backend
+    compiled, backend = compiled_and_backend
     prompt = [1 + index for index in range(12)]
-    assert _chunked(dyn_compiled, dyn_backend, prompt, chunk) == _whole(
-        static_compiled, static_backend, prompt)
+    assert _chunked(compiled, backend, prompt, chunk) == _whole(
+        compiled, backend, prompt)
 
 
-def test_dynamic_chunk_binds_each_segment_length(
-        monkeypatch, compiled_and_backend,
-        dynamic_compiled_and_backend) -> None:
-    """动态分块的返回契约：logits 保持包络行数，本段 token 占前若干行。
+def test_chunk_binds_each_segment_length(compiled_and_backend) -> None:
+    """分块 prefill 的返回契约：logits 保持包络行数，本段 token 占前若干行。
 
-    d2h 输出条目按设计保持包络（静态同段会选 8 桶返回 8 行）；本段 token
-    占前 length 行，末行取段内偏移 end-pos-1。绑定失效（内核按包络读未
-    填充输入）会让 token 对拍翻红，由上一条用例守护。
+    d2h 输出条目按设计保持包络；本段 token 占前 length 行，末行取段内
+    偏移 end-pos-1。绑定失效（内核按包络读未填充输入）会让 token 对拍
+    翻红，由上一条用例守护。
     """
-    monkeypatch.setenv("PIM_DYN_SHAPE", "1")
-    static_compiled, static_backend = compiled_and_backend
-    dyn_compiled, dyn_backend = dynamic_compiled_and_backend
+    compiled, backend = compiled_and_backend
     prompt = [1 + index for index in range(12)]
 
-    table = RequestTable(2, dyn_compiled.kv_pool_slots)
+    table = RequestTable(2, compiled.kv_pool_slots)
     slot = table.add_request("r", prompt)
     shapes = []
     for pos, end in ((0, 5), (5, 12)):
         logits = prefill_chunk(
-            dyn_compiled, dyn_backend, slot, prompt[pos:end], pos,
+            compiled, backend, slot, prompt[pos:end], pos,
             causal_mask_of)
         shapes.append(np.asarray(logits).shape)
         token = int(np.argmax(np.asarray(logits)[0, end - pos - 1]))
@@ -170,10 +152,10 @@ def test_dynamic_chunk_binds_each_segment_length(
     slot.is_prefill_done = True
     slot.generated.append(token)
     tokens = [token] + [
-        step_request(dyn_compiled, dyn_backend, slot, causal_mask_of)
+        step_request(compiled, backend, slot, causal_mask_of)
         for _ in range(NEW_TOKENS - 1)]
 
-    assert tokens == _whole(static_compiled, static_backend, prompt)
+    assert tokens == _whole(compiled, backend, prompt)
 
 
 def test_chunked_matches_whole_on_host_path(monkeypatch, compiled_and_backend) -> None:
@@ -233,7 +215,7 @@ def test_interim_chunk_leaves_prefill_open(compiled_and_backend) -> None:
     slot = table.add_request("r", [1, 2, 3, 4, 5, 6])
     logits = prefill_chunk(compiled, backend, slot, [1, 2, 3, 4], 0, causal_mask_of)
     assert slot.valid_len == 4 and not slot.is_prefill_done
-    assert logits.shape == (1, prefill_bucket(compiled, 4), 128)
+    assert logits.shape == (1, MAX_SEQ, 128)
 
 
 def test_chunks_write_kv_at_absolute_positions(compiled_and_backend) -> None:

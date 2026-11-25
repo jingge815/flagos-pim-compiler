@@ -71,7 +71,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.architectures import Architecture, architecture_of
 from genesim_bridge.cost_extractor import SIDECAR_VERSION
-from runtime.exec_plan_gen import MOE_EXECUTION_MODES
 from genesim_bridge.ir_fingerprint import (
     assert_ir_fingerprint, fingerprint_ir, fusion_signature)
 from genesim_bridge.paths import (ceva_reference_dir, ceva_workspace, genesim_models_dir,
@@ -118,8 +117,8 @@ def _run(cmd: list[str], *, cwd: Path, log_path: Path, env: Optional[dict] = Non
         )
 
 
-def _resolve_moe_execution(model_dir: Path, requested: str | None) -> str:
-    """与编译入口同一份规则：非 MoE 为空串，MoE 缺省跟随 PIM_MOE_DISPATCH。"""
+def _resolve_moe_execution(model_dir: Path) -> str:
+    """与编译入口同一份规则：非 MoE 为空串，MoE 为 exact_dispatch。"""
     import types
 
     from runtime.exec_plan_gen import resolve_moe_execution
@@ -128,7 +127,7 @@ def _resolve_moe_execution(model_dir: Path, requested: str | None) -> str:
     # 传完整配置：MoE 身份由 model_type 与有效字段共同判定，只给专家数
     # 会让 model_type 丢失，单专家/非 qwen3_moe 的判定随之失真。
     cfg = types.SimpleNamespace(**config)
-    return resolve_moe_execution(cfg, requested)
+    return resolve_moe_execution(cfg)
 
 
 def _configured_moe_identity(config: Dict[str, Any]) -> Optional[Dict[str, int]]:
@@ -198,9 +197,6 @@ def step_a_model_ir(
     parser_cmd = ["python", "scripts/model_parser.py",
                   "--model_name", str(model_dir), "--output", str(ir_path),
                   "--execution_dtype", "float16"]
-    if moe_execution:
-        # 执行语义由主链统一选定，parser 不再自己读环境变量猜。
-        parser_cmd += ["--moe-execution", moe_execution]
     _run(parser_cmd, cwd=genesim, log_path=log_dir / "a_model_parser.log")
 
     ir = json.loads(ir_path.read_text())
@@ -1682,8 +1678,6 @@ def step_bcd_export(
     export_cmd = ["python", "scripts/export_pp_placement.py",
                   "--model-dir", str(model_dir), *strategy_args,
                   "--measure-kernel-tiles"]
-    if moe_execution:
-        export_cmd += ["--moe-execution", moe_execution]
     if ir_path is not None:
         export_cmd += ["--ir", str(ir_path)]
     if out_dir is not None:
@@ -2780,12 +2774,11 @@ def ceva_verdict(verdict_path: Path) -> list[str]:
     return [line for line in text.splitlines() if "token 与 baseline" in line]
 
 
-def run_ceva(args: argparse.Namespace, log_dir: Path, moe_execution: str) -> Path:
+def run_ceva(args: argparse.Namespace, log_dir: Path) -> Path:
     """CEVA 后端：我方导出 65 图，交给工作区 run_all.sh 编译、仿真并判定。
 
-    `moe_execution` 是主链解析后的唯一真源（非 MoE 为空串）：缺省解析出的
-    exact_dispatch 也会透传到导出边界、被防线指名拒绝（M0-①），不会静默
-    落成另一种语义。
+    MoE 模型走不到这里：export_gml 自己解析执行语义，exact_dispatch 在导出
+    边界被防线指名拒绝（M0-①），不会静默落成另一种语义。
     """
     workspace = ceva_workspace()
     bundle = workspace / "bundles" / args.run_name
@@ -2794,8 +2787,6 @@ def run_ceva(args: argparse.Namespace, log_dir: Path, moe_execution: str) -> Pat
     export_cmd = [sys.executable, "scripts/export_gml.py",
                   "--ceva-reference", str(ceva_reference_dir()),
                   "--use-opcompiler", "--out-dir", str(bundle)]
-    if moe_execution:
-        export_cmd += ["--moe-execution", moe_execution]
     _run(export_cmd, cwd=_REPO_ROOT, log_path=log_dir / "ceva_export.log")
     print("\n[2] 清单校验（全部文件由我方生成，尺寸与摘要一致）")
     _run([sys.executable, "scripts/verify_gml_artifact.py", str(bundle),
@@ -2828,10 +2819,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-dir", default=None,
                         help="模型目录；架构、产物名与仿真配置从注册表派生。"
                              "默认取 paths 里的 llama2_7b_model_dir")
-    parser.add_argument("--moe-execution", default=None,
-                        choices=MOE_EXECUTION_MODES,
-                        help="MoE 执行语义；缺省跟随 PIM_MOE_DISPATCH。"
-                             "同一次运行里图骨架、放置 sidecar 与仿真都按它。")
     parser.add_argument("--max-requests", type=int, default=None,
                         help="仿真的请求数上限。默认跟随配置；"
                              "慢速测试传 1，只要 prefill 与 decode 各一次")
@@ -2865,9 +2852,9 @@ def main() -> int:
         # 与主链同一份解析真源：缺省语义（现为 exact）也要过 CEVA 边界防线，
         # 不能让「未指定」以空语义静默溜过导出边界。
         model_dir = Path(args.model_dir) if args.model_dir else llama2_7b_model_dir()
-        moe_execution = _resolve_moe_execution(model_dir, args.moe_execution)
+        moe_execution = _resolve_moe_execution(model_dir)
         try:
-            verdict_path = run_ceva(args, log_dir, moe_execution)
+            verdict_path = run_ceva(args, log_dir)
             token_lines = ceva_verdict(verdict_path)
         except StepFailed as exc:
             print(f"\n失败: {exc}", file=sys.stderr)
@@ -2889,7 +2876,7 @@ def main() -> int:
     genesim = genesim_root()
     model_dir = Path(args.model_dir) if args.model_dir else llama2_7b_model_dir()
     model_type, arch = architecture_of(model_dir)
-    moe_execution = _resolve_moe_execution(model_dir, args.moe_execution)
+    moe_execution = _resolve_moe_execution(model_dir)
     tp_width = args.num_dpus // args.num_stages
     # 本次运行的日志与产物按架构/策略/语义/唯一运行号隔离：另一份切分或
     # 另一语义的任务不能删掉这里的产物，本任务也不写任何共享固定目录。

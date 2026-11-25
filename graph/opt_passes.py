@@ -611,6 +611,13 @@ def _slice_arg(graph, arg: Node, dim: int, start: int, length: int) -> Node:
     shaped = _sliced_shape(arg.meta.get(VAL_META_KEY), dim, start, length)
     if shaped is not None:
         sliced.meta[VAL_META_KEY] = shaped
+    exprs = arg.meta.get(SHAPE_EXPR_META_KEY)
+    if exprs is not None:
+        # 被切的维变成静态段长，不再依赖符号 T；其余维照抄。
+        sliced_exprs = list(exprs)
+        if 0 <= dim < len(sliced_exprs):
+            sliced_exprs[dim] = None
+        sliced.meta[SHAPE_EXPR_META_KEY] = sliced_exprs
     return sliced
 
 
@@ -679,14 +686,27 @@ def _resident_bytes(val) -> int:
 MAX_TILE_BLOCKS = 512
 
 
+def _m_extent_is_symbolic(node, out) -> bool:
+    """行数维（输出去掉最后一维后的维）是否依赖符号 T。
+
+    动态图的行窗口是运行期长度：静态 M 切片在 T 小于块界时会切出空段或
+    负段，所以 M 维不进分块候选，预算超限交给 A 路 tt.dot。
+    """
+    exprs = node.meta.get(SHAPE_EXPR_META_KEY)
+    if exprs is None or out is None or out.ndim < 2:
+        return False
+    return any(entry is not None for entry in list(exprs)[:-1])
+
+
 def _tile_plan(node, budget: int, tp_width: int):
     """块数最少且单块工作集不超预算的三维切分。切不开返回 None。
 
     工作集按子块实际驻留的张量算：输入 `M*K`、权重 `N*K`、输出 `M*N`，
     与算子层 `fitsBudget` 同一口径。浮点输入先提升到 float32，字节按
-    提升后的宽度计。M、N、K 三块长度各自取 2 的幂，整维也是候选。
-    K 切成多段时各段输出要相加，所以输出按整段计。块数相同优先保留
-    更长的 K，其次 N，与算子层的取舍一致。块数超过 `MAX_TILE_BLOCKS` 时不切。
+    提升后的宽度计。M、N、K 三块长度各自取 2 的幂，整维也是候选；行数维
+    依赖符号 T 时 M 不切（只切 N、K）。K 切成多段时各段输出要相加，
+    所以输出按整段计。块数相同优先保留更长的 K，其次 N，与算子层的取舍
+    一致。块数超过 `MAX_TILE_BLOCKS` 时不切。
     """
     layout = _gemm_layout(node)
     if layout is None:
@@ -731,7 +751,9 @@ def _tile_plan(node, budget: int, tp_width: int):
                 and _feeds_tail_activation(node))
     k_lengths = [k_extent] if tail_act else _power_lengths(k_extent, 1)
     best = None
-    for m in _power_lengths(rows, 1):
+    m_lengths = [rows] if _m_extent_is_symbolic(node, out) \
+        else _power_lengths(rows, 1)
+    for m in m_lengths:
         for n in _power_lengths(n_extent, n_floor):
             if n < n_extent and n % n_floor:
                 continue
@@ -759,16 +781,22 @@ def _cut(graph, arg, dim: int, start: int, length: int, extent: int):
 
 
 def _annotate(node, part, shape, dtype=None) -> None:
-    """子块继承原节点的设备，输出形状按切出来的大小重算。
+    """子块继承原节点的设备、形状表达式，输出形状按切出来的大小重算。
 
     `dtype` 缺省取原节点的。float16 先提升到 float32 再算时，结果也是
     float32，调用方要显式传入，否则累加会按 float16 把它降回去。
+    表达式整组继承：分块不切符号维（M 维只在非符号时才切），子块与整块
+    的符号维位置一致；不继承的话运行期绑定漏掉子块，包络与实际长度会在
+    之后的算子处撞车。
     """
     part.meta[DEVICE_META_KEY] = node.meta.get(DEVICE_META_KEY)
     out = node.meta.get(VAL_META_KEY)
     dtype = dtype if dtype is not None else out.dtype if out is not None else None
     if dtype is not None:
         part.meta[VAL_META_KEY] = torch.empty(tuple(shape), dtype=dtype)
+    exprs = node.meta.get(SHAPE_EXPR_META_KEY)
+    if exprs is not None:
+        part.meta[SHAPE_EXPR_META_KEY] = list(exprs)
 
 
 def _widen(graph, node, value, shape):
@@ -787,6 +815,9 @@ def _widen(graph, node, value, shape):
     cast.meta[DEVICE_META_KEY] = node.meta.get(DEVICE_META_KEY)
     # 形状取这一段自己的，不取整块输出：子块可能只是一行、一列。
     cast.meta[VAL_META_KEY] = torch.empty(tuple(shape), dtype=torch.float32)
+    exprs = value.meta.get(SHAPE_EXPR_META_KEY)
+    if exprs is not None:
+        cast.meta[SHAPE_EXPR_META_KEY] = list(exprs)
     return cast
 
 

@@ -107,7 +107,7 @@ def test_ep_exact_compact_buffers_on_hosts(ep_model_dir) -> None:
             num_dpus=4, num_tasklets=4, mram_bytes_per_dpu=hw.mram_bytes,
             wram_bytes_per_dpu=65536, dma_align=64),
         num_request_slots=1, num_parallel_slots=1,
-        moe_execution="exact_dispatch")
+        )
 
     num_layers = loaded.config.num_hidden_layers
     for plan_field in ("moe_prefill", "moe_decode"):
@@ -135,12 +135,11 @@ def test_ep_exact_compact_buffers_on_hosts(ep_model_dir) -> None:
                         f"compact 应只规划在宿主 dpu{host}")
 
 
-@pytest.mark.parametrize("moe_execution", ["dynamic_dispatch", "exact_dispatch"])
-def test_ep_16_dpu_generate_matches_hf(ep_model_dir, moe_execution) -> None:
+def test_ep_16_dpu_generate_matches_hf(ep_model_dir) -> None:
     """16 DPU pp4×ep4：贪心生成与 HF 逐 token 一致，专家映射均衡。
 
-    两种分派语义都过：exact×EP 下 dispatch 表段按专家宿主分段写，行数
-    守恒与零命中跳过另有终态断言。
+    exact×EP 下 dispatch 表段按专家宿主分段写，行数守恒与零命中跳过
+    另有终态断言。
     """
     from collections import Counter
 
@@ -164,8 +163,7 @@ def test_ep_16_dpu_generate_matches_hf(ep_model_dir, moe_execution) -> None:
         hw=hw, hardware=PIMHardwareConfig(
             num_dpus=16, num_tasklets=4, mram_bytes_per_dpu=hw.mram_bytes,
             wram_bytes_per_dpu=65536, dma_align=64),
-        num_request_slots=1, num_parallel_slots=1,
-        moe_execution=moe_execution)
+        num_request_slots=1, num_parallel_slots=1)
     backend = NumpyBackend(NumpyBackendConfig(
         num_dpus=16, mram_bytes_per_dpu=1 << 28))
     register_all(backend)
@@ -189,7 +187,7 @@ def test_ep_16_dpu_generate_matches_hf(ep_model_dir, moe_execution) -> None:
 
     nodes = {n.name: n for n in compiled.decode_gm.graph.nodes}
     provenance = _expert_provenance(list(nodes.values()))
-    commands = compiled.decode_plans[0].commands
+    commands = compiled.decode.plan.commands
     dispatch = {
         cmd.id: str(cmd.payload.get("node", ""))
         for cmd in commands
@@ -216,8 +214,6 @@ def test_ep_16_dpu_generate_matches_hf(ep_model_dir, moe_execution) -> None:
             for e in range(NUM_EXPERTS))
         assert max(counts.values()) - min(counts.values()) <= 1
 
-    if moe_execution != "exact_dispatch":
-        return
     # exact 终态断言（末步 = T=1 decode）：行数守恒 topk×T，跳过集恰为零
     # 命中专家，被跳过专家的行级命令一台都没跑。
     dispatch_ids = set(dispatch)
@@ -277,7 +273,6 @@ def test_ep_pp2ep4_exact_matches_hf(ep_model_dir) -> None:
 def test_dpu_to_host_reads_are_war_protected(ep_model_dir) -> None:
     """dpu→host 重分布的读区必须登记在（消费者名, 读取 DPU）上：激活区复用时，
     后写者要 WAR 等它——否则 gather 可能读到被覆盖的旧值（K3 竞态）。"""
-    from collections.abc import Iterable
 
     from contracts.graph_meta import DEVICE_HOST
     from contracts.op_contract import PIMHardwareConfig
@@ -297,32 +292,30 @@ def test_dpu_to_host_reads_are_war_protected(ep_model_dir) -> None:
         hw=hw, hardware=PIMHardwareConfig(
             num_dpus=8, num_tasklets=4, mram_bytes_per_dpu=hw.mram_bytes,
             wram_bytes_per_dpu=65536, dma_align=64),
-        num_request_slots=1, num_parallel_slots=1,
-        moe_execution="dynamic_dispatch")  # EP 测的是动态分派；exact×EP 是 stretch
+        num_request_slots=1, num_parallel_slots=1)
 
-    for plan_obj in compiled.prefill_plans[4]:
-        cmds = plan_obj if isinstance(plan_obj, Iterable) and hasattr(plan_obj, "__iter__") and not hasattr(plan_obj, "commands") else plan_obj.commands
-        edges = {e.edge_id: e for e in compiled.prefill_edges}
-        by_id = {c.id: c for c in cmds}
-        gathers = [c for c in cmds
-                   if c.op in ("host_concat", "host_reduce")
-                   and c.payload.get("edge_id") in edges
-                   and edges[c.payload["edge_id"]].dst_loc.get("device") == DEVICE_HOST]
-        assert gathers, "应存在 dpu→host 收集命令"
-        violations = []
-        for g in gathers:
-            edge = edges[g.payload["edge_id"]]
-            for r in g.reads:
-                for w in cmds:
-                    if w.id <= g.id or w.op == "host_op":
+    cmds = compiled.prefill.plan.commands
+    edges = {e.edge_id: e for e in compiled.prefill_edges}
+    by_id = {c.id: c for c in cmds}
+    gathers = [c for c in cmds
+               if c.op in ("host_concat", "host_reduce")
+               and c.payload.get("edge_id") in edges
+               and edges[c.payload["edge_id"]].dst_loc.get("device") == DEVICE_HOST]
+    assert gathers, "应存在 dpu→host 收集命令"
+    violations = []
+    for g in gathers:
+        edge = edges[g.payload["edge_id"]]
+        for r in g.reads:
+            for w in cmds:
+                if w.id <= g.id or w.op == "host_op":
+                    continue
+                for wa in w.writes:
+                    if wa.loc != r.loc or (wa.offset + wa.length <= r.offset
+                                           or r.offset + r.length <= wa.offset):
                         continue
-                    for wa in w.writes:
-                        if wa.loc != r.loc or (wa.offset + wa.length <= r.offset
-                                               or r.offset + r.length <= wa.offset):
-                            continue
-                        # 同 DPU 后写者必须显式等 gather（gather 是 host 命令，不在 DPU 泳道链上）。
-                        if g.id not in w.waits:
-                            violations.append(
-                                f"cmd{w.id}({w.payload.get('node')}) 重写 {r.loc}@{r.offset} "
-                                f"未等 gather cmd{g.id}({edge.src}->{edge.dst})")
-        assert not violations, "\n".join(violations[:5])
+                    # 同 DPU 后写者必须显式等 gather（gather 是 host 命令，不在 DPU 泳道链上）。
+                    if g.id not in w.waits:
+                        violations.append(
+                            f"cmd{w.id}({w.payload.get('node')}) 重写 {r.loc}@{r.offset} "
+                            f"未等 gather cmd{g.id}({edge.src}->{edge.dst})")
+    assert not violations, "\n".join(violations[:5])

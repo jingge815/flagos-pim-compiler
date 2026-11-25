@@ -1,7 +1,7 @@
-"""exact_dispatch 第三模式的红测：dispatch v2、行级命令与稠密 where 逐位对拍。
+"""exact_dispatch 的验证：dispatch v2、行级命令、路由表逐位与 HF 对拍。
 
-先拆红测（计划 M2③）：本文件在 exact_dispatch 落地前应整文件红——
-模式不被 resolve 接受、计划没有行级命令、尾链还是 where 主机闭包。
+dense_sim / dynamic_dispatch 两路旧模式已随 PIM_MOE_DISPATCH 一并移除，
+本文件只覆盖 exact 这一条路径。
 """
 
 from __future__ import annotations
@@ -40,12 +40,12 @@ def _hf_reference(model, prompt=(1, 2, 3, 4), steps=3):
 
 def _dispatch_cmds_of(compiled):
     """decode 计划里的 dispatch v2（exact 每层一条 host_op）。"""
-    return [c for c in compiled.decode_plans[0].commands
+    return [c for c in compiled.decode.plan.commands
             if c.op == "host_op"
             and str(c.payload.get("node", "")).startswith("moe_dispatch_")]
 
 
-def _compile(model, *, moe_execution, num_dpus=2, num_stages=1, num_windows=1):
+def _compile(model, *, num_dpus=2, num_stages=1, num_windows=1):
     from contracts.op_contract import PIMHardwareConfig
     from graph.strategy import llama_strategy
     from memory.mem_planner import HwBudget
@@ -68,65 +68,49 @@ def _compile(model, *, moe_execution, num_dpus=2, num_stages=1, num_windows=1):
     return compile_llama2(
         loaded, strategy, prefill_seq_len=4, max_seq=16,
         hw=hw, hardware=hardware,
-        num_request_slots=num_windows, num_parallel_slots=num_windows,
-        moe_execution=moe_execution)
+        num_request_slots=num_windows, num_parallel_slots=num_windows)
 
 
 @pytest.fixture(scope="module")
-def exact_dense_pair():
-    """同一份 tiny 模型：exact 与 dense_sim 各编译一份，供逐位对拍。"""
-    from runtime.exec_plan_gen import resolve_moe_execution, moe_execution_default
-
-    cfg = type("C", (), {"model_type": "qwen3_moe",
-                         "num_experts": 4, "num_experts_per_tok": 2})()
-
-    # 2026-11-19 拍板：默认语义已转 exact_dispatch（本夹具显式钉两种模式）。
-    assert moe_execution_default() == "exact_dispatch"
-    assert resolve_moe_execution(cfg, "dense_sim") == "dense_sim"
-
-    model = _moe_model()
-    return _compile(model, moe_execution="exact_dispatch"), _compile(
-        _moe_model(), moe_execution="dense_sim")
+def exact_compiled():
+    """tiny 模型编译出的 exact_dispatch 计划。"""
+    return _compile(_moe_model())
 
 
 # ---------- 模式解析 ----------
 
 
-def test_exact_dispatch_mode_accepted(monkeypatch) -> None:
-    """exact_dispatch 进模式表且为默认（2026-11-19 拍板）；1/0 可显式回退。"""
-    from runtime.exec_plan_gen import (
-        MOE_EXECUTION_MODES, moe_execution_default, resolve_moe_execution)
+def test_exact_dispatch_is_the_only_mode() -> None:
+    """MoE 只支持 exact_dispatch：显式回退值与未知值都在 resolve 处被拒。"""
+    import pytest
+
+    from runtime.exec_plan_gen import EXACT_DISPATCH, resolve_moe_execution
 
     # 最小 qwen3_moe 配置桩：resolve 只看 model_type 与专家数。
     cfg = type("C", (), {"model_type": "qwen3_moe",
                          "num_experts": 4, "num_experts_per_tok": 2})()
 
-    assert "exact_dispatch" in MOE_EXECUTION_MODES
+    assert EXACT_DISPATCH == "exact_dispatch"
+    assert resolve_moe_execution(cfg) == "exact_dispatch"
     assert resolve_moe_execution(cfg, "exact_dispatch") == "exact_dispatch"
-    monkeypatch.delenv("PIM_MOE_DISPATCH", raising=False)
-    assert moe_execution_default() == "exact_dispatch"
-    monkeypatch.setenv("PIM_MOE_DISPATCH", "2")
-    assert moe_execution_default() == "exact_dispatch"
-    monkeypatch.setenv("PIM_MOE_DISPATCH", "exact")
-    assert moe_execution_default() == "exact_dispatch"
-    monkeypatch.setenv("PIM_MOE_DISPATCH", "1")
-    assert moe_execution_default() == "dynamic_dispatch"
-    monkeypatch.setenv("PIM_MOE_DISPATCH", "0")
-    assert moe_execution_default() == "dense_sim"
+    with pytest.raises(ValueError, match="只支持 exact_dispatch"):
+        resolve_moe_execution(cfg, "dense_sim")
+    with pytest.raises(ValueError, match="只支持 exact_dispatch"):
+        resolve_moe_execution(cfg, "dynamic_dispatch")
 
 
 # ---------- 计划结构 ----------
 
 
-def test_exact_plan_replaces_where_tail(exact_dense_pair) -> None:
+def test_exact_plan_replaces_where_tail(exact_compiled) -> None:
     """exact 计划：where 闭包与融合累加退役，行级命令三明治专家链。"""
     import torch
 
     from contracts.op_semantics import GATHER_ROWS_KERNEL, SCATTER_ADD_KERNEL
 
-    compiled = exact_dense_pair[0]
+    compiled = exact_compiled
     nodes = {n.name: n for n in compiled.decode_gm.graph.nodes}
-    cmds = compiled.decode_plans[0].commands
+    cmds = compiled.decode.plan.commands
 
     # 尾链退役：没有 where 主机闭包，也没有融合加法闭包。
     where_nodes = {n.name for n in nodes.values()
@@ -149,11 +133,11 @@ def test_exact_plan_replaces_where_tail(exact_dense_pair) -> None:
                    for c in row_cmds)
 
 
-def test_exact_expert_chain_reads_compact(exact_dense_pair) -> None:
+def test_exact_expert_chain_reads_compact(exact_compiled) -> None:
     """专家链首层 linear 不再读 xs 原缓冲，改读 gather 写的紧凑缓冲。"""
-    compiled = exact_dense_pair[0]
+    compiled = exact_compiled
     nodes = {n.name: n for n in compiled.decode_gm.graph.nodes}
-    cmds = compiled.decode_plans[0].commands
+    cmds = compiled.decode.plan.commands
 
     # xs = gate linear 的输入（MoE 公共输入）；dense 计划里专家 gate/up_proj
     # 直接读它。exact 里同形状不同偏移——每台 DPU 一条输入读访问，且不等于
@@ -190,7 +174,7 @@ def test_exact_expert_chain_reads_compact(exact_dense_pair) -> None:
         f"每台 DPU 至多 2 个紧凑缓冲地址（2 层），实际 {per_dpu}")
 
 
-def test_exact_dispatch_writes_rows_and_tables(exact_dense_pair) -> None:
+def test_exact_dispatch_writes_rows_and_tables(exact_compiled) -> None:
     """运行一步：moe_rows 全专家登记行数，零命中进 gate_skips，行数守恒。"""
     import torch
 
@@ -199,7 +183,7 @@ def test_exact_dispatch_writes_rows_and_tables(exact_dense_pair) -> None:
     from runtime.executor import run_decode_loop
     from runtime.kernels import register_all
 
-    compiled = exact_dense_pair[0]
+    compiled = exact_compiled
     backend = NumpyBackend(NumpyBackendConfig(num_dpus=2, mram_bytes_per_dpu=1 << 28))
     register_all(backend)
     load_weights(compiled, backend)
@@ -244,15 +228,7 @@ def _decode_tokens(compiled, prompt, steps, num_dpus=2):
     return list(got), backend
 
 
-def test_exact_matches_dense_bitwise(exact_dense_pair) -> None:
-    """exact 与 dense_sim 同权重解码逐位一致（贪心 token 序列）。"""
-    exact, dense = exact_dense_pair
-    got_exact, _ = _decode_tokens(exact, [1, 2, 3, 4], 3)
-    got_dense, _ = _decode_tokens(dense, [1, 2, 3, 4], 3)
-    assert got_exact == got_dense, f"exact={got_exact} dense={got_dense}"
-
-
-def test_exact_matches_hf_sparse(exact_dense_pair) -> None:
+def test_exact_matches_hf_sparse(exact_compiled) -> None:
     """exact 解码与 HF 稀疏前向参考一致——精确行数不丢 token。"""
     import torch
     from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
@@ -266,7 +242,7 @@ def test_exact_matches_hf_sparse(exact_dense_pair) -> None:
     ref = ref_model.generate(torch.tensor([[1, 2, 3, 4]]),
                              max_new_tokens=3, do_sample=False)
 
-    exact = exact_dense_pair[0]
+    exact = exact_compiled
     got, backend = _decode_tokens(exact, [1, 2, 3, 4], 3)
     assert got == ref[0][4:].tolist(), f"exact={got} hf={ref[0][4:].tolist()}"
     # 零命中专家真的零提交：跳过集非空且每层跳过 E-topk 个。
@@ -316,7 +292,7 @@ def _step_snapshots(compiled, steps):
     return backend, snaps
 
 
-def test_exact_skip_set_matches_moe_rows(exact_dense_pair) -> None:
+def test_exact_skip_set_matches_moe_rows(exact_compiled) -> None:
     """零命中一致性：T=1 decode 必有 E-topk=2 个零命中专家，且真的零提交。
 
     第 0 步是 T=4 的 prompt（可能全命中），第 1 步起是 T=1 decode；快照取
@@ -328,7 +304,7 @@ def test_exact_skip_set_matches_moe_rows(exact_dense_pair) -> None:
     from contracts.op_semantics import GATHER_ROWS_KERNEL, SCATTER_ADD_KERNEL
     from runtime.kernels import register_all
 
-    compiled = exact_dense_pair[0]
+    compiled = exact_compiled
     backend, snaps = _step_snapshots(compiled, steps=2)
     assert len(snaps) == 2, "每步应各有一份快照"
 
@@ -337,7 +313,7 @@ def test_exact_skip_set_matches_moe_rows(exact_dense_pair) -> None:
     zero_hit = {}
     for (lane, gate_id), skips in sorted(cur["skips"].items()):
         if gate_id not in dispatch_ids:
-            continue  # 只看 exact 的 dispatch v2，dense 门控另测
+            continue  # 只看 dispatch v2，不是本层门控的统计跳过
         rows = {e: cur["rows"].get((lane, gate_id, e)) for e in range(4)}
         assert None not in rows.values(), f"dispatch {gate_id} 行数登记不全"
         assert skips == {e for e, k in rows.items() if k == 0}, (
@@ -397,7 +373,7 @@ def test_exact_skip_set_matches_moe_rows(exact_dense_pair) -> None:
                     f"命中专家 {expert} 应执行 gather+scatter×2DPU=4 次，实得 {n}")
 
 
-def test_exact_routing_tables_bitwise(exact_dense_pair) -> None:
+def test_exact_routing_tables_bitwise(exact_compiled) -> None:
     """路由表逐位：idx/w 表段内容与 dispatch 实读的 mask 重算按字节一致。
 
     dispatch 闭包前两个 int 是（掩码、路由权重）两条 scatter 的命令号；
@@ -412,7 +388,7 @@ def test_exact_routing_tables_bitwise(exact_dense_pair) -> None:
     from runtime.executor import run_decode_loop
     from runtime.kernels import register_all
 
-    compiled = exact_dense_pair[0]
+    compiled = exact_compiled
     dispatch = _dispatch_cmds_of(compiled)
     assert dispatch
     closure_ids = {}
@@ -494,12 +470,12 @@ def test_exact_routing_tables_bitwise(exact_dense_pair) -> None:
                     f"{cmd.payload['node']} 专家 {expert} DPU{dpu} w 表不符")
 
 
-def test_exact_compact_buffers_shared(exact_dense_pair) -> None:
+def test_exact_compact_buffers_shared(exact_compiled) -> None:
     """紧凑缓冲共享：同层各专家 compact 规划到同一地址；gather 随链惰性
     发射（前序专家命令之后、waits 含前序专家命令），不再 dispatch 后整批预发。"""
     from collections import defaultdict
 
-    compiled = exact_dense_pair[0]
+    compiled = exact_compiled
     for plan_field in ("moe_prefill", "moe_decode"):
         for plan in compiled.mem_plans.values():
             by_layer = defaultdict(set)
@@ -511,7 +487,7 @@ def test_exact_compact_buffers_shared(exact_dense_pair) -> None:
                 assert len(offsets) == 1, (
                     f"{plan_field} 层 {layer} 紧凑缓冲未共享: {sorted(offsets)}")
 
-    cmds = compiled.decode_plans[0].commands
+    cmds = compiled.decode.plan.commands
     pos = {c.id: i for i, c in enumerate(cmds)}
     by_id = {c.id: c for c in cmds}
     gathers = sorted(
@@ -533,7 +509,7 @@ def test_exact_compact_buffers_shared(exact_dense_pair) -> None:
         assert prev_waits, f"{g.payload['node']} 缺前序专家的 WAR 等待"
 
 
-def test_exact_scatter_waw_chain(exact_dense_pair) -> None:
+def test_exact_scatter_waw_chain(exact_compiled) -> None:
     """scatter 的 WAW 链：发射序专家升序，RAW 地址依赖找到前一条写者。
 
     静态 waits 经 fold_waits 折叠——同 DPU 前驱只留末位（同泳道按计划序
@@ -545,7 +521,7 @@ def test_exact_scatter_waw_chain(exact_dense_pair) -> None:
     from contracts.op_semantics import SCATTER_ADD_KERNEL
     from runtime.dependency import deps_of
 
-    plan = exact_dense_pair[0].decode_plans[0].commands
+    plan = exact_compiled.decode.plan.commands
     cmds = [c for c in plan
             if c.op == "launch" and c.payload.get("kernel") == SCATTER_ADD_KERNEL]
     by_chain = defaultdict(list)
@@ -570,7 +546,7 @@ def test_exact_scatter_waw_chain(exact_dense_pair) -> None:
                 f"前序写者（专家 {prev.payload['expert']}，id={prev.id}）")
 
 
-def test_exact_kernel_cache_bounded(exact_dense_pair) -> None:
+def test_exact_kernel_cache_bounded(exact_compiled) -> None:
     """行级内核按包络形状编一次：多跑几步缓存条目数不涨，形状签名全同。"""
     import torch
 
@@ -580,11 +556,11 @@ def test_exact_kernel_cache_bounded(exact_dense_pair) -> None:
     from runtime.compile import causal_mask_of, load_weights
     from runtime.executor import run_decode_loop
 
-    compiled = exact_dense_pair[0]
+    compiled = exact_compiled
     # 结构：同一内核的所有命令形状键一致——缓存键只含包络，行数不进键。
     for kernel in (GATHER_ROWS_KERNEL, SCATTER_ADD_KERNEL):
         sigs = {(tuple(c.payload["arg_shapes"]), c.payload["out_shape"])
-                for c in compiled.decode_plans[0].commands
+                for c in compiled.decode.plan.commands
                 if c.op == "launch" and c.payload.get("kernel") == kernel}
         assert len(sigs) == 1, f"{kernel} 形状签名不唯一：{sigs}"
 
@@ -618,7 +594,7 @@ def test_exact_topk_equals_experts() -> None:
 
     model = _moe_model(num_experts=2)
     expect = _hf_reference(model)
-    compiled = _compile(model, moe_execution="exact_dispatch")
+    compiled = _compile(model)
 
     backend = NumpyBackend(NumpyBackendConfig(num_dpus=2, mram_bytes_per_dpu=1 << 28))
     register_all(backend)
@@ -630,7 +606,7 @@ def test_exact_topk_equals_experts() -> None:
     assert list(got) == expect, f"exact={list(got)} hf={expect}"
 
     # 计划里行级命令减半：2 层 × 2 专家 × 2 DPU = 8 条 gather。
-    gathers = [c for c in compiled.decode_plans[0].commands
+    gathers = [c for c in compiled.decode.plan.commands
                if c.op == "launch"
                and c.payload.get("kernel") == "pim.gather_rows"]
     assert len(gathers) == 8
@@ -645,7 +621,7 @@ def test_exact_norm_topk_prob_false() -> None:
     """norm_topk_prob=False 语义：不重归一的原始 softmax 权重照样逐位对 HF。"""
     model = _moe_model(norm_topk_prob=False)
     expect = _hf_reference(model)
-    compiled = _compile(model, moe_execution="exact_dispatch")
+    compiled = _compile(model)
     got, _backend = _decode_tokens(compiled, [1, 2, 3, 4], 3)
     assert got == expect, f"exact={got} hf={expect}"
 
@@ -657,12 +633,12 @@ def test_exact_pp_hosting_subset_matches_hf() -> None:
     KeyError；tiny 全复制（pp=1）测不出，此处锁住宿主子集路径。
     """
     model = _moe_model(num_layers=4, num_experts=4)
-    compiled = _compile(model, moe_execution="exact_dispatch",
+    compiled = _compile(model,
                         num_dpus=4, num_stages=2)
     # 结构断言：4 层各宿主在两个 DPU 上，前后段宿主集不相交——否则本
     # 测试退化成全复制，锁不住 PP 路径。
     hosts: dict[int, set] = {}
-    for c in compiled.decode_plans[0].commands:
+    for c in compiled.decode.plan.commands:
         node = str(c.payload.get("node", ""))
         if node.startswith("moe:gather:"):
             hosts.setdefault(int(node.split(":")[2]), set()).add(c.dpu_id)
@@ -690,9 +666,9 @@ def test_exact_pp_no_grad_export_acc_land_on_consumers() -> None:
     model = _moe_model(num_layers=4, num_experts=4)
     expect = _hf_reference(model, steps=3)
     with torch.set_grad_enabled(False):
-        exact = _compile(model, moe_execution="exact_dispatch",
+        exact = _compile(model,
                          num_dpus=4, num_stages=2)
-    exact_grad = _compile(model, moe_execution="exact_dispatch",
+    exact_grad = _compile(model,
                           num_dpus=4, num_stages=2)
 
     for gm, plan_field in ((exact.prefill_gm, "moe_prefill"),

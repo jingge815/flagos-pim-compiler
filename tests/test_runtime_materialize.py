@@ -71,16 +71,9 @@ def _compile(model, hw, hardware, **kwargs):
 
 @pytest.fixture(scope="module")
 def dynamic_compiled(small_model, hw_and_hardware):
-    """动态编译：窗口池 8、并发宽度默认 min(4, 8, 4)。"""
+    """编译产物：窗口池 8、并发宽度默认 min(4, 8, 4)。"""
     hw, hardware = hw_and_hardware
-    return _compile(small_model, hw, hardware, dynamic=True,
-                    act_pool_slots=POOL)
-
-
-@pytest.fixture(scope="module")
-def static_compiled(small_model, hw_and_hardware):
-    hw, hardware = hw_and_hardware
-    return _compile(small_model, hw, hardware)
+    return _compile(small_model, hw, hardware, act_pool_slots=POOL)
 
 
 def _plan_signature(plan):
@@ -135,40 +128,17 @@ def test_materialize_rejects_overflowing_geometry(dynamic_compiled) -> None:
         materialize(shrunk, 1)
 
 
-def test_dynamic_compile_records_pool_and_width(dynamic_compiled) -> None:
+def test_compile_records_pool_and_width(dynamic_compiled) -> None:
     compiled = dynamic_compiled
-    assert compiled.compile_mode == "dynamic"
     assert compiled.num_parallel_slots == 4
     assert compiled.decode_window_template.spec.pool == POOL
     assert compiled.prefill_window_template is not None
-    # 编译产物只留窗口 0：动态路径不再展开多窗口。
-    assert len(compiled.decode_plans) == 1
-    assert len(compiled.prefill_plans[compiled.prefill_seq_len]) == 1
-
-
-def test_static_compile_keeps_window_expansion(static_compiled) -> None:
-    """静态路径行为不变：模板为空、窗口表按并行数展开、默认宽度 2。"""
-    compiled = static_compiled
-    assert compiled.compile_mode == "static"
-    assert compiled.decode_window_template is None
-    assert compiled.prefill_window_template is None
-    assert compiled.num_parallel_slots == 2
-    assert len(compiled.decode_plans) == compiled.num_parallel_slots
-    assert len(compiled.prefill_plans[compiled.prefill_seq_len]) \
-        == compiled.num_parallel_slots
-
-
-def test_static_rejects_act_pool_slots(static_compiled, small_model,
-                                       hw_and_hardware) -> None:
-    hw, hardware = hw_and_hardware
-    with pytest.raises(ValueError, match="act_pool_slots"):
-        _compile(small_model, hw, hardware, act_pool_slots=POOL)
 
 
 def test_env_overrides_pool(small_model, hw_and_hardware, monkeypatch) -> None:
     monkeypatch.setenv("PIM_ACT_POOL_SLOTS", "5")
     hw, hardware = hw_and_hardware
-    compiled = _compile(small_model, hw, hardware, dynamic=True)
+    compiled = _compile(small_model, hw, hardware)
     assert compiled.decode_window_template.spec.pool == 5
     assert compiled.num_parallel_slots == 4
 

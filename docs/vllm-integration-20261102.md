@@ -24,7 +24,7 @@ vLLM V1 引擎
 | 块号以 vLLM 为唯一真源 | `runtime/executor.py::KVBlockTable` | `vllm-block-table-20261101.md` | `test_vllm_block_table.py` |
 | 前缀缓存 | `_sync_cached`、共享块只读 | `vllm-prefix-cache-20261101.md` | `test_prefix_cache.py` |
 | 分块 prefill | `_prefill_step`、`runtime/prefill.py` | `vllm-chunked-prefill-20261101.md` | `test_chunked_prefill.py` |
-| prefill 分桶 | `compile_llama2(prefill_seq_lens=)` | `vllm-prefill-buckets-20261101.md` | `test_prefill_buckets.py` |
+| ~~prefill 分桶~~（已删除） | 动态图按实际长度绑定形状，桶机制与该文档/测试于 2026-11-24 移除 | `docs/switch-removal-20261124.md` | `test_dynamic_shape_compile.py` |
 | 融合 prefill | `runtime/kernels.py` 的融合路径 | `vllm-fused-prefill-20261101.md` | 见该文档 |
 | 抢占恢复 | `_sync_cached` 的 `resumed` 分支 | `vllm-preemption-20261102.md` | `test_preemption.py` |
 | 自动定容 | `runtime/compile.py::_max_slots` | `kv-auto-capacity-20261102.md` | `test_auto_capacity.py` |

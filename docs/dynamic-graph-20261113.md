@@ -1,5 +1,7 @@
 # 静态图 → 动态图分层改造（D0–D2-lite，2026-11-13）
 
+> **2026-11-24 状态更新**：`PIM_DYN_SHAPE` / `PIM_RUNTIME_MODE` / `PIM_MOE_DISPATCH` 三个回退开关已删除，动态图编译与 MoE exact_dispatch 是唯一路径；本文中静态基线对照、多模式语义与开关用法为历史记录，现行口径见 `docs/switch-removal-20261124.md`。
+
 ## 概述
 
 把「编译期决策、运行期照表执行」的静态蓝图改造成 host 驱动的动态图。边界：运行期动态绑定形状、选择子图、按依赖调度；设备只执行预编译 kernel，不做设备内分支 / DPU 直连 / 逐 op JIT。静态路径保持默认、逐字节兼容，`dynamic` 均为显式 opt-in。

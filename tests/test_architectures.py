@@ -111,8 +111,7 @@ def gqa_model():
         max_position_embeddings=MAX_SEQ, **MODEL_KWARGS)).eval().to(torch.float16)
 
 
-def _compile_and_load(model, strategy, num_request_slots=2, num_parallel_slots=2,
-                      *, moe_dispatch=None):
+def _compile_and_load(model, strategy, num_request_slots=2, num_parallel_slots=2):
     """编译 + 建后端 + 装权重，供各架构的数值测试共用。"""
     hw = HwBudget(mram_bytes=1 << 28, align=64, sys_reserve_bytes=1 << 20)
     hardware = PIMHardwareConfig(
@@ -124,8 +123,7 @@ def _compile_and_load(model, strategy, num_request_slots=2, num_parallel_slots=2
         kv_slot_tokens=4, num_parallel_slots=num_parallel_slots)
     backend = NumpyBackend(NumpyBackendConfig(
         num_dpus=NUM_DPUS, mram_bytes_per_dpu=hw.mram_bytes,
-        num_parallel_slots=compiled.num_parallel_slots,
-        moe_dispatch=moe_dispatch))
+        num_parallel_slots=compiled.num_parallel_slots))
     register_all(backend)
     load_weights(compiled, backend)
     return compiled, backend
@@ -400,9 +398,10 @@ def test_single_expert_moe_keeps_moe_execution_semantics() -> None:
     from runtime.exec_plan_gen import resolve_moe_execution
 
     cfg = _single_expert_config()
-    # 默认语义随 2026-11-19 拍板转 exact_dispatch（1 专家同样是合法 exact 配置）。
+    # 执行语义只剩 exact_dispatch（2026-11-24 移除 dense/dynamic 两路旧开关）。
     assert resolve_moe_execution(cfg) == "exact_dispatch"
-    assert resolve_moe_execution(cfg, "dense_sim") == "dense_sim"
+    with pytest.raises(ValueError, match="只支持 exact_dispatch"):
+        resolve_moe_execution(cfg, "dense_sim")
     assert graph_tiling_enabled(cfg, None) is False
     # 真正的 dense 配置不携带 MoE 字段，行为必须不变。
     dense = Qwen3Config(hidden_size=64, intermediate_size=128,
@@ -469,27 +468,21 @@ def test_static_moe_forward_masks_unselected_expert_overflow(
 
 def test_qwen3_moe_unselected_overflow_matches_hf(
         qwen3_moe_overflow_model) -> None:
-    """导出/执行全链：稠密模拟与动态分派两态都与 HF 原始稀疏前向一致。"""
+    """导出/执行全链：exact 行级分派与 HF 原始稀疏前向一致。"""
     model, path = qwen3_moe_overflow_model
     loaded = ARCHITECTURES["qwen3_moe"].load(str(path))
     strategy = ARCHITECTURES["qwen3_moe"].strategy(NUM_DPUS, loaded.config)
     prompt = torch.tensor(PROMPTS[0])
 
-    def generate(*, moe_dispatch=None) -> list:
-        compiled, backend = _compile_and_load(
-            loaded, strategy, num_request_slots=1, num_parallel_slots=1,
-            moe_dispatch=moe_dispatch)
-        return run_decode_loop(
-            compiled, backend, prompt_ids=prompt, max_new_tokens=MAX_NEW_TOKENS,
-            eos_id=-1, sample_fn=_greedy, causal_mask_of=causal_mask_of)
-
-    dispatch = generate()
-    dense = generate(moe_dispatch=False)
+    compiled, backend = _compile_and_load(
+        loaded, strategy, num_request_slots=1, num_parallel_slots=1)
+    got = run_decode_loop(
+        compiled, backend, prompt_ids=prompt, max_new_tokens=MAX_NEW_TOKENS,
+        eos_id=-1, sample_fn=_greedy, causal_mask_of=causal_mask_of)
     ref = model.generate(prompt.unsqueeze(0), max_new_tokens=MAX_NEW_TOKENS,
                          do_sample=False)
     expected = ref[0][len(PROMPTS[0]):].tolist()
-    assert dispatch == expected, "动态分派路径被未选中专家的溢出污染"
-    assert dense == expected, "稠密模拟路径被未选中专家的溢出污染"
+    assert got == expected, "分派路径被未选中专家的溢出污染"
 
 
 def test_moe_gate_ops_stay_on_host() -> None:

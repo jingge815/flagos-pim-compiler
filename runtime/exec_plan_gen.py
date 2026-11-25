@@ -33,19 +33,10 @@ from runtime.dependency import (
     overlap,
     war_waits as _war_waits,
 )
-from runtime.shape_bind import dynamic_shape_enabled
 
-# MoE 执行语义。图编译器与 GeneSim 共用这些取值；默认跟随 PIM_MOE_DISPATCH。
-MOE_EXECUTION_MODES = ("dense_sim", "dynamic_dispatch", "exact_dispatch")
-
-
-def moe_execution_default() -> str:
-    """编译配置的默认执行语义：默认 exact 精确行数（2026-11-19 用户拍板），
-    PIM_MOE_DISPATCH=1 动态分派、0 稠密模拟可显式回退。"""
-    raw = os.environ.get("PIM_MOE_DISPATCH", "2")
-    if raw in ("2", "exact"):
-        return "exact_dispatch"
-    return "dense_sim" if raw == "0" else "dynamic_dispatch"
+# MoE 执行语义：只保留 exact_dispatch（2026-11-19 拍板精确行数，
+# 2026-11-24 dense_sim / dynamic_dispatch 两路随旧开关一并移除）。
+EXACT_DISPATCH = "exact_dispatch"
 
 
 def is_moe_config(cfg) -> bool:
@@ -65,7 +56,7 @@ def resolve_moe_execution(cfg, requested: str | None = None) -> str:
     """按模型配置确定执行语义；非 MoE 模型不得带语义，未知取值直接报错。
 
     这一份值由 `compile_llama2` 同时写入执行计划、放置 sidecar 与仿真 IR，
-    各入口不再各自读环境变量或硬编。
+    各入口不再各自读环境变量或硬编。MoE 只支持 exact_dispatch。
     """
     if not is_moe_config(cfg):
         if requested not in (None, ""):
@@ -84,11 +75,10 @@ def resolve_moe_execution(cfg, requested: str | None = None) -> str:
     if not 1 <= top_k <= num_experts:
         raise ValueError(
             f"num_experts_per_tok={top_k} 越界 [1, {num_experts}]")
-    mode = moe_execution_default() if requested is None else requested
-    if mode not in MOE_EXECUTION_MODES:
+    if requested not in (None, "", EXACT_DISPATCH):
         raise ValueError(
-            f"未知 MoE 执行语义 {mode!r}：只认 {MOE_EXECUTION_MODES}")
-    return mode
+            f"未知 MoE 执行语义 {requested!r}：只支持 {EXACT_DISPATCH}")
+    return EXACT_DISPATCH
 
 
 def _moe_layer_of(node: Node, marker: str) -> int | None:
@@ -179,27 +169,6 @@ def _expert_tag_of(provenance: dict[str, tuple | None], node: Node) -> tuple[int
     """节点的唯一专家归属；多专家或无归属返回 None。"""
     value = provenance.get(node.name)
     return value if isinstance(value, tuple) and value[1] is not None else None
-
-
-def _emit_moe_dispatch(builder, layer: int, route_cmd_id: int) -> int:
-    """发一个 dispatch host_op：读 top-k 选中掩码，把本步无 token 命中的专家
-    写进跳过集。
-
-    命中条件只能是选中索引生成的布尔掩码：路由权重在 softmax/重归一化后
-    可能下溢为 0，用它判命中会把已选中的专家错误跳过。跳过集键
-    (lane_key, 本命令号)：并发窗口各写各的，互不覆盖；被跳过的专家 launch
-    已 waits 本命令，读到的一定是本步的结果。
-    """
-    def fn(hal, cmd):
-        selected_mask = hal.result_of(route_cmd_id)
-        lane = hal.current_lane_key()
-        hit = selected_mask.any(dim=0)
-        hal.gate_skips[(lane, cmd.id)] = {
-            int(i) for i in (~hit).nonzero().flatten().tolist()}
-
-    return builder.append(
-        "host_op", None, {"node": f"moe_dispatch_{layer}", "fn": fn},
-        [], [], [route_cmd_id]).id
 
 
 # exact_dispatch 的合成边号：负数与真实通信边永不冲突，只进 payload 备查。
@@ -297,7 +266,7 @@ def _emit_moe_gather(
     紧凑缓冲全专家共享一份地址（专家链按序执行），gather 随链首个节点
     惰性发射而不是 dispatch 后整批预发——WAR 边（同地址上前一链的读者）
     与计划序同向，单工作流不会等到更晚提交的同流命令。行级命令带
-    (gate, expert) 标签：零命中专家整支不提交，与 dense 的门控跳过同机制。
+    (gate, expert) 标签：零命中专家整支不提交。
     """
     compact = buffers[f"moe:compact:{topo.layer}:{expert}"]
     idx = buffers[f"moe:idx:{topo.layer}"]
@@ -718,7 +687,7 @@ def _clamped_rows(hal, entry: CommPlanEntry) -> int | None:
     多 T 轴或 T 不在最外层非单位维的条目保持包络：行宽/内层步长会变，
     按行前缀裁剪会写错位置。
     """
-    if not dynamic_shape_enabled() or hal.bound_num_tokens is None:
+    if hal.bound_num_tokens is None:
         return None
     if len(entry.t_axes) != 1:
         return None
@@ -858,14 +827,14 @@ def build_execution_plan(
     sdpa_info_of: "Callable[[Node], dict | None] | None" = None,
     num_tasklets: int = 4,
     placed_elem_bytes=None,
-    moe_execution: str = "dense_sim",
+    moe_execution: str = "",
     moe_buffers: dict | None = None,
 ) -> CompiledPlan:
     """从图、通信计划和内存依赖构建按拓扑顺序执行的命令计划。
 
     `moe_execution="exact_dispatch"` 时走精确行数发射：按 `moe_exact_topology`
     抑制 dense 尾链，专家链改读紧凑缓冲，行级命令按 `moe_buffers`（plan_dpu
-    预规划的 MoE 路由缓冲）定地址；dense/dynamic 两模式不碰这些参数。
+    预规划的 MoE 路由缓冲）定地址；非 MoE 模型传空串，不碰这些参数。
     """
     if hardware.num_tasklets != num_tasklets:
         raise ValueError(
@@ -880,8 +849,9 @@ def build_execution_plan(
     # 每个节点的唯一专家归属，供整条专家子图（含分块/通信）统一打标。
     provenance = _expert_provenance(nodes)
     # exact_dispatch：拓扑分析产物——抑制集、链上 xs 读者重定向、出口落地
-    # 重定向、down_proj 输出定位、路由 scatter 定位。
-    exact = moe_execution == "exact_dispatch"
+    # 重定向、down_proj 输出定位、路由 scatter 定位。执行语义只剩 exact，
+    # 非空即为 MoE。
+    exact = bool(moe_execution)
     exact_topo: dict[int, MoELayerTopology] = {}
     exact_suppress: set[str] = set()
     chain_redirect: dict[str, tuple[int, int]] = {}
@@ -1196,21 +1166,9 @@ def build_execution_plan(
         # 生成主机计算命令。
         cmd = _emit_host_op(builder, node, host_handler_of)
         builder.register_reader(node.name, None, cmd.id)
-        # MoE 门控的 scatter 落地后紧跟一个 dispatch：只有 top-k 选中掩码
-        # （布尔输出）才是命中来源；权重 scatter 的输出只用于加权，不能
-        # 再发一个 dispatch 覆盖同一层的门控。
-        # dtype 从统一 IR 的 spec 读（`meta["val"]` 的 dtype 只允许在
-        # spec_prop 里进入 IR）；掩码 scatter 是唯一的布尔 scatter。
-        # exact：布尔 scatter 不再触发 dense dispatch，改由下面的路由
-        # 权重 scatter 触发 dispatch v2。
-        spec = node.meta.get(SPEC_META_KEY)
-        if (node.target in (torch.ops.aten.scatter.src,
-                            torch.ops.aten.scatter.value)
-                and spec is not None and spec.dtype == "bool"):
-            layer = _moe_layer_of(node, "mlp.gate.weight")
-            if layer is not None and not exact:
-                dispatch_by_layer[layer] = _emit_moe_dispatch(builder, layer, cmd.id)
-        elif exact and node.name in routing_layers:
+        # MoE 路由权重 scatter 落地后紧跟 dispatch v2：算每专家 k_e/idx/w
+        # 并写设备路由表；选中掩码 scatter 只是它的上游输入。
+        if exact and node.name in routing_layers:
             topo = exact_topo[routing_layers[node.name]]
             dispatch_by_layer[topo.layer] = _emit_moe_exact_dispatch(
                 builder, topo,

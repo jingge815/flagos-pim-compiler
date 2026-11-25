@@ -1,5 +1,7 @@
 # 技术文档：静态计算图 → host 驱动动态图（dyn-graph）
 
+> **2026-11-24 状态更新**：`PIM_DYN_SHAPE` / `PIM_RUNTIME_MODE` / `PIM_MOE_DISPATCH` 三个回退开关已删除，动态图编译与 MoE exact_dispatch 是唯一路径；本文中静态基线对照、多模式语义与开关用法为历史记录，现行口径见 `docs/switch-removal-20261124.md`。
+
 > 文档编号：techdoc-dyn-graph-20261116
 > 创建日期：2026-11-16
 > 关联文档：request-dyn-graph-20261116、design-dyn-graph-20261116、implement-dyn-graph-20261116、review-dyn-graph-20261116-round01/02/03、dynamic-graph-20261113（过程日志）

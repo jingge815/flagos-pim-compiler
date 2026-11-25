@@ -1,41 +1,14 @@
-"""验证 D0 改造：静态路径默认不变，动态入口显式未实现。"""
+"""验证依赖推导助手经 exec_plan_gen 再导出且语义不变。"""
 
 from __future__ import annotations
 
-import dataclasses
-import inspect
 import sys
 from pathlib import Path
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from contracts.exec_plan import Access, ExecutionPlan
+from contracts.exec_plan import Access
 from runtime import dependency, exec_plan_gen
-from runtime.compile import (
-    CompiledModel,
-    compile_llama2,
-    export_annotated_graph,
-)
-from runtime.executor import execute_plan
-
-
-def test_dynamic_entry_points_default_to_static() -> None:
-    assert inspect.signature(compile_llama2).parameters["dynamic"].default is False
-    assert (
-        inspect.signature(export_annotated_graph)
-        .parameters["dynamic_shapes"].default is None
-    )
-    assert inspect.signature(execute_plan).parameters["mode"].default == "static"
-
-    fields = {item.name: item for item in dataclasses.fields(CompiledModel)}
-    assert fields["compile_mode"].default == "static"
-
-
-def test_unknown_execute_mode_is_rejected() -> None:
-    with pytest.raises(ValueError):
-        execute_plan(ExecutionPlan([]), None, mode="bogus")
 
 
 def test_dependency_helpers_are_reexported() -> None:

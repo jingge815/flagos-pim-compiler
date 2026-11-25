@@ -65,9 +65,8 @@ def _run(model_dir: Path, config: dict) -> dict:
     chunked = bool(config.get("chunked", False))
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     os.environ["PIM_PARALLEL_SLOTS"] = str(config.get("parallel_slots", 2))
-    # 分块预填充的预算不能超过最长 prefill 桶；整段预填充按 32 建桶。
+    # 分块预填充的预算不能超过编译包络。
     os.environ["PIM_PREFILL_SEQ_LEN"] = str(16 if chunked else PREFILL_LEN)
-    os.environ.pop("PIM_PREFILL_SEQ_LENS", None)
     os.environ.setdefault("PIM_MRAM_BYTES", str(1 << 28))
 
     from vllm import LLM, SamplingParams

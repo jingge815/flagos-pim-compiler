@@ -1,4 +1,4 @@
-"""验证小 MoE 在动态形状绑定下与静态基线逐 token 一致。
+"""验证小 MoE 在动态形状绑定下与 HF PyTorch 贪心逐 token 一致。
 
 4L 真实 MoE 暴露过“融合节点丢表达式 / T 在中间维”两类问题；这里用
 随机小模型把注意力、路由分派和形状绑定串起来回归。
@@ -9,7 +9,6 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
 import torch
 from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
@@ -38,7 +37,7 @@ MODEL_CONFIG = Qwen3MoeConfig(
     norm_topk_prob=True)
 
 
-def _compile(model, dynamic: bool):
+def _compile(model):
     hw = HwBudget(mram_bytes=1 << 28, align=64, sys_reserve_bytes=1 << 20)
     hardware = PIMHardwareConfig(
         num_dpus=NUM_DPUS, num_tasklets=4, mram_bytes_per_dpu=hw.mram_bytes,
@@ -47,7 +46,7 @@ def _compile(model, dynamic: bool):
     compiled = compile_llama2(
         model, strategy, prefill_seq_len=PREFILL_SEQ_LEN, max_seq=MAX_SEQ,
         hw=hw, hardware=hardware, num_request_slots=1,
-        kv_slot_tokens=MAX_SEQ, dynamic=dynamic)
+        kv_slot_tokens=MAX_SEQ)
     backend = NumpyBackend(NumpyBackendConfig(
         num_dpus=NUM_DPUS, mram_bytes_per_dpu=hw.mram_bytes))
     register_all(backend)
@@ -64,6 +63,17 @@ def _tokens(compiled, backend, prompt: list[int]) -> list[int]:
     ]
 
 
+def _hf_tokens(model, prompt: list[int]) -> list[int]:
+    """HF 贪心参照：禁用提前停止，保证与我们逐 token 对齐。"""
+    ref = model.generate(
+        input_ids=torch.tensor([prompt], dtype=torch.long),
+        max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
+        min_new_tokens=MAX_NEW_TOKENS,
+        return_dict_in_generate=True, output_scores=True,
+    )
+    return ref.sequences[0].tolist()[len(prompt):]
+
+
 @pytest.fixture(scope="module")
 def moe_model():
     torch.manual_seed(3)
@@ -75,15 +85,12 @@ def baselines(moe_model, tmp_path_factory):
     path = tmp_path_factory.mktemp("qwen3_moe_dyn")
     moe_model.save_pretrained(path)
     loaded = ARCHITECTURES["qwen3_moe"].load(str(path))
-    static = _compile(loaded, dynamic=False)
-    dynamic = _compile(loaded, dynamic=True)
-    return static, dynamic
+    return _compile(loaded), moe_model
 
 
 @pytest.mark.parametrize("prompt_len", [1, 2, 3, 5, 7])
-def test_dynamic_moe_tokens_match_static(prompt_len, baselines, monkeypatch) -> None:
-    """动态绑定下 prefill/decode 的 token 与静态桶基线一致。"""
-    monkeypatch.setenv("PIM_DYN_SHAPE", "1")
-    (static_c, static_b), (dyn_c, dyn_b) = baselines
+def test_dynamic_moe_tokens_match_hf(prompt_len, baselines) -> None:
+    """动态绑定下 prefill/decode 的 token 与 HF 贪心一致。"""
+    (dyn_c, dyn_b), model = baselines
     prompt = [1 + i for i in range(prompt_len)]
-    assert _tokens(dyn_c, dyn_b, prompt) == _tokens(static_c, static_b, prompt)
+    assert _tokens(dyn_c, dyn_b, prompt) == _hf_tokens(model, prompt)

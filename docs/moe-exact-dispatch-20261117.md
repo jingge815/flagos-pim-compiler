@@ -1,5 +1,7 @@
 # MoE exact_dispatch 第三模式落地（M2③④⑤，2026-11-17）
 
+> **2026-11-24 状态更新**：`PIM_DYN_SHAPE` / `PIM_RUNTIME_MODE` / `PIM_MOE_DISPATCH` 三个回退开关已删除，动态图编译与 MoE exact_dispatch 是唯一路径；本文中静态基线对照、多模式语义与开关用法为历史记录，现行口径见 `docs/switch-removal-20261124.md`。
+
 > **2026-11-19 更新：exact_dispatch 已转默认**（用户拍板）。两仓缺省规则同步
 > 翻转：`PIM_MOE_DISPATCH` 缺省值 "1"→"2"，即不带环境时 MoE 走精确行数；
 > `=1` 显式回 dynamic_dispatch、`=0` 回 dense_sim。CEVA 链路不受影响

@@ -73,13 +73,13 @@ def _backend_with_weights(compiled, hardware) -> NumpyBackend:
 
 
 def _compile(model, hw, hardware, num_request_slots, kv_slot_tokens=MAX_SEQ,
-             dynamic=False, num_parallel_slots=None, act_pool_slots=None):
+             num_parallel_slots=None, act_pool_slots=None):
     strategy = llama_strategies(NUM_DPUS, **STRATEGY_KWARGS)[0]
     return compile_llama2(
         model, strategy, prefill_seq_len=PREFILL_SEQ_LEN,
         max_seq=MAX_SEQ, hw=hw, hardware=hardware,
         num_request_slots=num_request_slots, kv_slot_tokens=kv_slot_tokens,
-        dynamic=dynamic, num_parallel_slots=num_parallel_slots,
+        num_parallel_slots=num_parallel_slots,
         act_pool_slots=act_pool_slots,
     )
 
@@ -148,10 +148,9 @@ def test_two_requests_match_individual_runs(small_model, hw_and_hardware) -> Non
 
 def test_two_requests_wave_match_individual_runs_dynamic(
         small_model, hw_and_hardware, monkeypatch) -> None:
-    """动态编译 × 多请求 wave：两路并发绑定各自 T，仍与单独运行逐 token 一致。"""
-    monkeypatch.setenv("PIM_DYN_SHAPE", "1")
+    """多请求 wave：两路并发绑定各自 T，仍与单独运行逐 token 一致。"""
     hw, hardware = hw_and_hardware
-    compiled = _compile(small_model, hw, hardware, NUM_SLOTS, dynamic=True)
+    compiled = _compile(small_model, hw, hardware, NUM_SLOTS)
     backend = _backend_with_weights(compiled, hardware)
     # 两个 prompt 长度不同，同一 wave 的两条泳道并发绑定不同 T。
     prompts = {"a": PROMPT_A, "b": PROMPT_B[:-1]}
@@ -235,15 +234,11 @@ def test_plan_wave_fcfs() -> None:
         plan_wave(items, width=0)
 
 
-@pytest.mark.parametrize("dynamic", [False, True])
 def test_mixed_prefill_decode_wave_matches_individual(
-        small_model, hw_and_hardware, monkeypatch, dynamic) -> None:
+        small_model, hw_and_hardware) -> None:
     """一个 wave 混排 prefill 与 decode 请求，各路结果仍与单独运行一致。"""
-    if dynamic:
-        monkeypatch.setenv("PIM_DYN_SHAPE", "1")
     hw, hardware = hw_and_hardware
-    compiled = _compile(small_model, hw, hardware, 4, dynamic=dynamic,
-                        num_parallel_slots=4)
+    compiled = _compile(small_model, hw, hardware, 4, num_parallel_slots=4)
     backend = _backend_with_weights(compiled, hardware)
     # 两个新请求长度不同（3 与 4），prefill 桶按各自长度选。
     prompts = {"a": PROMPT_A, "b": PROMPT_B, "c": [1, 2, 3], "d": [9, 10, 11, 12]}
@@ -306,17 +301,12 @@ def test_available_windows_backpressure(small_model, hw_and_hardware) -> None:
     assert RequestTable(2).kv_slots_free() is None
 
 
-@pytest.mark.parametrize("dynamic", [False, True])
 def test_batch8_full_pool_no_conflict(
-        small_model, hw_and_hardware, monkeypatch, dynamic) -> None:
+        small_model, hw_and_hardware) -> None:
     """8 请求全部驻留占满槽池，wave 并发互不串扰，结果与单独运行一致。"""
-    if dynamic:
-        monkeypatch.setenv("PIM_DYN_SHAPE", "1")
     hw, hardware = hw_and_hardware
     compiled = _compile(
-        small_model, hw, hardware, 8, dynamic=dynamic,
-        num_parallel_slots=None if dynamic else 8,
-        act_pool_slots=8 if dynamic else None)
+        small_model, hw, hardware, 8, act_pool_slots=8)
     backend = _backend_with_weights(compiled, hardware)
     prompts = [PROMPT_A, PROMPT_B] * 4
     table = RequestTable(8, compiled.kv_pool_slots)

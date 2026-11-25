@@ -13,4 +13,4 @@ def check_vllm_version() -> None:
     if not version.startswith("0.14."):
         raise RuntimeError(
             f"PIM 后端只支持 vLLM {SUPPORTED_VLLM}，当前 {version}；"
-            f"装回 0.14.x，或按 docs/vllm-0.31-gap-20261102.md 完成适配")
+            f"装回 0.14.x，或按 docs/vllm-031-gap-20261102.md 完成适配")

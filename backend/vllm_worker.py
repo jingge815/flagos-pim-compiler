@@ -42,7 +42,7 @@ from backend.metrics import StepStats
 from backend.sampling import RequestSampler, SampleResult, SamplingConfig
 from contracts.op_contract import DPU_MRAM_BYTES, DPU_SYS_RESERVE_BYTES
 from memory.mem_planner import default_site_capacity
-from runtime.compile import causal_mask_of, compile_llama2, default_prefill_buckets, load_weights
+from runtime.compile import causal_mask_of, compile_llama2, load_weights
 from runtime.executor import RequestTable, plan_wave, prefill_chunk, step_request
 from runtime.kernels import register_all
 from runtime.sched_policy import cost_aware_width, fill_width, parse_width_costs
@@ -166,28 +166,18 @@ class PIMWorker(WorkerBase):
         # 默认取 2 个窗口，放不下就减到 1。
         raw_parallel = os.environ.get("PIM_PARALLEL_SLOTS")
         self.num_parallel_slots: int | None = int(raw_parallel) if raw_parallel else None
-        # 动态图编译：PIM_DYN_SHAPE=1 走单张符号 T 图 + 运行期窗口物化；
+        # 动态图编译：单张符号 T 图 + 运行期窗口物化；
         # PIM_ACT_POOL_SLOTS 覆盖激活窗口池深（默认 8）。
-        self.dynamic_compile = bool(os.environ.get("PIM_DYN_SHAPE"))
         raw_pool = os.environ.get("PIM_ACT_POOL_SLOTS")
         self.act_pool_slots = int(raw_pool) if raw_pool else None
         self.kv_slot_tokens = int(self.cache_config.block_size)
         self.max_seq = int(self.model_config.max_model_len)
-        # prefill 图按长度分桶：prompt 右侧补齐到最小的能放下它的桶。
-        # `PIM_PREFILL_SEQ_LEN` 是最长桶，`PIM_PREFILL_SEQ_LENS` 可显式指定桶表。
+        # prefill 图的编译包络 T_max（运行期按实际长度绑定形状）。
         self.prefill_seq_len = int(
             os.environ.get("PIM_PREFILL_SEQ_LEN", self.max_seq))
         if self.prefill_seq_len > self.max_seq:
             raise ValueError(
                 f"PIM_PREFILL_SEQ_LEN={self.prefill_seq_len} 超过 max_model_len={self.max_seq}")
-        raw_lens = os.environ.get("PIM_PREFILL_SEQ_LENS")
-        self.prefill_seq_lens = (
-            tuple(sorted({int(x) for x in raw_lens.split(",") if x.strip()}))
-            if raw_lens else default_prefill_buckets(self.prefill_seq_len))
-        if self.prefill_seq_lens[-1] > self.prefill_seq_len:
-            raise ValueError(
-                f"PIM_PREFILL_SEQ_LENS 最长桶 {self.prefill_seq_lens[-1]} 超过 "
-                f"PIM_PREFILL_SEQ_LEN={self.prefill_seq_len}")
         self.num_dpus = int(os.environ.get("PIM_NUM_DPUS", "4"))
         # 默认值取容量契约（8 GiB）；PIM_MRAM_BYTES 只作显式覆盖。
         self.mram_bytes = int(os.environ.get(
@@ -285,8 +275,6 @@ class PIMWorker(WorkerBase):
             kv_slot_tokens=self.kv_slot_tokens,
             kv_pool_slots=self.kv_pool_slots,
             num_parallel_slots=self.num_parallel_slots,
-            prefill_seq_lens=() if self.dynamic_compile else self.prefill_seq_lens,
-            dynamic=self.dynamic_compile,
             act_pool_slots=self.act_pool_slots,
         )
         # 自动定容的结果以编译产物为准：vLLM 的块数与窗口数都由它决定。
@@ -552,7 +540,7 @@ class PIMWorker(WorkerBase):
         chunk = slot.prompt_ids[pos:pos + scheduled]
         logits = prefill_chunk(
             self.compiled, self.hal, slot, chunk, pos, causal_mask_of,
-            pad_id=self.eos_id, slot_index=slot_index)
+            slot_index=slot_index)
         if slot.valid_len < len(slot.prompt_ids):
             return None, None
         slot.is_prefill_done = True

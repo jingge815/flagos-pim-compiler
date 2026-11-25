@@ -100,7 +100,7 @@ def test_address_waits_are_a_subset_of_static_waits() -> None:
     assert any(runtime.values()), "附录 A 计划应至少有一条地址依赖"
 
 
-def test_dynamic_execution_matches_static_on_appendix_a() -> None:
+def test_dynamic_execution_matches_reference_on_appendix_a() -> None:
     gm, nodes_by_key, _ = _built_appendix_a()
     for node in gm.graph.nodes:
         if "layer_norm" in str(node.target):
@@ -115,7 +115,7 @@ def test_dynamic_execution_matches_static_on_appendix_a() -> None:
     w1n, w2n = gm.w1.detach().numpy(), gm.w2.detach().numpy()
     x_val = torch.randn(1, 4)
 
-    def run(mode: str):
+    def run():
         backend = NumpyBackend(
             NumpyBackendConfig(num_dpus=2, mram_bytes_per_dpu=1 << 16))
         register_all(backend)
@@ -128,19 +128,16 @@ def test_dynamic_execution_matches_static_on_appendix_a() -> None:
             backend.write_local(
                 dpu_id, w2_off,
                 w2n[:, dpu_id * 3:(dpu_id + 1) * 3].astype(np.float32))
-        execute_plan(compiled.plan, backend, values={"x": x_val.numpy()},
-                     mode=mode)
+        execute_plan(compiled.plan, backend, values={"x": x_val.numpy()})
         return backend.result_of(compiled.output_cmd_id)
 
-    static_result = run("static")
-    dynamic_result = run("dynamic")
+    got = run()
     ref = torch.nn.functional.layer_norm(
         torch.nn.functional.linear(
             torch.nn.functional.linear(x_val, gm.w1), gm.w2),
         [4], None, None, 1e-5,
     ).detach().numpy()
-    assert np.allclose(static_result, ref, atol=1e-4)
-    assert np.allclose(dynamic_result, static_result, atol=1e-6)
+    assert np.allclose(got, ref, atol=1e-4)
 
 
 def test_scheduler_submits_all_commands_in_plan_order() -> None:

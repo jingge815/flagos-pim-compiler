@@ -71,7 +71,8 @@ def test_auto_capacity_fits_where_fixed_config_fails() -> None:
     blocks = spec.blocks_per_request
     # 上限是满并发容量再加一块，留给 vLLM 的 null 块。
     assert roomy.kv_pool_slots == 4 * blocks + 1
-    assert roomy.num_parallel_slots == 2
+    # 动态图默认并发宽度 min(4, 池深, num_request_slots)。
+    assert roomy.num_parallel_slots == 4
 
     # 预算只留「一个请求的槽 + 两个窗口」的空间，再扣掉内核 tile 就装不下满配。
     tight = max(plan.total for plan in roomy.mem_plans.values())
@@ -104,7 +105,7 @@ def test_vllm_starts_without_pim_env(tmp_path, monkeypatch) -> None:
     from vllm import LLM, SamplingParams
 
     for name in ("PIM_KV_POOL_SLOTS", "PIM_PARALLEL_SLOTS", "PIM_PREFILL_SEQ_LEN",
-                 "PIM_PREFILL_SEQ_LENS", "PIM_NUM_DPUS", "PIM_MRAM_BYTES",
+                 "PIM_NUM_DPUS", "PIM_MRAM_BYTES",
                  "PIM_SYS_RESERVE_BYTES"):
         monkeypatch.delenv(name, raising=False)
     # 与 serve_pim 一致：引擎与 worker 同进程，才能读回编译期的定容结果。

@@ -1461,66 +1461,12 @@ def test_full_pipeline_ceva_passes_token_check(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(sys, "argv", ["run_full_pipeline.py", "--backend", "ceva",
                                       "--run-name", "x", "--token-check", "strict"])
     args = run_full_pipeline.parse_args()
-    run_full_pipeline.run_ceva(args, tmp_path, "")
+    run_full_pipeline.run_ceva(args, tmp_path)
     assert "--use-opcompiler" in calls[0]
     run_all = next(c for c in calls if "run_all.sh" in c)
     assert run_all[run_all.index("--token-check") + 1] == "strict"
     monkeypatch.setattr(sys, "argv", ["run_full_pipeline.py", "--backend", "ceva", "--run-name", "x"])
     assert run_full_pipeline.parse_args().token_check == "warn"
-
-
-def test_run_ceva_forwards_resolved_moe_execution(monkeypatch, tmp_path) -> None:
-    """run_ceva 无条件透传主链解析后的语义：MoE 缺省 exact 也到达导出边界防线。
-
-    缺省不透传的话，MoE 模型走 CEVA 会以空语义静默产出 bundle，防线形同虚设
-    （评审 round01 问题3）。非 MoE 的空串不带旗标。
-    """
-    from scripts import run_full_pipeline
-
-    calls = []
-    monkeypatch.setattr(run_full_pipeline, "_run", lambda cmd, **k: calls.append(cmd))
-    monkeypatch.setattr(run_full_pipeline, "ceva_workspace", lambda: tmp_path)
-    monkeypatch.setattr(run_full_pipeline, "ceva_reference_dir", lambda: tmp_path / "ref")
-    monkeypatch.setattr(run_full_pipeline, "ceva_verdict", lambda p: [])
-    monkeypatch.setattr(sys, "argv", ["run_full_pipeline.py", "--backend", "ceva",
-                                      "--run-name", "x"])
-    args = run_full_pipeline.parse_args()
-
-    run_full_pipeline.run_ceva(args, tmp_path, "exact_dispatch")
-    export = calls[0]
-    assert export[export.index("--moe-execution") + 1] == "exact_dispatch"
-
-    run_full_pipeline.run_ceva(args, tmp_path, "")
-    assert not any(flag == "--moe-execution" for flag in calls[-3:])
-
-
-def test_ceva_backend_resolves_moe_default_before_run_ceva(monkeypatch, tmp_path) -> None:
-    """CEVA 分支用主链同一份规则解析缺省语义再进 run_ceva，不读原始 args。"""
-    import json
-
-    from scripts import run_full_pipeline
-
-    model_dir = tmp_path / "model"
-    model_dir.mkdir()
-    (model_dir / "config.json").write_text(json.dumps(
-        {"model_type": "qwen3_moe", "num_experts": 2, "num_experts_per_tok": 1}))
-    verdict = tmp_path / "verdict.txt"
-    verdict.write_text("[PASS] token 与 baseline 一致  本次 [1]\n结论: PASS\n")
-    seen = {}
-
-    def fake_run_ceva(args, log_dir, moe_execution):
-        seen["moe"] = moe_execution
-        return verdict
-
-    monkeypatch.setattr(run_full_pipeline, "run_ceva", fake_run_ceva)
-    monkeypatch.delenv("PIM_MOE_DISPATCH", raising=False)
-    monkeypatch.setattr(sys, "argv", [
-        "run_full_pipeline.py", "--backend", "ceva", "--run-name", "x",
-        "--model-dir", str(model_dir), "--log-dir", str(tmp_path / "logs")])
-    assert run_full_pipeline.main() == 0
-    # 缺省规则解析出 exact_dispatch（PIM_MOE_DISPATCH 未设），由 run_ceva
-    # 透传到导出边界、被防线指名拒绝，不再静默落空。
-    assert seen["moe"] == "exact_dispatch"
 
 
 def test_full_pipeline_ceva_warn_does_not_claim_token_match(monkeypatch, tmp_path, capsys) -> None:
@@ -1535,9 +1481,9 @@ def test_full_pipeline_ceva_warn_does_not_claim_token_match(monkeypatch, tmp_pat
                                       "--run-name", "x", "--log-dir", str(tmp_path / "logs")])
     # 本用例只关心告警档的措辞；语义解析走真模型目录的路径另有用例锁定。
     monkeypatch.setattr(run_full_pipeline, "_resolve_moe_execution",
-                        lambda model_dir, requested: "")
+                        lambda model_dir: "")
     monkeypatch.setattr(run_full_pipeline, "run_ceva",
-                        lambda args, log_dir, moe_execution: verdict)
+                        lambda args, log_dir: verdict)
     assert run_full_pipeline.main() == 0
     output = capsys.readouterr().out
     assert "CEVA 全流程通过" in output

@@ -25,7 +25,6 @@ from runtime.kernels import register_all
 
 NUM_DPUS = 4
 MAX_SEQ = 16
-BUCKETS = (2, 4, 8)
 KV_SLOT_TOKENS = 4
 PREFIX_LEN = 8
 PROMPT = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
@@ -78,7 +77,7 @@ def compiled_and_backend():
     compiled = compile_llama2(
         model, strategy, prefill_seq_len=MAX_SEQ, max_seq=MAX_SEQ, hw=hw,
         hardware=hardware, num_request_slots=3, kv_slot_tokens=KV_SLOT_TOKENS,
-        kv_pool_slots=8, prefill_seq_lens=BUCKETS)
+        kv_pool_slots=8)
     backend = NumpyBackend(NumpyBackendConfig(
         num_dpus=NUM_DPUS, mram_bytes_per_dpu=hw.mram_bytes,
         num_parallel_slots=compiled.num_parallel_slots))
