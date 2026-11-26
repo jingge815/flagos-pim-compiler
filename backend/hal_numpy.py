@@ -35,7 +35,8 @@ class ExecutionContext:
 
     lane_key: int = 0
     values: dict[str, object] = field(default_factory=dict)
-    pos: int | None = None
+    # 批量执行时 pos 是逐行的位置数组（长度 = batch）。
+    pos: "int | np.ndarray | None" = None
     num_tokens: int | None = None
     events: dict[int, Event] = field(default_factory=dict)
 
@@ -473,7 +474,7 @@ class NumpyBackend:
         return bool((values or {}).get(name, False))
 
     @property
-    def bound_pos(self) -> int | None:
+    def bound_pos(self) -> "int | np.ndarray | None":
         """取本次 `bind_inputs` 绑定的 `pos`（KV/SDPA handler 读写位置用）。"""
         ctx = self._current_context()
         return ctx.pos if ctx is not None else self._bound_pos

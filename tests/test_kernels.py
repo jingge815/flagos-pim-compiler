@@ -300,6 +300,7 @@ def test_sdpa_uses_the_mask_operand_not_a_recomputed_one() -> None:
                         "heads": [{"head": 0, "kv_head": 0, "dpu": 0, "row": 8 * 4,
                                    "k_off": slots_base, "v_off": slots_base + 128}],
                         "dpus": {0: {"bt_base": block_table_base,
+                                     "bt_stride": 4,
                                      "slots_base": slots_base,
                                      "slot_bytes": 256, "cache_elems": 64,
                                      "pool_slots": 1,
@@ -351,7 +352,8 @@ def test_sdpa_streams_blocks_without_concatenating_kv(monkeypatch) -> None:
                 "heads": [{"head": 0, "kv_head": 0, "dpu": 0, "row": head_dim * 4,
                            "k_off": slots_base,
                            "v_off": slots_base + plane_stride}],
-                "dpus": {0: {"bt_base": bt_base, "slots_base": slots_base,
+                "dpus": {0: {"bt_base": bt_base, "bt_stride": 4 * (n_tokens // slot_tokens),
+                             "slots_base": slots_base,
                              "slot_bytes": slot_bytes,
                              # 3 个物理槽，f32 下每槽 128/4 = 32 个元素。
                              "cache_elems": 3 * slot_bytes // 4,

@@ -72,3 +72,35 @@ module {
     # 工作区相 0-4 = 32+4+32+4+512 每块一次，相 5 = 256 只一次；
     # KV 流 = (4096 K + 4096 V) × 4 块。
     assert cost.mram_traffic_bytes == (32 + 4 + 32 + 4 + 512) * 4 + 256 + 2 * 4096 * 4
+
+
+def test_batched_matmul_prefix_dims_flatten_into_m() -> None:
+    """静态 B 图的 `pim.matmul` 是 [B,T,K] x [K,N]：前缀维折进 M，权值只记一次。
+
+    成本判别刀（S-P0-2 的成本口径）：合并执行与 B 次循环调用的 flops 相同，
+    搬运字节相差 (B-1) 份权值——合并少搬 (B-1) 遍权值，是批量合并在成本
+    模型里的可观测证据。
+    """
+    merged = (
+        'module { tt.func @k(%a: tensor<4x16x64xf16>, %b: tensor<64x128xf16>) {\n'
+        ' %0 = pim.matmul %a, %b {stationarity = #pim.stationarity<weight>}'
+        ' : tensor<4x16x64xf16>, tensor<64x128xf16>'
+        ' -> tensor<4x16x128xf16>\n } }')
+    looped = (
+        'module { tt.func @k(%a: tensor<16x64xf16>, %b: tensor<64x128xf16>) {\n'
+        + ''.join(
+            f' %{i} = pim.matmul %a, %b '
+            f'{{stationarity = #pim.stationarity<weight>}}'
+            ' : tensor<16x64xf16>, tensor<64x128xf16>'
+            ' -> tensor<16x128xf16>\n'
+            for i in range(4)) + ' } }')
+
+    merged_cost = analyze_ir(merged, "k", (1,), {}, ir_level="oplevel")
+    looped_cost = analyze_ir(looped, "k", (1,), {}, ir_level="oplevel")
+    assert merged_cost.flops == 2 * (4 * 16) * 64 * 128
+    assert looped_cost.flops == merged_cost.flops
+    weight_bytes = 64 * 128 * 2
+    assert merged_cost.mram_traffic_bytes == weight_bytes
+    assert looped_cost.mram_traffic_bytes == 4 * weight_bytes
+    assert (looped_cost.mram_traffic_bytes - merged_cost.mram_traffic_bytes
+            == 3 * weight_bytes)

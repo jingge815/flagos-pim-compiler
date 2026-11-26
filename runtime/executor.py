@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TypeVar
 
 import numpy as np
@@ -270,6 +270,102 @@ def check_prefill_length(compiled, n_tokens: int) -> None:
             f"建议调大 PIM_PREFILL_SEQ_LEN 或调小 --max-num-batched-tokens")
 
 
+def step_wave_batched(
+    compiled,
+    hal,
+    wave: list[RequestSlot],
+    causal_mask_of,
+    *,
+    sample_fn=None,
+) -> None:
+    """静态 B 图的 wave 批量执行：按（阶段，prompt 长度）分组，影子行补齐。
+
+    静态 B 图只有一份 [B,*] 计划，没有单行计划可退，所以每次执行都必须凑满
+    B 行：行数不足时用组内首行的影子补齐——`replace` 浅拷贝共享同一份 KV 块表，
+    影子行重复写同一批物理槽的同一批位置，值相同，幂等无害，logits 弃用。
+    线性算子把 B×T 折进 M 维，一次 GEMM 完成整批（权重只读一遍）；注意力内核
+    逐行回退（各行块表、KV 位置独立）。每个真实行仍只产生一个 token，语义与
+    逐请求执行一致。
+    """
+    if sample_fn is None:
+        sample_fn = lambda logits: int(np.argmax(logits))
+
+    groups: dict[tuple[str, int], list[RequestSlot]] = {}
+    for slot in wave:
+        phase = "decode" if slot.is_prefill_done else "prefill"
+        groups.setdefault((phase, len(slot.prompt_ids)), []).append(slot)
+    for (phase, length), group in groups.items():
+        _exec_group_batched(compiled, hal, group, phase, length,
+                            causal_mask_of, sample_fn=sample_fn)
+
+
+def _exec_group_batched(
+    compiled,
+    hal,
+    group: list[RequestSlot],
+    phase: str,
+    length: int,
+    causal_mask_of,
+    *,
+    sample_fn,
+) -> None:
+    """一组同阶段、同长度的行凑满 batch 执行一次计划，只给真实行记账。"""
+    batch = compiled.batch_size
+    rows = list(group) + [replace(group[0]) for _ in range(batch - len(group))]
+
+    # 1. 逐行确保 KV 块并把块表写进各自的块表窗口（行 b 用窗口 b）。
+    for row_index, slot in enumerate(rows):
+        total = slot.valid_len + 1 if phase == "decode" else length
+        slot.blocks.ensure(_blocks_for(total, compiled.kv_slot_tokens))
+        _write_block_table(compiled, hal, slot, slot_index=row_index)
+
+    # 2. 按阶段整批绑定。prefill 绑定按编译包络 [B, T_max] 补齐：B>1 时通信
+    #    条目不支持按行前缀收缩（主机摊平序与包络不一致），图算子在包络形状
+    #    上整批算完，因果掩码把补齐列挡在可见范围外，采样只取真实长度处。
+    if phase == "decode":
+        values = {
+            "input_ids": torch.tensor(
+                [[slot.generated[-1]] for slot in rows], dtype=torch.long),
+            "causal_mask": causal_mask_of(1, batch_size=batch),
+            "position_ids": torch.tensor(
+                [[slot.valid_len] for slot in rows], dtype=torch.long),
+        }
+        pos = [slot.valid_len for slot in rows]
+        num_tokens = 1
+        plan = _window_plan(compiled, "decode", 0)
+        output_cmd_id = compiled.decode.output_cmd_id
+    else:
+        envelope = compiled.prefill_seq_len
+        values = {
+            "input_ids": torch.zeros((batch, envelope), dtype=torch.long),
+            "causal_mask": causal_mask_of(envelope, batch_size=batch),
+            "position_ids": torch.arange(
+                envelope, dtype=torch.long).unsqueeze(0).repeat(batch, 1),
+        }
+        for row_index, slot in enumerate(rows):
+            values["input_ids"][row_index, :length] = torch.tensor(
+                list(slot.prompt_ids), dtype=torch.long)
+        pos = [0] * batch
+        num_tokens = length
+        plan = _prefill_plan(compiled, 0)
+        output_cmd_id = compiled.prefill.output_cmd_id
+
+    # 3. 整批执行窗口 0 计划，逐行采样并记账（影子行在 rows 尾部，跳过）。
+    events = execute_plan(
+        plan, hal, ctx=ExecutionContext(lane_key=0),
+        values=values, pos=pos, num_tokens=num_tokens, causal_mask_standard=True)
+    logits = np.asarray(hal.wait(events[output_cmd_id]))
+    for offset, slot in enumerate(group):
+        if phase == "decode":
+            slot.valid_len += 1
+            token = sample_fn(logits[offset, -1])
+        else:
+            slot.valid_len = length
+            slot.is_prefill_done = True
+            token = sample_fn(logits[offset, length - 1])
+        slot.generated.append(token)
+
+
 def _prefill_plan(compiled, slot_index: int):
     """取 prefill 第 `slot_index` 号窗口的计划。
 
@@ -361,6 +457,14 @@ def run_one_step(
             raise ValueError(
                 f"wave 长度 {len(wave)} 超过并行窗口数 {max_windows}，"
                 "外部给定的 wave 太宽")
+    batch_size = getattr(compiled, "batch_size", 1)
+    if batch_size > 1:
+        # 静态 B 图只有一份 [B,*] 计划：所有 wave 都整批执行（行数不足用
+        # 影子补齐），单行绑定根本进不了 B>1 的图。
+        for wave in waves:
+            step_wave_batched(
+                compiled, hal, wave, causal_mask_of, sample_fn=sample_fn)
+        return results
     if any(len(wave) > 1 for wave in waves):
         executor = table.step_executor(max_windows)
         for wave in waves:

@@ -361,4 +361,4 @@ OMP_NUM_THREADS=16 python -m pytest tests/ -q -k "llama2_7b" -n 8
 4. **新增算子要同步三处**：`contracts/op_semantics.OP_SEMANTICS`、`graph/partition.RULE_TABLE`、`runtime/kernels._KERNELS`；并补 `test_three_path_coverage` 要求的三路覆盖（numpy 对拍、GeneSim mnemonic、GML op_type）。只有运行时一侧调用的算子（如 `paged_attn`）不进 `RULE_TABLE`，在 `_GENESIM_COVERED_BY` / `_NO_GML` 里写明归属。新增 `has_kernel` 算子还要在 `test_genesim_bridge` 补成本计费，否则 flops 按 0 计。
 5. **基线表是刻意的**：`test_stride_parity` 的 `FROZEN_*`、`test_op_semantics` 的 `OLD_*`、`test_verify_layers` 的 `-30.75` 哨兵，改动数值前先确认是「有意变更」而非「顺手重算」。
 6. **依赖外部资源的测试必须用 `skipif(required=False)`**；不要用 `@pytest.mark.slow` 掩盖普通依赖。
-7. **`assert_node_matches_ref.py` 目前是 0 字节空文件**。CLAUDE.md 提到的「逐节点对拍器」实际由各测试内的辅助函数承担（如 `test_three_path_generation._assert_matches_numpy`、`test_opcompiler_ops._call`、`test_gml_export._nodes_by_op`）。新增逐节点对拍逻辑时，建议放在具体测试文件内，避免再造一个空壳。
+7. **逐节点对拍没有独立文件**（曾有 0 字节占位文件，2026-11-25 审计后删除）。逐节点比对逻辑由各测试内的辅助函数承担（如 `test_three_path_generation._assert_matches_numpy`、`test_opcompiler_ops._call`、`test_gml_export._nodes_by_op`）。新增逐节点对拍逻辑时，放在具体测试文件内，避免再造空壳。

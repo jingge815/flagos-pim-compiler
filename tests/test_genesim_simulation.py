@@ -1146,6 +1146,50 @@ def test_prepare_simulation_config_binds_the_run_placement(tmp_path: Path) -> No
         "scheduler"]["compiler_placement_file"] == "models/old.json"
 
 
+def test_prepare_simulation_config_caps_inflight_by_sidecar_slots(
+        tmp_path: Path) -> None:
+    """S-P0-1 配套接线：配置里的并发上限被压到编译槽位以内。
+
+    sidecar v4 声明了编译并发宽度，genesim 加载时核对 max_inflight_requests
+    不超它；全流程脚本自己选的槽位自己收口，模板里的 128 不能原样下发。
+    """
+    import yaml
+
+    from scripts.run_full_pipeline import prepare_simulation_config
+
+    source = tmp_path / "conf" / "sim.yaml"
+    source.parent.mkdir()
+    source.write_text(
+        'scheduler:\n  max_inflight_requests: 128\n'
+        'trace:\n  num_requests: 10\n')
+
+    def write_sidecar(concurrency: dict | None) -> Path:
+        path = tmp_path / f"sidecar_{len(concurrency or {})}.json"
+        sidecar = {"version": 4 if concurrency else 3}
+        if concurrency:
+            sidecar["concurrency"] = concurrency
+        path.write_text(json.dumps(sidecar))
+        return path
+
+    v4 = write_sidecar({"num_request_slots": 4})
+    out = prepare_simulation_config(source, tmp_path / "logs4", placement=v4)
+    assert yaml.safe_load(out.read_text())[
+        "scheduler"]["max_inflight_requests"] == 4
+
+    # --max-requests 再往下压：两者取小。
+    out = prepare_simulation_config(
+        source, tmp_path / "logs2", placement=v4, max_requests=2)
+    assert yaml.safe_load(out.read_text())[
+        "scheduler"]["max_inflight_requests"] == 2
+
+    # v3（无并发块）保持旧口径：只按 --max-requests 收。
+    v3 = write_sidecar(None)
+    out = prepare_simulation_config(
+        source, tmp_path / "logs3", placement=v3, max_requests=6)
+    assert yaml.safe_load(out.read_text())[
+        "scheduler"]["max_inflight_requests"] == 6
+
+
 def test_run_directory_is_derived_from_artifact_and_strategy(tmp_path: Path) -> None:
     """不同架构/策略/语义/运行号的目录不能同名，否则会互删产物。"""
     from scripts.run_full_pipeline import run_directory
@@ -1186,6 +1230,8 @@ def test_simulation_step_never_deletes_shared_outputs(
     monkeypatch.setattr(
         pipeline, "_run",
         lambda cmd, **k: _fake_sim_run(genesim, Path(cmd[1])))
+    monkeypatch.setattr(
+        pipeline, "_generate_synthetic_trace", _fake_trace_gen)
     log_dir = tmp_path / "logs"
     summary = pipeline.step_e_simulate(
         genesim, "sim.yaml", log_dir, label="pimir",
@@ -1224,6 +1270,8 @@ def test_interleaved_runs_keep_their_own_traces_and_summaries(
     monkeypatch.setattr(
         pipeline, "_run",
         lambda cmd, **k: _fake_sim_run(genesim, Path(cmd[1])))
+    monkeypatch.setattr(
+        pipeline, "_generate_synthetic_trace", _fake_trace_gen)
     log_dir = tmp_path / "logs"
     placement = genesim / "models" / "qwen3_moe_tp1_pp4_placement.json"
     first = pipeline.step_e_simulate(
@@ -1313,6 +1361,17 @@ def _fake_sim_run(genesim: Path, config_path: Path):
     }))
 
 
+def _fake_trace_gen(genesim, config, out_path):
+    """替身：不跑 trace_generator 子进程，直接落一份占位 trace。
+
+    E 阶段配置改绑后每次运行都会生成包络内的合成 trace（S-P0-1），单测里
+    用替身免掉对 genesim scripts/ 的依赖。
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(b"GSTR-fake-trace")
+    return out_path
+
+
 def _step_e_case(tmp_path: Path) -> tuple[Path, Path]:
     """仿真配置模板指向一份不存在的旧 sidecar，证明 E 不再依赖它。"""
     genesim = tmp_path / "genesim"
@@ -1345,6 +1404,8 @@ def test_simulation_step_consumes_the_current_placement(
     monkeypatch.setattr(
         pipeline, "_run",
         lambda cmd, **k: _fake_sim_run(genesim, Path(cmd[1])))
+    monkeypatch.setattr(
+        pipeline, "_generate_synthetic_trace", _fake_trace_gen)
     log_dir = tmp_path / "logs"
     results = log_dir / "results_pimir"
 

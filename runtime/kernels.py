@@ -1323,6 +1323,8 @@ def sdpa_kv_info(node, kv_specs, layer_of_node, np_dtype) -> dict | None:
             continue
         dpus[int(dpu_id)] = {
             "bt_base": int(spec.block_table_base),
+            # 批量执行时行 b 的块表在窗口 0 基址上平移 b 份块表步长。
+            "bt_stride": int(spec.block_table_bytes),
             "slots_base": int(spec.slots_base),
             "slot_bytes": int(spec.slot_bytes),
             # 物理槽总数：块表项的合法集合是 [0, pool_slots)，主机会逐项预检。
@@ -1441,17 +1443,25 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
     num_tokens = hal.bound_num_tokens if hal.bound_num_tokens is not None else tq
     num_tokens = min(num_tokens, tq)
 
-    # 每个 owner 读一次块表，后续按逻辑块查物理槽。
+    batch = q.shape[0]
+    # 单请求一个标量位置；批量执行时 pos 是逐行位置数组，行 b 的块表在窗口 0
+    # 基址上平移 b 份块表步长。
+    if batch == 1:
+        positions = [pos]
+    else:
+        positions = list(np.asarray(pos).reshape(batch))
     geometry: dict[int, dict] = info["dpus"]
     block_tables = {
-        owner: hal.read_local(owner, geo["bt_base"], (geo["max_blocks"],), np.int32)
+        owner: [hal.read_local(owner, geo["bt_base"] + r * int(geo["bt_stride"]),
+                               (geo["max_blocks"],), np.int32)
+                for r in range(batch)]
         for owner, geo in geometry.items()
     }
 
-    def physical_slot(owner: int, block: int) -> int:
+    def physical_slot(owner: int, row: int, block: int) -> int:
         return _physical_slot(
-            block_tables[owner], block, int(geometry[owner]["pool_slots"]),
-            owner)
+            block_tables[owner][row], block,
+            int(geometry[owner]["pool_slots"]), owner)
 
     written: set[tuple[int, int]] = set()
     for entry in info["heads"]:
@@ -1465,20 +1475,21 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
         written.add(group)
         geo = geometry[owner]
         plane_elems = slot_tokens * head_dim
-        for t in range(num_tokens):
-            position = pos + t
-            block, row_index = divmod(position, slot_tokens)
-            slot = physical_slot(owner, block)
-            base = entry["k_off"] + slot * geo["slot_bytes"]
-            _kv_row_write(hal, owner, base, row_index,
-                          np.ascontiguousarray(k[0, head, t], np_dtype),
-                          plane_elems, ctx=_ctx_of(cmd))
-            base = entry["v_off"] + slot * geo["slot_bytes"]
-            _kv_row_write(hal, owner, base, row_index,
-                          np.ascontiguousarray(v[0, head, t], np_dtype),
-                          plane_elems, ctx=_ctx_of(cmd))
+        for r in range(batch):
+            for t in range(num_tokens):
+                position = positions[r] + t
+                block, row_index = divmod(position, slot_tokens)
+                slot = physical_slot(owner, r, block)
+                base = entry["k_off"] + slot * geo["slot_bytes"]
+                _kv_row_write(hal, owner, base, row_index,
+                              np.ascontiguousarray(k[r, head, t], np_dtype),
+                              plane_elems, ctx=_ctx_of(cmd))
+                base = entry["v_off"] + slot * geo["slot_bytes"]
+                _kv_row_write(hal, owner, base, row_index,
+                              np.ascontiguousarray(v[r, head, t], np_dtype),
+                              plane_elems, ctx=_ctx_of(cmd))
 
-    out = np.zeros((1, num_heads, tq, head_dim), dtype=np.float32)
+    out = np.zeros((batch, num_heads, tq, head_dim), dtype=np.float32)
     # 掩码优先用图上传入的第 4 个实参。按位置重算只是没有这个实参时的兜底：
     # 图上换成滑动窗口或自定义 bias 时，重算会静默给出错误结果。
     graph_mask = args[3] if len(args) > 3 else None
@@ -1488,10 +1499,16 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
         head, owner = entry["head"], entry["dpu"]
         if head >= num_heads:
             continue
-        out[0, head] = _paged_attention(
-            hal, owner, entry, geometry[owner], block_tables[owner],
-            q[0, head], pos, num_tokens, head_dim, slot_tokens, np_dtype,
-            graph_mask, scale, standard_mask=standard_mask, ctx=_ctx_of(cmd))
+        for r in range(batch):
+            # 批量时掩码带 batch 维，逐行切；单请求保持整份不变。
+            mask_r = graph_mask[r] if batch > 1 else graph_mask
+            out[r, head] = _paged_attention(
+                hal, owner, entry, geometry[owner], block_tables[owner][r],
+                q[r, head], positions[r], num_tokens, head_dim, slot_tokens,
+                np_dtype, mask_r, scale,
+                table_addr=geometry[owner]["bt_base"]
+                + r * int(geometry[owner]["bt_stride"]),
+                standard_mask=standard_mask, ctx=_ctx_of(cmd))
     _write_result(hal, dpu_id, cmd, out.astype(np_dtype))
 
 
@@ -1520,14 +1537,16 @@ def _paged_attention(hal, owner: int, entry: dict, geo: dict,
                      table: np.ndarray, q_head: np.ndarray, pos: int,
                      num_tokens: int, head_dim: int, slot_tokens: int,
                      np_dtype: np.dtype, graph_mask, scale: float, *,
+                     table_addr: int | None = None,
                      standard_mask: bool = False,
                      ctx: _OpContext | None = None) -> np.ndarray:
     """一个头的注意力：融合内核优先，主机两遍兜底。
 
     融合路径把槽池与块表的指针直接交给 `pim.paged_attn`，逻辑块到物理槽的
-    解析和单遍在线 softmax 都在设备上做。图上传来的掩码只在长度与 KV 历史
-    一致时才有意义；`standard_mask` 为真表示它就是标准因果掩码，可见性与
-    内核按位置算的一致，可以融合。其余掩码（滑动窗口、自定义 bias）走主机路径。
+    解析和单遍在线 softmax 都在设备上做；批量执行时行 b 的块表地址经
+    `table_addr` 平移，缺省仍是本窗口的块表基址。图上传来的掩码只在长度与
+    KV 历史一致时才有意义；`standard_mask` 为真表示它就是标准因果掩码，可见性
+    与内核按位置算的一致，可以融合。其余掩码（滑动窗口、自定义 bias）走主机路径。
     """
     tq = q_head.shape[0]
     hist_len = pos + num_tokens
@@ -1556,9 +1575,11 @@ def _paged_attention(hal, owner: int, entry: dict, geo: dict,
         q_head = np.ascontiguousarray(q_head, np_dtype)
         base = hal.raw_mram_ptr(owner)
         # 内核的缓存基址是槽池起点，而 `k_off`/`v_off` 是块表之前的绝对地址。
+        if table_addr is None:
+            table_addr = geo["bt_base"]
         fn(ctypes.c_void_p(q_head.ctypes.data),
            ctypes.c_void_p(base + geo["slots_base"]),
-           ctypes.c_void_p(base + geo["bt_base"]),
+           ctypes.c_void_p(base + table_addr),
            ctypes.c_int32((entry["k_off"] - geo["slots_base"]) // dtype_bytes),
            ctypes.c_int32((entry["v_off"] - geo["slots_base"]) // dtype_bytes),
            ctypes.c_int32(pos), ctypes.c_int32(num_blocks),

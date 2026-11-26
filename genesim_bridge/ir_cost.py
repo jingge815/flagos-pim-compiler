@@ -344,14 +344,17 @@ def _line_operator_flops(line: str) -> float:
 
     if mnemonic == "pim.matmul":
         assert _MATMUL_RE.search(line)
-        # 投影与注意力同为二维 `[M, K] x [K, N]`：`pim-expand-phases` 不展开
-        # 矩阵乘，图编译器发过来的就是二维。
+        # lhs 前缀维折进 M：单请求是 [T, K] x [K, N]，静态 B 图是
+        # [B,T,K] x [K, N]（整批一次 GEMM，权值搬运只记一次）。
         shapes = [[int(d) for d in dims.split("x")] for dims, _ in tensors]
-        assert len(shapes) >= 2 and all(len(s) == 2 for s in shapes[:2]), (
-            f"pim.matmul 的操作数不是二维: {line.strip()}")
-        m, k = shapes[0]
-        n = shapes[1][1]
-        return 2.0 * m * k * n
+        assert len(shapes) >= 2 and len(shapes[0]) >= 2 and len(shapes[1]) == 2, (
+            f"pim.matmul 操作数维度不对: {line.strip()}")
+        k = shapes[0][-1]
+        assert shapes[1][0] == k, f"pim.matmul 内维不一致: {k} vs {shapes[1][0]}"
+        m = 1
+        for dim in shapes[0][:-1]:
+            m *= dim
+        return 2.0 * m * k * shapes[1][1]
 
     if mnemonic == "pim.paged_attn":
         # q 是 `(tokens, head_dim)`，块表长度 × 槽长就是历史长度的上界

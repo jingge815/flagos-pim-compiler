@@ -852,6 +852,30 @@ def _build_pimir_exempt_ops(
     return exempt
 
 
+def concurrency_payload(compiled) -> Dict[str, Any]:
+    """并发契约块：数值只从 CompiledModel 提取，不接受调用方自报。
+
+    编译期按并发规划的槽位/池深必须原样跨仓，仿真侧加载时逐项核对；
+    各 DPU 的 KV 包络不一致说明产物本身错配，这里就地失败而不是外流。
+    """
+    max_seqs = {spec.max_seq for spec in compiled.kv_specs.values()}
+    blocks = {spec.blocks_per_request for spec in compiled.kv_specs.values()}
+    if len(max_seqs) != 1 or len(blocks) != 1:
+        raise ValueError(
+            f"各 DPU 的 KV 包络不一致（max_seq={sorted(max_seqs)}，"
+            f"blocks_per_request={sorted(blocks)}）：并发块拒绝从错配产物提取")
+    spec = next(iter(compiled.kv_specs.values()))
+    return {
+        "num_request_slots": compiled.num_request_slots,
+        "num_parallel_slots": compiled.num_parallel_slots,
+        "act_pool_slots": compiled.act_pool_slots,
+        "kv_pool_slots": compiled.kv_pool_slots,
+        "blocks_per_request": spec.blocks_per_request,
+        "kv_slot_tokens": compiled.kv_slot_tokens,
+        "max_seq": spec.max_seq,
+    }
+
+
 def _hw_budget_payload(hw_budget) -> Dict[str, int]:
     """容量契约三件套：总容量、系统预留与对齐，任一非法直接报错。
 
@@ -892,6 +916,7 @@ def export_placement_to_genesim(
     kv_specs: "Dict[int, Any] | None" = None,
     moe_execution: str | None = None,
     hw_budget: Any = None,
+    compiled: Any = None,
 ) -> Dict[str, Any]:
     """更新 GEMM 的设备提示并输出 IR 文件和代表 DPU 编号。
 
@@ -933,7 +958,9 @@ def export_placement_to_genesim(
     # 真正可校验的是内容——算子总数、每个被放置算子的 op_type 与结构指纹，见
     # GeneSim 侧 _load_compiler_placement 的比对。
     sidecar: Dict[str, Any] = {
-        "version": 3,
+        # v4 起带并发块（见下方 compiled 分支）；不给 CompiledModel 的存量
+        # 调用方停在 v3，行为逐字节不变。
+        "version": 4 if compiled is not None else 3,
         "source_ir": str(ir_path),
         "ir_num_operators": len(ir["operators"]),
         # 模型身份（人读）与结构指纹（机器校验）。model_id 可能是仓库名或
@@ -952,6 +979,11 @@ def export_placement_to_genesim(
         # 4/8/16 GiB 的分裂会在仿真启动前暴露，而不是各算各的。三件套
         # 一起写、一起校验，缺一项就不能进严格产物。
         sidecar["hw_budget"] = _hw_budget_payload(hw_budget)
+    if compiled is not None:
+        # 并发契约随 sidecar 往返（hw_budget 同款「写入→加载核对」模式）：编译期
+        # 按并发规划的内存蓝图与仿真侧的并发配置必须对得上，GeneSim 加载时
+        # 逐项核对，缺块/矛盾即拒绝运行，不再静默错配。
+        sidecar["concurrency"] = concurrency_payload(compiled)
     # MoE 成本契约随 sidecar 往返：GeneSim 加载时与 IR 的元数据核对，
     # 防止 128 专家被错配到 dense 侧车或反之。
     if int(ir.get("moe_num_experts", 0)) > 0:

@@ -1658,26 +1658,39 @@ def fused_kernels_missing_act_spec(sidecar: Dict[str, Any]) -> list[str]:
     return missing
 
 
+def bcd_export_extra_args(num_request_slots: Optional[int]) -> list:
+    """--max-requests 映射出的编译并发参数；None 表示不动编译默认。"""
+    if num_request_slots is None:
+        return []
+    return ["--num-request-slots", str(num_request_slots)]
+
+
 def step_bcd_export(
     num_stages: int, num_dpus: int, log_dir: Path, model_dir: Path,
     arch: Architecture, *, plan_path: Optional[Path] = None,
     moe_execution: str = "", ir_path: Optional[Path] = None,
     out_dir: Optional[Path] = None,
+    num_request_slots: Optional[int] = None,
 ) -> Path:
     """(B)(C)(D) 图编译 + 算子编译 + 导出 sidecar，核对各类字段都写了。
 
     `plan_path` 给了就按 GeneSim 的方案编译（段数由方案决定），否则用 --num-stages。
     模型类型、加载器与产物名都从架构注册表派生，不再固定 Llama2。
     `ir_path`/`out_dir` 给了就用本次运行的图骨架与专属产物目录，不写共享位置。
+    `num_request_slots` 把 --max-requests 映射进编译并发（B 一个旋钮穿全链）。
     """
     print("\n[B+C+D] 图编译 → 算子编译（真实分块）→ placement sidecar")
     strategy_args = (
         ["--partition-plan", str(plan_path)] if plan_path is not None
         else ["--num-stages", str(num_stages), "--num-dpus", str(num_dpus)]
     )
+    if num_request_slots is not None:
+        print(f"    编译并发槽位 num_request_slots={num_request_slots}"
+              "（来自 --max-requests 映射；超出 MRAM 容量时编译器封顶并告警）")
     export_cmd = ["python", "scripts/export_pp_placement.py",
                   "--model-dir", str(model_dir), *strategy_args,
-                  "--measure-kernel-tiles"]
+                  "--measure-kernel-tiles",
+                  *bcd_export_extra_args(num_request_slots)]
     if ir_path is not None:
         export_cmd += ["--ir", str(ir_path)]
     if out_dir is not None:
@@ -1854,13 +1867,18 @@ def _generate_synthetic_trace(
     """配置引用的请求分布缺失时，在本次运行目录生成一份合成 trace。
 
     trace 只描述请求数与 token 长度，与模型结构无关。用 GeneSim 的官方
-    生成脚本与确定性种子，保证格式、版本与仿真加载器一致。
+    生成脚本与确定性种子，保证格式、版本与仿真加载器一致。长度取均匀分布
+    的小值（in ≤16、out ≤8，总长 ≤24）：编译包络 max_seq=64，sidecar v4 起
+    genesim 会在加载时核对 trace 最长请求不超 max_seq（S-P0-1），缺省的
+    512/128 指数长度必然越界报错。
     """
     trace_cfg = config.get("trace") or {}
     requests = int(trace_cfg.get("num_requests", 10) or 10)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _run([sys.executable, "scripts/trace_generator.py", "--synthetic",
           "--num_requests", str(requests), "--seed", "0",
+          "--avg_input_len", "8", "--avg_output_len", "4",
+          "--input_dist", "uniform", "--output_dist", "uniform",
           "--output", str(out_path), "--log_level", "WARNING"],
          cwd=genesim, log_path=out_path.with_name(
              out_path.name + ".generate.log"))
@@ -1891,23 +1909,44 @@ def prepare_simulation_config(
     loaded = yaml.safe_load(Path(source).read_text()) or {}
     if max_requests is not None:
         loaded.setdefault("trace", {})["num_requests"] = max_requests
+    # 并发上限与编译侧槽位对齐（S-P0-1）：sidecar v4 声明了编译并发宽度，
+    # 配置里的 max_inflight_requests 超出它会被 genesim 在加载时拒绝。全流程
+    # 脚本自己选的槽位自己收口，手动配错才交给 genesim 报错。
+    scheduler_cfg = loaded.setdefault("scheduler", {})
+    inflight_cap: int | None = max_requests
+    if placement is not None:
+        scheduler_cfg["compiler_placement_file"] = str(Path(placement).resolve())
+        declared = ((json.loads(Path(placement).read_text()).get("concurrency")
+                     or {}).get("num_request_slots"))
+        if declared is not None:
+            declared = int(declared)
+            inflight_cap = (declared if inflight_cap is None
+                            else min(inflight_cap, declared))
+    if inflight_cap is not None:
+        current = int(scheduler_cfg.get("max_inflight_requests", inflight_cap))
+        scheduler_cfg["max_inflight_requests"] = min(current, inflight_cap)
     trace_input: Path | None = None
     if genesim is not None:
+        # 编译器驱动的运行每次都生成一份包络内的合成 trace（确定性种子）：
+        # sidecar v4 起 genesim 会在加载时核对最长请求不超编译包络 max_seq
+        # （S-P0-1），模板里共享的 7B 真实 trace（in~512）对 max_seq=64 的
+        # 部署必然越界——那正是这条核对要拦的错配。自带数据集 trace 的
+        # 用户应按自己的包络编译，不走这条缺省链路。
         configured = (loaded.get("trace") or {}).get("path")
-        if configured:
-            trace_path = Path(str(configured))
-            if not trace_path.is_absolute():
-                trace_path = Path(genesim) / trace_path
-            if not trace_path.is_file():
-                trace_input = _generate_synthetic_trace(
-                    Path(genesim), loaded,
-                    Path(conf_dir) / "traces"
-                    / f"{Path(source).stem}.trace")
-                loaded.setdefault("trace", {})["path"] = str(
-                    trace_input.resolve())
-    if placement is not None:
-        loaded.setdefault("scheduler", {})["compiler_placement_file"] = str(
-            Path(placement).resolve())
+        trace_path = Path(str(configured)) if configured else None
+        if trace_path is not None and not trace_path.is_absolute():
+            trace_path = Path(genesim) / trace_path
+        # 强制重生成的两种情形：编译器驱动的运行（placement 给定，包络必须
+        # 对齐本次编译）；配置指了 trace 文件但文件不在（原有缺省行为）。
+        # 配置里根本没写 trace 的普通运行不动，交回 genesim 自己的缺省链路。
+        if (placement is not None
+                or (trace_path is not None and not trace_path.is_file())):
+            trace_input = _generate_synthetic_trace(
+                Path(genesim), loaded,
+                Path(conf_dir) / "traces"
+                / f"{Path(source).stem}.trace")
+            loaded.setdefault("trace", {})["path"] = str(
+                trace_input.resolve())
     if ir_path is not None:
         loaded.setdefault("model", {})["ir_path"] = str(
             Path(ir_path).resolve())
@@ -2153,25 +2192,19 @@ def step_e_simulate(
         genesim / "conf" / config_name)
     if not source.is_file():
         raise StepFailed(f"仿真配置不存在：{source}")
-    if results_dir is None:
-        results_dir = log_dir / f"results_{label}"
-    traces_dir = log_dir / f"pim_traces_{label}"
-    config_path = prepare_simulation_config(
-        source, log_dir, max_requests=max_requests, placement=placement,
-        ir_path=ir_path, traces_dir=traces_dir, results_dir=results_dir,
-        output_name=f"{source.stem}_{label}{source.suffix}", genesim=genesim)
-    if max_requests is not None:
-        # 临时配置放日志目录，不写进 genesim 仓，免得留下一份请求数被改过的副本。
-        print(f"    请求数收成 {max_requests}：{config_path.name}")
     if placement is not None:
+        # 放置核对放在临时配置与 trace 生成之前：sidecar 不是本次切分的产物
+        # 时直接拒绝，连仿真都不该启动（错误配置不该消耗任何子进程）。
         sidecar = json.loads(Path(placement).read_text())
-        import yaml
-        loaded = yaml.safe_load(config_path.read_text()) or {}
-        ir_rel = (loaded.get("model") or {}).get("ir_path")
-        ir_path = genesim / str(ir_rel)
-        if not ir_path.is_file():
+        sim_ir = Path(ir_path) if ir_path is not None else None
+        if sim_ir is None:
+            import yaml
+            configured = ((yaml.safe_load(source.read_text()) or {})
+                          .get("model") or {}).get("ir_path")
+            sim_ir = genesim / str(configured) if configured else None
+        if sim_ir is None or not sim_ir.is_file():
             raise StepFailed(
-                f"配置指向的仿真 IR 不存在：{ir_path}，无法核对放置产物。")
+                f"仿真 IR 不存在：{sim_ir}，无法核对放置产物。")
         plan = None
         if plan_path is not None:
             from contracts.partition_plan import PartitionPlan
@@ -2186,9 +2219,19 @@ def step_e_simulate(
                     f"放置产物 {Path(placement).name} 不是本次 {tag} 的产物："
                     "仿真不能消费另一份策略的 sidecar。")
         _assert_placement_matches_run(
-            sidecar, json.loads(ir_path.read_text()), plan=plan,
+            sidecar, json.loads(sim_ir.read_text()), plan=plan,
             num_dpus=num_dpus, num_stages=num_stages)
         print(f"    放置产物与本次切分一致：{Path(placement).name}")
+    if results_dir is None:
+        results_dir = log_dir / f"results_{label}"
+    traces_dir = log_dir / f"pim_traces_{label}"
+    config_path = prepare_simulation_config(
+        source, log_dir, max_requests=max_requests, placement=placement,
+        ir_path=ir_path, traces_dir=traces_dir, results_dir=results_dir,
+        output_name=f"{source.stem}_{label}{source.suffix}", genesim=genesim)
+    if max_requests is not None:
+        # 临时配置放日志目录，不写进 genesim 仓，免得留下一份请求数被改过的副本。
+        print(f"    请求数收成 {max_requests}：{config_path.name}")
     # sidecar 与磁盘产物不是一套时，仿真跑出来的数字没有意义，先拦下来，
     # 省掉十几分钟的无效仿真。
     verify_sidecar_freshness(genesim, config_path)
@@ -2909,6 +2952,7 @@ def main() -> int:
             args.num_stages, args.num_dpus, run_dir, model_dir, arch,
             plan_path=plan_path, moe_execution=moe_execution,
             ir_path=ir_path, out_dir=artifacts_dir,
+            num_request_slots=args.max_requests,
         )
         # 精化放在放置导出之后：融合清单随放置 sidecar 一起去，先跑就没有它。
         pimir_ir = step_a2_refine_pimir_ir(

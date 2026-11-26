@@ -99,6 +99,34 @@ def test_explicit_pool_that_fits_is_kept() -> None:
     assert compiled.kv_pool_slots == 9
 
 
+def test_auto_cap_warns_requested_vs_capped() -> None:
+    """自动定容封顶时告警：含请求槽数、所需与封顶槽数、预算字节；装得下时不告警。"""
+    import warnings
+
+    roomy = _compile(1 << 28)
+    spec = next(iter(roomy.kv_specs.values()))
+    blocks = spec.blocks_per_request
+    tight = max(plan.total for plan in roomy.mem_plans.values())
+    tight -= (roomy.kv_pool_slots - blocks) * spec.slot_bytes
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        auto = _compile(tight + RESERVE)
+    capped = [w for w in caught if "封顶" in str(w.message)]
+    assert len(capped) == 1
+    text = str(capped[0].message)
+    assert "请求槽 4" in text
+    assert f"需 KV 池 {4 * blocks + 1} 槽" in text
+    assert f"只能放 {auto.kv_pool_slots} 槽" in text
+    assert f"{tight + RESERVE} 字节" in text
+    assert blocks < auto.kv_pool_slots < roomy.kv_pool_slots
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _compile(1 << 28)
+    assert not [w for w in caught if "封顶" in str(w.message)]
+
+
 def test_vllm_starts_without_pim_env(tmp_path, monkeypatch) -> None:
     """不设任何 PIM_* 环境变量也能启动，vLLM 分到的块数等于自动定容的槽数。"""
     from backend.vllm_executor import PIMExecutor

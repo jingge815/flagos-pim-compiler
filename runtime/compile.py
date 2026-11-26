@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -50,7 +51,9 @@ class CompiledModel:
     kv_slot_tokens: int = 16
     kv_pool_slots: int = 0
     prefill_seq_len: int = 0
+    batch_size: int = 1                    # 静态编译的 batch 维字面值。
     num_parallel_slots: int = 1            # 同一步并发执行的请求窗口数。
+    act_pool_slots: int = 0                # 激活窗口池深（并发块的规划真值）。
     act_stride: int = 0                    # 相邻激活窗口的统一步长。
     block_table_bytes: int = 0             # 单份块表窗口的字节数。
     # MoE 执行语义：MoE 模型为 "exact_dispatch"，非 MoE 模型为空串。
@@ -79,12 +82,14 @@ class PositionalLlama(torch.nn.Module):
         ).logits
 
 
-def causal_mask_of(seq_len: int, dtype: torch.dtype = torch.float16) -> torch.Tensor:
-    """生成指定序列长度的因果掩码。"""
+def causal_mask_of(
+    seq_len: int, dtype: torch.dtype = torch.float16, batch_size: int = 1,
+) -> torch.Tensor:
+    """生成指定序列长度的因果掩码（每个请求同一份，按 batch 广播）。"""
     if seq_len == 1:
-        return torch.zeros(1, 1, 1, 1, dtype=dtype)
+        return torch.zeros(batch_size, 1, 1, 1, dtype=dtype)
     blocked = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool), diagonal=1)
-    mask = torch.zeros(1, 1, seq_len, seq_len, dtype=dtype)
+    mask = torch.zeros(batch_size, 1, seq_len, seq_len, dtype=dtype)
     mask.masked_fill_(blocked, torch.finfo(dtype).min)
     return mask
 
@@ -218,16 +223,20 @@ def export_annotated_graph(
     model: torch.nn.Module, seq_len: int, position_ids: torch.Tensor, *,
     dtype: torch.dtype = torch.float16,
     dynamic_shapes: dict | None = None,
+    batch_size: int = 1,
 ) -> GraphModule:
     """导出图并标记节点设备和分区编号。
 
     `dynamic_shapes` 为空时保持原来的具体形状导出；动态路径只把序列维符号化，
     导出后立刻把 `val` 取整为包络，下游 pass 与内存规划只见整数。
+    `batch_size` 是静态编译参数：例张量带 batch 维、dynamic_shapes 不声明
+    batch 维，导出形状里 B 就是字面值（input_ids [B,T]、掩码 [B,1,T,T]）；
+    B=1 与历史形状逐维一致。
     """
-    input_ids = torch.arange(seq_len, dtype=torch.long).unsqueeze(0)
+    input_ids = torch.arange(seq_len, dtype=torch.long).repeat(batch_size, 1)
     program = torch.export.export(
         PositionalLlama(model),
-        (input_ids, causal_mask_of(seq_len, dtype), position_ids),
+        (input_ids, causal_mask_of(seq_len, dtype, batch_size), position_ids),
         strict=True,
         dynamic_shapes=dynamic_shapes,
     )
@@ -380,6 +389,7 @@ def compile_llama2(
     kv_dtype_bytes: int = 2,
     dtype: torch.dtype = torch.float16,
     num_request_slots: int = 1,
+    batch_size: int = 1,
     kv_slot_tokens: int = 16,
     kv_pool_slots: int | None = None,
     num_parallel_slots: int | None = None,
@@ -430,12 +440,13 @@ def compile_llama2(
                   "position_ids": {1: t_dim}}
         return export_annotated_graph(
             model, seq_len,
-            torch.arange(seq_len, dtype=torch.long).unsqueeze(0), dtype=dtype,
-            dynamic_shapes=shapes)
+            torch.arange(seq_len, dtype=torch.long).repeat(batch_size, 1),
+            dtype=dtype, dynamic_shapes=shapes, batch_size=batch_size)
 
     prefill_gm = _export_prefill()
     decode_gm = export_annotated_graph(
-        model, 1, torch.tensor([[0]], dtype=torch.long), dtype=dtype
+        model, 1, torch.zeros(batch_size, 1, dtype=torch.long), dtype=dtype,
+        batch_size=batch_size,
     )
     # 切分传播看到的必须是优化后的图，否则分块拆出的子节点没有布局。
     # 没有流水并行时各层在同一组 DPU 上，各层重复的形状类算子可以合并。
@@ -504,6 +515,12 @@ def compile_llama2(
         window_pool = int(env_pool) if env_pool else 8
     auto_pool = act_pool_slots is None
     parallel_slots = min(num_parallel_slots or 4, window_pool, num_request_slots)
+    if batch_size > window_pool:
+        # 每个请求占一个激活窗口：池深装不下的并发会被静默截断，那是刚从
+        # 这套系统里删掉的假支持形态，编译期就直接拒绝。
+        raise ValueError(
+            f"batch_size={batch_size} 超过激活窗口池深 {window_pool}："
+            "每请求占一个窗口，请调大 act_pool_slots 或调小 batch_size")
     if auto_block_table:
         block_table_slots = window_pool
     if block_table_slots < window_pool:
@@ -542,7 +559,16 @@ def compile_llama2(
         if kv_pool_slots is None:
             # vLLM 的块池永久留一块当 null 块，槽池比满并发容量多留一块。
             request_capacity = num_request_slots * blocks_per_request + 1
-            kv_pool_slots = min(request_capacity, _max_slots(probe))
+            fit_slots = _max_slots(probe)
+            kv_pool_slots = min(request_capacity, fit_slots)
+            if request_capacity > fit_slots:
+                # 封顶不再是静默的：并发拉满时会有请求装不下 KV，必须在编译期喊出来。
+                warnings.warn(
+                    f"KV 池自动定容封顶：请求槽 {num_request_slots} 个需 KV 池 "
+                    f"{request_capacity} 槽，按 MRAM 预算 {hw.mram_bytes} 字节"
+                    f"（已含权重/块表/激活窗口占用）只能放 {kv_pool_slots} 槽；"
+                    f"并发拉满时部分请求装不下，调大 PIM_MRAM_BYTES、"
+                    f"调小 num_request_slots 或 max_seq")
             if kv_pool_slots <= blocks_per_request:
                 raise ValueError(
                     f"MRAM 装不下一个满长请求：需要 {blocks_per_request} 个 KV 槽"
@@ -644,7 +670,9 @@ def compile_llama2(
         kv_slot_tokens=kv_slot_tokens,
         kv_pool_slots=kv_pool_slots,
         prefill_seq_len=prefill_seq_len,
+        batch_size=batch_size,
         num_parallel_slots=parallel_slots,
+        act_pool_slots=window_pool,
         act_stride=act_stride,
         block_table_bytes=block_table_bytes,
         moe_execution=moe_execution,

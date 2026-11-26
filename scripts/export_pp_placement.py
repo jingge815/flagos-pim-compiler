@@ -100,6 +100,21 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--num-dpus", type=int, default=NUM_DPUS)
     parser.add_argument(
+        "--num-request-slots", type=int, default=1,
+        help=(
+            "编译期请求槽数（KV 池与并发宽度的规划输入）。随 sidecar 并发块"
+            "交给 GeneSim 核对，编译并发与仿真并发不再各说各话。"
+        ),
+    )
+    parser.add_argument(
+        "--act-pool-slots", type=int, default=None,
+        help="激活窗口池深；缺省按 MRAM 预算自动定容（封顶会告警）。",
+    )
+    parser.add_argument(
+        "--num-parallel-slots", type=int, default=None,
+        help="并行窗口数上限；缺省 min(4, 池深, 请求槽数)。",
+    )
+    parser.add_argument(
         "--model-dir", default=None,
         help="模型目录（读 config.json 定架构），默认取 paths 里的 llama2_7b",
     )
@@ -123,6 +138,15 @@ def parse_args() -> argparse.Namespace:
     if (args.num_stages is None) == (args.partition_plan is None):
         parser.error("必须给 --num-stages 或 --partition-plan，且只能给一个")
     return args
+
+
+def concurrency_kwargs(args: argparse.Namespace) -> dict:
+    """并发 CLI 旋钮 → compile_llama2 kwarg，默认值与编译签名逐项一致。"""
+    return {
+        "num_request_slots": args.num_request_slots,
+        "act_pool_slots": args.act_pool_slots,
+        "num_parallel_slots": args.num_parallel_slots,
+    }
 
 
 def resolve_strategy(
@@ -191,7 +215,7 @@ def main() -> None:
         num_dpus=num_dpus, num_tasklets=NUM_TASKLETS)
     compiled = compile_llama2(
         model, strategy, prefill_seq_len=PREFILL_SEQ_LEN, max_seq=MAX_SEQ,
-        hw=hw, hardware=hardware,
+        hw=hw, hardware=hardware, **concurrency_kwargs(args),
     )
     if compiled.moe_execution:
         print(f"MoE 执行语义: {compiled.moe_execution}")
@@ -213,6 +237,8 @@ def main() -> None:
         kv_specs=compiled.kv_specs,
         # 执行语义由编译配置决定，随 sidecar 交给仿真侧独立核对。
         moe_execution=compiled.moe_execution or None,
+        # 并发契约随 sidecar 跨仓：数值从编译结果提取，GeneSim 加载时核对。
+        compiled=compiled,
         # 容量契约随 sidecar 回传，GeneSim 核对两侧是同一份预算。
         hw_budget=hw,
     )

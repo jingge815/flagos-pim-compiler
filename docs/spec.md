@@ -1649,13 +1649,13 @@ NumpyBackend 是**运行时层的统一验证底座**，覆盖通信库（问题
 **逐节点对拍器（第一阶段主要调试基础设施）**：数值对齐是三大难点之一，难在中间张量以分片形态散在 N 个 DPU 的独立 buffer 里，形状和单卡的完整张量对不上，不能直接比。做法是用问题 2 的 `placement` 元信息，把分片自动合并回完整张量，再和单卡 PyTorch 逐元素比——第一处不匹配即定位到具体是哪个 node 出错，而不是只看最终 logits 错了却不知错在哪：
 
 ```python
-def assert_node_matches_ref(node, env, ref_env):
+def check_node_matches_ref(node, env, ref_env):
     val  = env[node.name]                                   # DistributedRef，携带 shard_map（问题 6 三.（1））
     full = gather_by_placement(val, node.meta["placement"]) # Shard→拼接 / Partial→求和 / Replicate→取一份
     torch.testing.assert_close(full, ref_env[node.name])    # 与单卡逐元素比
 ```
 
-它复用 `placement` 自动合并、不用给每个算子手写比对逻辑，必须先于真硬件在 NumpyBackend 上就位。
+它复用 `placement` 自动合并、不用给每个算子手写比对逻辑，必须先于真硬件在 NumpyBackend 上就位。落库实践：不建独立对拍文件，逐节点比对由各测试内的辅助函数承担（见 `tests/README.md` 末节与执行器对拍用例）。
 
 ### 问题 7：KV cache管理
 
@@ -2235,7 +2235,7 @@ for k in DPU:
         ▼
 第 3 步：编排器总装 + 跑通 prefill 一个 step（B 组收口，NumpyBackend，零硬件）
   问题6 exec_plan.py 汇总 P1/2/3/8 蓝图生成 ExecutionPlan；execute_plan 解释该 DAG；host 胶水节点直接调 PyTorch 兜底
-  ✅ 验证：逐节点对拍器（assert_node_matches_ref）——按 placement 把分片合并回完整张量，
+  ✅ 验证：逐节点对拍——按 placement 把分片合并回完整张量，
            与单卡 PyTorch 逐元素比，第一处不匹配即定位到具体 node；prefill 后 logits 对齐
         │
         ▼
