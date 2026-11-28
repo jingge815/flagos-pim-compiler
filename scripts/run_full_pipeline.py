@@ -156,7 +156,7 @@ def _validate_moe_identity(
     """IR/sidecar 的 MoE 身份必须与 HF config 逐字段一致。
 
     只比较 IR 与 sidecar 自身的一致性不够：top-k 不进入权重字节，写错的 IR
-    可以一路通过 A/BCD/E，只表现为动态分派比例与 MOE_ROUTE 成本失真。期望值
+    可以一路通过 A/BCD/E，只表现为 exact 行占比与 MOE_ROUTE 成本失真。期望值
     必须从源模型配置派生，新增 MoE 标量字段也走同一份期望元组。
     """
     expected = _configured_moe_identity(config)

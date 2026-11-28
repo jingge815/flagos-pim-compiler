@@ -857,6 +857,8 @@ def concurrency_payload(compiled) -> Dict[str, Any]:
 
     编译期按并发规划的槽位/池深必须原样跨仓，仿真侧加载时逐项核对；
     各 DPU 的 KV 包络不一致说明产物本身错配，这里就地失败而不是外流。
+    完整块在返回前做类型与整体不变量终检（round12）：非内置 int 字段
+    与跨字段错配都在写侧拦截，未来新增字段不得绕过。
     """
     max_seqs = {spec.max_seq for spec in compiled.kv_specs.values()}
     blocks = {spec.blocks_per_request for spec in compiled.kv_specs.values()}
@@ -865,7 +867,7 @@ def concurrency_payload(compiled) -> Dict[str, Any]:
             f"各 DPU 的 KV 包络不一致（max_seq={sorted(max_seqs)}，"
             f"blocks_per_request={sorted(blocks)}）：并发块拒绝从错配产物提取")
     spec = next(iter(compiled.kv_specs.values()))
-    return {
+    payload = {
         "num_request_slots": compiled.num_request_slots,
         "num_parallel_slots": compiled.num_parallel_slots,
         "act_pool_slots": compiled.act_pool_slots,
@@ -873,7 +875,59 @@ def concurrency_payload(compiled) -> Dict[str, Any]:
         "blocks_per_request": spec.blocks_per_request,
         "kv_slot_tokens": compiled.kv_slot_tokens,
         "max_seq": spec.max_seq,
+        # 静态 B 是这份产物的张量合并能力：容量字段再宽，B=1 的产物也只
+        # 走逐请求执行，仿真侧的 microbatch 合并宽度要按它封顶。
+        "batch_size": compiled.batch_size,
+        # 静态 B prefill 的物理包络是 (batch_size, prefill_seq_len) 不可
+        # 分割：编译器把每行 prefill 补齐到 prefill_seq_len 个查询 token，
+        # 仿真侧的合并绑定、逐行影子、exact 与 trace 重复数统一按它计。
+        "prefill_seq_len": compiled.prefill_seq_len,
     }
+    # 完整块的类型终检（round12 问题 2）：字段清单与来源在这里收口，任何
+    # 字段以非内置 int（np.int64 一类 Integral）到达导出边界即失败——
+    # 未来新增字段不得绕过编译入口的规范化。
+    for field, value in payload.items():
+        if type(value) is not int or value < 1:
+            raise ValueError(
+                f"并发块字段 {field}={value!r} 必须为内置正整数：编译入口"
+                "的整型规范化被绕过（round12 问题 2），请检查该字段的来源。")
+    # 整体不变量终检（round12 问题 1 写侧镜像，round20 问题 1 补并行宽
+    # 派生）：编译期保证的派生关系在导出边界再核一次，错配产物不外流
+    # （读侧同款核对在 GeneSim 加载边界）。
+    # num_parallel_slots 是编译入口收敛后的蓝图结果（实际并行宽 =
+    # min(显式并行宽, 窗口池, 请求槽)），不是可独立声明的原始值；超过
+    # min(请求槽, 激活窗口) 的蓝图不可能来自真实编译。
+    if payload["num_parallel_slots"] > min(payload["num_request_slots"],
+                                           payload["act_pool_slots"]):
+        raise ValueError(
+            f"并发块整体不可执行：num_parallel_slots="
+            f"{payload['num_parallel_slots']} 超过 num_request_slots="
+            f"{payload['num_request_slots']} 与 act_pool_slots="
+            f"{payload['act_pool_slots']} 的较小值（编译入口已把实际"
+            "并行宽收敛到该取小值后才写盘）。")
+    if payload["batch_size"] > min(payload["num_parallel_slots"],
+                                   payload["act_pool_slots"]):
+        raise ValueError(
+            f"并发块整体不可执行：batch_size={payload['batch_size']} 超过 "
+            f"num_parallel_slots={payload['num_parallel_slots']} 与 "
+            f"act_pool_slots={payload['act_pool_slots']} 的较小值。")
+    if payload["blocks_per_request"] != -(
+            -payload["max_seq"] // payload["kv_slot_tokens"]):
+        raise ValueError(
+            f"并发块整体不可执行：blocks_per_request="
+            f"{payload['blocks_per_request']} 与 ceil(max_seq="
+            f"{payload['max_seq']}/kv_slot_tokens="
+            f"{payload['kv_slot_tokens']}) 不一致（块表按 max_seq 派生）。")
+    if payload["kv_pool_slots"] < payload["blocks_per_request"]:
+        raise ValueError(
+            f"并发块整体不可执行：kv_pool_slots={payload['kv_pool_slots']} "
+            f"装不下单个满长请求需要的 {payload['blocks_per_request']} 块。")
+    if payload["prefill_seq_len"] > payload["max_seq"]:
+        raise ValueError(
+            f"并发块整体不可执行：prefill_seq_len={payload['prefill_seq_len']} "
+            f"超过 max_seq={payload['max_seq']}（prefill 前向包络必须落在 "
+            "KV 序列包络内，块表按 max_seq 派生）。")
+    return payload
 
 
 def _hw_budget_payload(hw_budget) -> Dict[str, int]:
@@ -900,6 +954,96 @@ def _hw_budget_payload(hw_budget) -> Dict[str, int]:
         raise ValueError(
             f"hw_budget.align={payload['align']} 必须是 2 的幂且不小于 8")
     return payload
+
+
+def _resolve_exported_moe_execution(
+    ir: Dict[str, Any], *, moe_execution: str | None, compiled: Any,
+) -> str | None:
+    """导出写侧统一收敛 MoE 执行语义，返回 None 表示非 MoE。
+
+    三方来源是 CompiledModel 蓝图（`compiled.moe_execution or None`）、独立
+    `moe_execution` 参数与 IR 的 `moe_execution` 声明。带 `compiled`（写 v4）
+    时蓝图是唯一编译真源：独立参数与 IR 声明若提供必须与蓝图一致，蓝图与 IR
+    的 MoE 身份（有无专家）也必须一致——非 MoE 分支同样核对，不能当免检捷径；
+    非 MoE IR 的 `moe_execution`/`moe_top_k`/`moe_intermediate_size` 自声明
+    必须全空（GeneSim 加载侧同款纯度契约），非空即在 v3/v4 写盘前指名拒绝。
+    MoE 只接受 `exact_dispatch`，任何三方错配与 `dense_sim`/`dynamic_dispatch`
+    等已删除语义都在写盘前指名拒绝。`compiled=None` 的 v3 兼容只保留合法
+    exact 与非 MoE，不保留旧语义。
+    """
+    from runtime.exec_plan_gen import EXACT_DISPATCH
+
+    ir_is_moe = int(ir.get("moe_num_experts", 0)) > 0
+    # IR 自声明无条件读取，不能按 MoE 身份提前丢弃：非 MoE IR 带任何 MoE
+    # 元数据都在进三方核对前指名拒绝，不等 GeneSim 加载 placed IR 才晚失败。
+    ir_execution = str(ir.get("moe_execution", ""))
+    if not ir_is_moe:
+        stray = [
+            f"{name}={value!r}" for name, value in (
+                ("moe_execution", ir_execution),
+                ("moe_top_k", int(ir.get("moe_top_k", 0) or 0)),
+                ("moe_intermediate_size",
+                 int(ir.get("moe_intermediate_size", 0) or 0)),
+            ) if value
+        ]
+        if stray:
+            raise ValueError(
+                f"IR 没有 moe_num_experts，却自带 {'、'.join(stray)}："
+                "非 MoE 模型不应声明 MoE 元数据，请检查 IR 生成环节。")
+    if compiled is not None:
+        # 蓝图真源：非 MoE 编译产物的 moe_execution 是空串，归一成 None。
+        blueprint = str(compiled.moe_execution or "") or None
+        if blueprint is None:
+            if ir_is_moe:
+                raise ValueError(
+                    "IR 是 MoE 模型（moe_num_experts="
+                    f"{ir.get('moe_num_experts')}），但 CompiledModel 蓝图没有"
+                    " moe_execution：蓝图与 IR 不是同一次编译的产物，拒绝写出"
+                    "错配 sidecar。")
+        else:
+            if blueprint != EXACT_DISPATCH:
+                raise ValueError(
+                    f"CompiledModel.moe_execution={blueprint!r} 不是受支持的"
+                    f"语义：只接受 {EXACT_DISPATCH}（dense_sim/dynamic_dispatch"
+                    " 等旧语义已删除），请重新编译导出。")
+            if not ir_is_moe:
+                raise ValueError(
+                    "CompiledModel 蓝图声明 MoE（exact_dispatch），但 IR 没有"
+                    " moe_num_experts：IR 与蓝图不是同一个模型，拒绝写出丢失"
+                    "MoE 身份的 sidecar。")
+        if moe_execution not in (None, "") and moe_execution != (
+                blueprint or ""):
+            raise ValueError(
+                f"独立参数 moe_execution={moe_execution!r} 与编译蓝图 "
+                f"{blueprint or None!r} 不一致：语义以 CompiledModel 为唯一"
+                "真源，请修正调用方。")
+        if ir_execution and ir_execution != (blueprint or ""):
+            raise ValueError(
+                f"图骨架 IR 的 moe_execution={ir_execution!r} 与编译蓝图 "
+                f"{blueprint or None!r} 不一致：IR 与主链不是同一次运行的产物。")
+        return blueprint
+    # v3 兼容通道（compiled=None）：独立参数与 IR 声明互相核对，且只接受 exact。
+    if not ir_is_moe:
+        if moe_execution not in (None, ""):
+            raise ValueError(
+                f"IR 没有 moe_num_experts，却传了 moe_execution="
+                f"{moe_execution!r}：非 MoE 模型不应指定执行语义。")
+        return None
+    if moe_execution is None:
+        if not ir_execution:
+            raise ValueError(
+                "MoE IR 没有 moe_execution，调用方也没有传编译配置："
+                "无法确定仿真按 exact_dispatch 哪种语义计费。")
+        moe_execution = ir_execution
+    elif ir_execution and ir_execution != moe_execution:
+        raise ValueError(
+            f"图骨架 IR 的 moe_execution={ir_execution!r} 与本次编译配置 "
+            f"{moe_execution!r} 不一致：IR 与主链不是同一次运行的产物。")
+    if moe_execution != EXACT_DISPATCH:
+        raise ValueError(
+            f"MoE 执行语义 {moe_execution!r} 不受支持：只接受 {EXACT_DISPATCH}"
+            "（dense_sim/dynamic_dispatch 等旧语义已删除），请重新导出。")
+    return moe_execution
 
 
 def export_placement_to_genesim(
@@ -985,21 +1129,11 @@ def export_placement_to_genesim(
         # 逐项核对，缺块/矛盾即拒绝运行，不再静默错配。
         sidecar["concurrency"] = concurrency_payload(compiled)
     # MoE 成本契约随 sidecar 往返：GeneSim 加载时与 IR 的元数据核对，
-    # 防止 128 专家被错配到 dense 侧车或反之。
-    if int(ir.get("moe_num_experts", 0)) > 0:
-        ir_execution = str(ir.get("moe_execution", ""))
-        # 执行语义来自编译配置（CompiledModel.moe_execution），不是 IR 的自述：
-        # 把编译期真正选定的模式写进 sidecar，GeneSim 再拿它与 IR 独立核对。
-        if moe_execution is None:
-            if not ir_execution:
-                raise ValueError(
-                    "MoE IR 没有 moe_execution，调用方也没有传编译配置："
-                    "无法确定仿真按 exact_dispatch 哪种语义计费。")
-            moe_execution = ir_execution
-        elif ir_execution and ir_execution != moe_execution:
-            raise ValueError(
-                f"图骨架 IR 的 moe_execution={ir_execution!r} 与本次编译配置 "
-                f"{moe_execution!r} 不一致：IR 与主链不是同一次运行的产物。")
+    # 防止 128 专家被错配到 dense 侧车或反之。执行语义在写侧统一收敛
+    # （见 _resolve_exported_moe_execution），任何产物写盘前完成三方核对。
+    moe_execution = _resolve_exported_moe_execution(
+        ir, moe_execution=moe_execution, compiled=compiled)
+    if moe_execution is not None:
         sidecar["moe_config"] = {
             "num_experts": int(ir["moe_num_experts"]),
             "top_k": int(ir.get("moe_top_k", 0)),
@@ -1017,8 +1151,8 @@ def export_placement_to_genesim(
     collectives = []
     seen_edges = set()
     export_seq_len = _graph_seq_len(gm)
-    # MoE 专家子图的通信在动态分派下只发生在命中专家之间。给这些边带上
-    # expert_id，GeneSim 才能按命中并集计通信量，而不是全专家都算一遍。
+    # MoE 专家子图的通信在 exact 派发下只发生在命中专家之间。给这些边带上
+    # expert_id，GeneSim 才能按行占比（k_e 行）计通信量，而不是全专家都算一遍。
     moe_provenance = None
     if int(ir.get("moe_num_experts", 0)) > 0:
         from runtime.exec_plan_gen import _expert_provenance, _expert_tag_of

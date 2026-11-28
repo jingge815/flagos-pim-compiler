@@ -52,10 +52,15 @@ logger = init_logger(__name__)
 
 @dataclass
 class _ShadowState:
-    """retain 挂起的请求快照：影子块号与挂起时的 KV 有效长度。"""
+    """retain 挂起的请求快照：影子块号与挂起时的 KV 有效长度。
+
+    `drained` 是已拷进当前块表前缀的影子块数：影子第 i 块对应块表第 i 块，
+    恢复时块表整段替换后从头重拷。
+    """
 
     blocks: list[int]
     valid_len: int
+    drained: int = 0
 
 
 def vllm_compile_capacity(num_dpus: int, mram_bytes: int,
@@ -166,6 +171,12 @@ class PIMWorker(WorkerBase):
         # 默认取 2 个窗口，放不下就减到 1。
         raw_parallel = os.environ.get("PIM_PARALLEL_SLOTS")
         self.num_parallel_slots: int | None = int(raw_parallel) if raw_parallel else None
+        # 显式给出必须是正整数：0/-1 是非法声明而不是缺省，这里先拒，
+        # 不让零值流进 init_device 的线程池配置或编译入口的默认值。
+        if self.num_parallel_slots is not None and self.num_parallel_slots < 1:
+            raise ValueError(
+                f"PIM_PARALLEL_SLOTS={raw_parallel} 必须为正整数；"
+                "不设该变量才按编译期自动定容")
         # 动态图编译：单张符号 T 图 + 运行期窗口物化；
         # PIM_ACT_POOL_SLOTS 覆盖激活窗口池深（默认 8）。
         raw_pool = os.environ.get("PIM_ACT_POOL_SLOTS")
@@ -249,9 +260,13 @@ class PIMWorker(WorkerBase):
     def init_device(self) -> None:
         """初始化 NumpyBackend 并注册全部设备内核。"""
         # 编译前还不知道最终窗口数，先按默认值开线程池；它只影响线程数。
+        # 零值已在环境解析边界拒绝，这里只有 None 才取默认。
         self.hal = NumpyBackend(NumpyBackendConfig(
             num_dpus=self.num_dpus, mram_bytes_per_dpu=self.mram_bytes,
-            num_parallel_slots=self.num_parallel_slots or min(2, self.num_request_slots)))
+            num_parallel_slots=(
+                self.num_parallel_slots
+                if self.num_parallel_slots is not None
+                else min(2, self.num_request_slots))))
         register_all(self.hal)
         if os.environ.get("PIM_PROFILE"):
             from scripts.profile_execution import profile_backend
@@ -601,17 +616,37 @@ class PIMWorker(WorkerBase):
                 self._shadow.pop(req_id)
 
     def _retain_victim(self, req_id: str) -> None:
-        """把被抢占请求的 KV 拷进影子块；影子区装不下或未开启时留给重算路径。"""
+        """把被抢占请求的最新 KV 原子换进影子块；装不下或未开启时留给重算路径。
+
+        未排空的旧影子尾部（`old.drained` 之后，vLLM 还没给落点的那段 KV
+        的唯一副本）拼进新快照复用；已拷进当前块表的旧前缀和超出有效长度
+        的旧尾块回池。装不下时放弃 retain（旧快照一并回池），恢复走重算
+        ——任何路径下块号都只有一个所有者，不覆盖、不悬空。
+        """
         if not self.retain:
             return
         slot = self.table.get(req_id)
-        count = len(slot.blocks.slots)
-        if count > len(self._shadow_free):
+        old = self._shadow.pop(req_id, None)
+        live = list(slot.blocks.slots)
+        # 新快照要盖住 valid_len：当前块表 + 旧影子里还没落到新块号的尾部。
+        landed = old.drained if old else 0
+        tail_needed = max(
+            0, -(-slot.valid_len // self.kv_slot_tokens) - len(live))
+        tail = old.blocks[landed:landed + tail_needed] if old else []
+        stale = (old.blocks[:landed] + old.blocks[landed + tail_needed:]
+                 if old else [])
+        if len(live) > len(self._shadow_free):
+            self._shadow_free.extend(tail)
+            self._shadow_free.extend(stale)
+            # 放弃 retain 时旧重放凭证随快照一并作废：恢复必须按重算复位，
+            # 不能把没有快照的新块继续当已恢复 KV（否则重放吞额度、KV 缺失）。
+            slot.replay_remaining = 0
             return
-        shadow_ids = [self._shadow_free.pop() for _ in range(count)]
-        self._copy_kv_blocks(slot.blocks.slots, shadow_ids)
+        shadow_ids = [self._shadow_free.pop() for _ in range(len(live))]
+        self._copy_kv_blocks(live, shadow_ids)
+        self._shadow_free.extend(stale)
         self._shadow[req_id] = _ShadowState(
-            blocks=shadow_ids, valid_len=slot.valid_len)
+            blocks=shadow_ids + tail, valid_len=slot.valid_len)
 
     def _restore_from_shadow(self, slot, cached, index: int) -> None:
         """影子恢复：KV 拷回 vLLM 新给的块号，状态原样续跑，不重算。"""
@@ -621,6 +656,8 @@ class PIMWorker(WorkerBase):
         computed = cached.num_computed_tokens[index]
         slot.prompt_ids = list(cached.all_token_ids[slot.request_id])
         slot.blocks.adopt(new_ids, replace=True)
+        # 块表整段替换成新块号：此前拷过的目的块已失效，游标归零重拷。
+        shadow.drained = 0
         slot.valid_len = max(computed, shadow.valid_len)
         slot.is_prefill_done = slot.valid_len >= len(
             self._prompt_ids[slot.request_id])
@@ -634,19 +671,21 @@ class PIMWorker(WorkerBase):
     def _drain_shadow(self, slot, shadow: _ShadowState) -> bool:
         """把影子块逐块拷进 vLLM 已给的前缀块号，返回是否已全部落位。
 
-        vLLM 恢复后按它自己的调度进度逐步补块，影子尾部要等块号到位才有
-        落点；全部落位后影子块号回池，跨步未排空的留在影子表里继续。
+        恢复进度以 `shadow.drained` 为准：影子第 i 块只拷进块表第 i 块，
+        每次只推进「目的块真实存在」的那一段（块表不足时影子尾部等下一
+        步补块再拷）；全部影子块都拷完才回池，跨步未排空的留在影子表里。
         """
         target = min(len(shadow.blocks),
                      -(-min(slot.valid_len, shadow.valid_len)
                        // self.kv_slot_tokens))
-        granted = len(slot.blocks.slots)
-        if granted < target:
+        available = len(slot.blocks.slots)
+        end = min(target, available)
+        if shadow.drained < end:
             self._copy_kv_blocks(
-                shadow.blocks[granted:target],
-                slot.blocks.slots[granted:target])
-            granted = target
-        if granted >= len(shadow.blocks):
+                shadow.blocks[shadow.drained:end],
+                slot.blocks.slots[shadow.drained:end])
+            shadow.drained = end
+        if shadow.drained >= len(shadow.blocks):
             self._shadow_free.extend(shadow.blocks)
             return True
         return False

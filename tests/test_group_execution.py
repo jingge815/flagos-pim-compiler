@@ -1,9 +1,10 @@
 """G2-M1 执行侧：满 batch 的 wave 整批执行，与逐请求单跑 token 级一致。
 
 审计 S-P0-2（A 轴）的执行器半边：静态 B 图整批绑定、计划只跑一次（线性层
-B×T 折进 M 维，权重只读一遍），注意力内核逐行回退；不满一个 batch 或行状态
-不齐整的 wave 回逐请求路径。判据是主等式：合并执行与 `run_decode_loop`
-逐请求单跑 token 逐字一致。
+B×T 折进 M 维，权重只读一遍），注意力内核逐行回退；所有静态 B 组都按兼容
+键分组、组内按 B 连续切块，不足 B 人的末块补影子行（只占窗口不采样、只给
+真实行采样）——没有逐请求回退分支。判据是主等式：合并执行与
+`run_decode_loop` 逐请求单跑 token 逐字一致。
 """
 
 from __future__ import annotations
@@ -211,3 +212,279 @@ def test_batch_size_one_never_merges(small_model, hw_and_hardware, monkeypatch):
     refs = _reference_tokens(small_model, hw_and_hardware, PROMPTS_EQUAL[:2],
                              max_new_tokens=MAX_NEW_TOKENS)
     assert got == refs
+
+
+def test_batch_two_three_active_requests_chunk_by_batch(
+        small_model, hw_and_hardware, monkeypatch):
+    """B=2 而活跃请求 3 个：(phase,length) 组按 B 连续切块（2+1），token 一致。
+
+    review round01 问题 2 的复现：默认波宽只受窗口池限制、组宽不受 B 切分
+    时，3 行写进 [B=2,*] 绑定直接 IndexError。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, batch_size=2)
+    backend = _backend_with_weights(compiled, hardware)
+
+    # 块表窗口下标全程落在声明并行窗口上限内（round02 问题 2 的正向断言）。
+    import runtime.executor as executor_mod
+    windows = []
+    orig_write = executor_mod.write_block_table
+
+    def spy_write(spec, hal, block_table, slot_index=0):
+        windows.append(slot_index)
+        return orig_write(spec, hal, block_table, slot_index)
+
+    monkeypatch.setattr(executor_mod, "write_block_table", spy_write)
+
+    prompts = PROMPTS_EQUAL[:3]
+    got = _run_batched_arm(compiled, backend, prompts,
+                           decode_steps=MAX_NEW_TOKENS - 1,
+                           monkeypatch=monkeypatch, calls=[])
+    assert windows, "块表写入应被观测到"
+    assert all(0 <= index < compiled.num_parallel_slots for index in windows)
+    refs = _reference_tokens(small_model, hw_and_hardware, prompts,
+                             max_new_tokens=MAX_NEW_TOKENS)
+    assert got == refs
+
+
+def test_step_wave_rejects_batch_beyond_declared_windows(
+        small_model, hw_and_hardware):
+    """蓝图声明窗口上限小于 B 时执行入口直接拒绝（手搓蓝图与外部 wave 同一防线）。
+
+    编译期校验只覆盖 compile_llama2 产物；错配蓝图（或事后改字段的产物）在
+    step_wave_batched 入口断言同一契约，影子补齐前就失败。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, batch_size=2)
+    compiled.num_parallel_slots = 1  # 模拟手搓蓝图的错配声明
+    backend = _backend_with_weights(compiled, hardware)
+
+    table = _arm_table(compiled, PROMPTS_EQUAL[:3])
+    with pytest.raises(ValueError, match="num_parallel_slots"):
+        run_one_step(compiled, backend, table, causal_mask_of,
+                     sample_fn=_greedy, waves=[table.active_slots()])
+
+
+def _record_groups(compiled, backend, table, *, steps):
+    """替换 `_exec_group_batched` 记录真实物理分组（阶段、长度键、真实请求）。
+
+    评审 round07 的复现手法：不改分组逻辑，只观测每次整批执行的组员。
+    """
+    import runtime.executor as executor_mod
+    groups = []
+    orig = executor_mod._exec_group_batched
+
+    def spy(compiled_, hal, group, phase, length, causal_mask_of_, *,
+            sample_fn=None):
+        groups.append((phase, length, [slot.request_id for slot in group]))
+        return orig(compiled_, hal, group, phase, length, causal_mask_of_,
+                    sample_fn=sample_fn)
+
+    executor_mod._exec_group_batched = spy
+    try:
+        for _ in range(steps):
+            run_one_step(compiled, backend, table, causal_mask_of,
+                         sample_fn=_greedy)
+    finally:
+        executor_mod._exec_group_batched = orig
+    return groups
+
+
+def test_decode_different_prompt_lengths_share_one_group(
+        small_model, hw_and_hardware):
+    """round07 问题 1：decode 的兼容键不含 prompt 长度（跨仓物理组契约）。
+
+    旧实现把 len(prompt_ids) 放进 decode 分组键：B=2、prompt 长 4/6 的两请求
+    每步拆成两个单行组、各补一个影子行（两次 B 包络前向）；GeneSim 对相同
+    请求按 (op, decode, tq=1) 只有一个双成员事件，固定项与影子服务账随之
+    失真。decode 行各带 position/KV 历史，prompt 长度本就不是兼容条件；
+    prefill 仍按实际长度分组（整批绑定共享 num_tokens 与采样下标）。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, batch_size=2)
+    backend = _backend_with_weights(compiled, hardware)
+    prompts = [[1, 2, 3, 4], [5, 6, 7, 8, 9, 10]]
+
+    table = _arm_table(compiled, prompts)
+    groups = _record_groups(compiled, backend, table, steps=MAX_NEW_TOKENS)
+    prefill = [(phase, ids) for phase, _, ids in groups if phase == "prefill"]
+    decode = [(phase, ids) for phase, _, ids in groups if phase == "decode"]
+    # prefill 异长各成一组（各补 1 影子行）；decode 两行同组、无影子行。
+    assert prefill == [("prefill", ["req0"]), ("prefill", ["req1"])]
+    assert decode == [("decode", ["req0", "req1"])] * (MAX_NEW_TOKENS - 1)
+    _free_all(table)
+
+    refs = _reference_tokens(small_model, hw_and_hardware, prompts,
+                             max_new_tokens=MAX_NEW_TOKENS)
+    table2 = _arm_table(compiled, prompts)
+    for _ in range(MAX_NEW_TOKENS):
+        run_one_step(compiled, backend, table2, causal_mask_of,
+                     sample_fn=_greedy)
+    got = {slot.request_id: list(slot.generated)
+           for slot in table2.active_slots()}
+    assert got == refs
+    _free_all(table2)
+
+
+def test_prefill_same_length_merge_across_wave_boundaries(
+        small_model, hw_and_hardware):
+    """round07 问题 1：同长 prefill 行跨 FCFS wave 凑组。
+
+    B=2、长度 4/6/4 的三请求：默认波宽以 B 为上限切成 [req0,req1]/[req2]，
+    旧实现 wave 内分组把 req0/req2 隔开（三组各补影子）；GeneSim 从就绪堆
+    按 tq 凑组得 [0,2]+[1]。契约：wave 只决定本步谁执行，行的物理编组跨
+    wave 边界，与编译 B 切块后的组计划一致。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, batch_size=2)
+    backend = _backend_with_weights(compiled, hardware)
+    prompts = [[1, 2, 3, 4], [5, 6, 7, 8, 9, 10], [9, 8, 7, 6]]
+
+    table = _arm_table(compiled, prompts)
+    groups = _record_groups(compiled, backend, table, steps=1)
+    plan = [(phase, ids) for phase, _, ids in groups]
+    # 长度 4 的 req0/req2 跨 wave 合成一个满组，长度 6 的 req1 单组补影子。
+    assert plan == [("prefill", ["req0", "req2"]), ("prefill", ["req1"])]
+    _free_all(table)
+
+    table2 = _arm_table(compiled, prompts)
+    for _ in range(MAX_NEW_TOKENS):
+        run_one_step(compiled, backend, table2, causal_mask_of,
+                     sample_fn=_greedy)
+    got = {slot.request_id: list(slot.generated)
+           for slot in table2.active_slots()}
+    refs = _reference_tokens(small_model, hw_and_hardware, prompts,
+                             max_new_tokens=MAX_NEW_TOKENS)
+    assert got == refs
+    _free_all(table2)
+
+
+class _CountingHal:
+    """只统计 submit 次数的透传 HAL：验证越界请求没提交任何计划。"""
+
+    def __init__(self, hal):
+        self._hal = hal
+        self.submits = 0
+
+    def submit(self, cmd, ctx=None):
+        self.submits += 1
+        return self._hal.submit(cmd, ctx=ctx)
+
+    def __getattr__(self, name):
+        return getattr(self._hal, name)
+
+
+def test_overlength_prompt_rejected_before_any_side_effect(
+        small_model, hw_and_hardware):
+    """静态 B 的 prefill 包络预检先于 KV 分配/影子行/计划提交（round04 问题 3）。
+
+    旧实现在 `_exec_group_batched` 里先 ensure 块、写块表，越界才在输入
+    复制处炸出张量 RuntimeError，留下已分配的 KV 块；单请求路径早在分配
+    前就抛包络 ValueError。这里断言两条路径同一错误、且静态 B 失败时
+    块表、空闲块和提交计数完全不动。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, batch_size=2)
+    backend = _backend_with_weights(compiled, hardware)
+    counting = _CountingHal(backend)
+
+    overlength = list(range(1, PREFILL_SEQ_LEN + 2))  # 17 > 包络 16
+    table = _arm_table(compiled, [overlength, [1, 2, 3, 4]])
+    free_before = table.kv_slots_free()
+    state_before = [(slot.valid_len, list(slot.blocks.slots),
+                     list(slot.generated), slot.is_prefill_done)
+                    for slot in table.active_slots()]
+    with pytest.raises(ValueError, match="prefill 编译包络"):
+        run_one_step(compiled, counting, table, causal_mask_of,
+                     sample_fn=_greedy)
+    assert counting.submits == 0, "越界请求不应提交任何计划"
+    assert table.kv_slots_free() == free_before, "失败前不得占用 KV 块"
+    assert [(slot.valid_len, list(slot.blocks.slots), list(slot.generated),
+             slot.is_prefill_done)
+            for slot in table.active_slots()] == state_before
+
+    # 同一输入在单请求路径（B=1）报同一个包络错误：两条执行路径共用预检。
+    single = _compile(small_model, hw, hardware, batch_size=1)
+    single_backend = _backend_with_weights(single, hardware)
+    single_table = _arm_table(single, [overlength])
+    with pytest.raises(ValueError, match="prefill 编译包络"):
+        run_one_step(single, single_backend, single_table, causal_mask_of,
+                     sample_fn=_greedy)
+
+
+def test_external_overwide_wave_chunked_by_batch(
+        small_model, hw_and_hardware):
+    """外部给 3 行宽的 wave 而 B=2：按 B 切块执行，每个真实请求恰好推进一步。"""
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, batch_size=2)
+    backend = _backend_with_weights(compiled, hardware)
+
+    prompts = PROMPTS_EQUAL[:3]
+    table = _arm_table(compiled, prompts)
+    for _ in range(MAX_NEW_TOKENS):
+        run_one_step(compiled, backend, table, causal_mask_of,
+                     sample_fn=_greedy, waves=[table.active_slots()])
+    got = {slot.request_id: list(slot.generated)
+           for slot in table.active_slots()}
+    refs = _reference_tokens(small_model, hw_and_hardware, prompts,
+                             max_new_tokens=MAX_NEW_TOKENS)
+    assert got == refs
+    assert all(len(tokens) == MAX_NEW_TOKENS for tokens in got.values())
+    _free_all(table)
+
+
+def test_run_decode_loop_static_batch_routes_through_batched_orchestration(
+        small_model, hw_and_hardware):
+    """B=2 产物上 run_decode_loop 经批量编排驱动唯一真实行（round05 问题 2）。
+
+    旧实现无条件调用单请求 step_request，把 [1,T] 输入送进静态 B 计划，
+    首个 prefill 即形状错配；修复后 prefill 与后续 decode 都走影子补齐的
+    批量路径，token 与 B=1 参考及 run_one_step 循环逐字一致。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, batch_size=2)
+    backend = _backend_with_weights(compiled, hardware)
+    prompt = PROMPTS_EQUAL[0]
+
+    got = run_decode_loop(compiled, backend, prompt_ids=prompt,
+                          max_new_tokens=MAX_NEW_TOKENS, eos_id=-1,
+                          sample_fn=_greedy, causal_mask_of=causal_mask_of)
+    assert len(got) == MAX_NEW_TOKENS
+
+    # 与 run_one_step 驱动的同一产物对照（唯一真实行 + 影子补齐）。
+    table = _arm_table(compiled, [prompt])
+    for _ in range(MAX_NEW_TOKENS):
+        run_one_step(compiled, backend, table, causal_mask_of,
+                     sample_fn=_greedy)
+    stepped = list(table.active_slots()[0].generated)
+    _free_all(table)
+    assert got == stepped
+
+    # 与 B=1 参考产物逐 token 对拍。
+    refs = _reference_tokens(small_model, hw_and_hardware, [prompt],
+                             max_new_tokens=MAX_NEW_TOKENS)
+    assert got == refs["req0"]
+
+
+def test_single_request_entries_reject_static_batch_product(
+        small_model, hw_and_hardware):
+    """step_request/prefill_chunk 声明并校验仅适用于 B=1 编译产物。
+
+    单请求绑定入口把 [1,T] 输入和窗口 0 块表送进 [B,*] 计划必然形状
+    错配；与其让下游张量复制炸出难懂的错误，不如在入口明确拒绝（B>1
+    一律走 run_one_step/step_wave_batched 的批量编排）。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, batch_size=2)
+    backend = _backend_with_weights(compiled, hardware)
+    table = _arm_table(compiled, [PROMPTS_EQUAL[0]])
+    slot = table.active_slots()[0]
+
+    from runtime.executor import prefill_chunk, step_request
+    with pytest.raises(ValueError, match="batch_size"):
+        step_request(compiled, backend, slot, causal_mask_of,
+                     sample_fn=_greedy)
+    with pytest.raises(ValueError, match="batch_size"):
+        prefill_chunk(compiled, backend, slot, slot.prompt_ids, 0,
+                      causal_mask_of)
+    _free_all(table)

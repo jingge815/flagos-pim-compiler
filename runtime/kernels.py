@@ -90,12 +90,15 @@ _limit_blas_threads(1)
 torch.set_num_threads(1)
 
 
-def _read_tensor_args(hal, dpu_id: int, cmd) -> list:
+def _read_tensor_args(hal, dpu_id: int, cmd, *, trunc_rows: int | None = None,
+                      trunc_positions: tuple[int, ...] = ()) -> list:
     """按 `arg_kinds`/`arg_shapes`/`arg_dtypes` 还原成完整调用参数列表。
 
     输入 dtype 逐参取 `arg_dtypes`，**不能**用 payload 的 `dtype`（那是输出
     的）：`to.dtype` 的 f16→f32 会按 f32 去读 f16 缓冲，整块读成垃圾。
-    老 payload 没有这个键时退回输出 dtype，行为不变。
+    老 payload 没有这个键时退回输出 dtype，行为不变。`trunc_positions`
+    点名的实参在 `trunc_rows` 小于声明首维时按它截断——专家链命令的
+    行携带实参只读 k_e 行，包络尾部不进内核。
     """
     dtypes = cmd.payload.get("arg_dtypes")
     default_dtype = np.dtype(cmd.payload["dtype"])
@@ -107,7 +110,11 @@ def _read_tensor_args(hal, dpu_id: int, cmd) -> list:
             access = cmd.reads[read_i]
             name = dtypes[index] if dtypes else None
             dtype = np.dtype(name) if name else default_dtype
-            args.append(hal.read_local(dpu_id, access.offset, tuple(shape), dtype))
+            shape_t = tuple(shape)
+            if (trunc_rows is not None and index in trunc_positions
+                    and shape_t and shape_t[0] > trunc_rows):
+                shape_t = (trunc_rows,) + shape_t[1:]
+            args.append(hal.read_local(dpu_id, access.offset, shape_t, dtype))
             read_i += 1
         else:
             args.append(kind)
@@ -128,8 +135,14 @@ _LINEAR_TAIL = {
 
 
 def linear_kernel(hal, dpu_id: int, cmd) -> None:
-    """计算 ``aten.linear(x, w[, bias])``，再应用可选的尾部激活。"""
-    args = _read_tensor_args(hal, dpu_id, cmd)
+    """计算 ``aten.linear(x, w[, bias])``，再应用可选的尾部激活。
+
+    专家链命令（payload 带 gate/expert）只算 k_e 行：激活按有效行数截断
+    读入，结果也只写 k_e 行；下游链节点同样按 k_e 消费，包络尾部无人读。
+    """
+    args = _read_tensor_args(hal, dpu_id, cmd,
+                             trunc_rows=_valid_rows_of(hal, cmd),
+                             trunc_positions=(0,))
     x, w = args[0], args[1]
     y = x.astype(np.float32) @ w.astype(np.float32).T
     if len(args) > 2:
@@ -141,8 +154,14 @@ def linear_kernel(hal, dpu_id: int, cmd) -> None:
 
 
 def tasklet_linear_kernel(hal, dpu_id: int, cmd) -> None:
-    """按行将线性计算分给各 tasklet，并记录读写区间。"""
-    args = _read_tensor_args(hal, dpu_id, cmd)
+    """按行将线性计算分给各 tasklet，并记录读写区间。
+
+    与镜像 linear 同契约：专家链命令的 m 取运行期有效行数 k_e，tasklet
+    分片与 access 记录都只覆盖有效行。
+    """
+    args = _read_tensor_args(hal, dpu_id, cmd,
+                             trunc_rows=_valid_rows_of(hal, cmd),
+                             trunc_positions=(0,))
     x, w = args[0], args[1]
     num_tasklets = cmd.num_tasklets
     m = x.shape[0]
@@ -230,6 +249,13 @@ def compiled_linear_kernel(hal, dpu_id: int, cmd) -> None:
     dtype = str(cmd.payload["dtype"])
     # 编译内核只出 `x @ w`，带偏置的线性算子没有对应的模板，退回镜像。
     if len(arg_shapes) != 2 or not _compiled_linear_supports(arg_shapes, dtype):
+        record_route("linear", "fallback")
+        linear_kernel(hal, dpu_id, cmd)
+        return
+    # 编译内核 ABI 只有包络指针、按整块行数跑：部分命中的专家链命令退回
+    # 镜像按 k_e 截断；全命中（k_e==M）与非专家命令仍走编译内核。
+    valid = _valid_rows_of(hal, cmd)
+    if valid is not None and valid < arg_shapes[0][0]:
         record_route("linear", "fallback")
         linear_kernel(hal, dpu_id, cmd)
         return
@@ -328,15 +354,19 @@ def _eltwise(kind: str, numpy_op):
 
     编译内核只覆盖两槽同形（`driver.py` 的契约），所以广播在进内核前展开。
     类型取命令 payload 的 `dtype`，那是输出契约，两侧类型不同时不能降到
-    第一槽的精度。
+    第一槽的精度。专家链命令按 k_e 截断行携带操作数并走镜像分支——编译
+    内核按包络整块处理会把补尾行当真实工作；结果写截断后的自然形状。
     """
     def kernel(hal, dpu_id: int, cmd) -> None:
-        args = _read_tensor_args(hal, dpu_id, cmd)
+        valid = _valid_rows_of(hal, cmd)
+        args = _read_tensor_args(hal, dpu_id, cmd, trunc_rows=valid,
+                                 trunc_positions=_eltwise_row_args(cmd))
         x, y = args[0], args[1]
         out_shape = tuple(int(d) for d in cmd.payload["out_shape"])
         dtype = str(cmd.payload["dtype"])
+        truncated = valid is not None and out_shape and out_shape[0] > valid
         ctx = _ctx_of(cmd)
-        if dtype in ("float16", "float32"):
+        if not truncated and dtype in ("float16", "float32"):
             left, right = _align_broadcast(x, y, out_shape, dtype)
             fn = _compiled_eltwise(kind, out_shape, dtype=dtype, ctx=ctx)
             if fn is not None:
@@ -351,8 +381,10 @@ def _eltwise(kind: str, numpy_op):
         y_value = y.astype(np.float32) if isinstance(y, np.ndarray) else y
         x_value = x.astype(np.float32) if isinstance(x, np.ndarray) else x
         # 两个操作数都可能是标量（部分和在这台不存在时按 0 传），结果铺满输出形状。
+        result = numpy_op(x_value, y_value)
         _write_result(hal, dpu_id, cmd,
-                      np.broadcast_to(numpy_op(x_value, y_value), out_shape))
+                      result if truncated
+                      else np.broadcast_to(result, out_shape))
 
     return kernel
 
@@ -369,7 +401,9 @@ def mul_kernel(hal, dpu_id: int, cmd) -> None:
 
 def tanh_kernel(hal, dpu_id: int, cmd) -> None:
     """`aten.tanh(x)`：逐元素 tanh。"""
-    (x,) = _read_tensor_args(hal, dpu_id, cmd)
+    (x,) = _read_tensor_args(hal, dpu_id, cmd,
+                             trunc_rows=_valid_rows_of(hal, cmd),
+                             trunc_positions=(0,))
     _write_result(hal, dpu_id, cmd, np.tanh(x.astype(np.float32)))
 
 
@@ -421,7 +455,9 @@ def _unary(fn, op: str):
 
     def kernel(hal, dpu_id: int, cmd) -> None:
         record_route(op, "fallback")
-        (x,) = _read_tensor_args(hal, dpu_id, cmd)
+        (x,) = _read_tensor_args(hal, dpu_id, cmd,
+                                 trunc_rows=_valid_rows_of(hal, cmd),
+                                 trunc_positions=(0,))
         _write_result(hal, dpu_id, cmd, fn(x.astype(np.float32)))
 
     return kernel
@@ -594,8 +630,20 @@ def _compiled_lut(shape: tuple[int, ...], kind: str, *,
 
 
 def silu_kernel(hal, dpu_id: int, cmd) -> None:
-    """`aten.silu` 的 DPU 内核：走 `pim.lut`，闭式求值。"""
-    (x,) = _read_tensor_args(hal, dpu_id, cmd)
+    """`aten.silu` 的 DPU 内核：走 `pim.lut`，闭式求值。
+
+    专家链命令按 k_e 截断行携带实参；部分命中退镜像（与编译 linear
+    同契约）——编译缓存键只认包络形状，k_e 进键会让不同命中行数
+    各编一份 LUT。
+    """
+    valid = _valid_rows_of(hal, cmd)
+    (x,) = _read_tensor_args(hal, dpu_id, cmd, trunc_rows=valid,
+                             trunc_positions=(0,))
+    if valid is not None and int(cmd.payload["arg_shapes"][0][0]) > valid:
+        record_route("lut", "fallback")
+        _write_result(hal, dpu_id, cmd,
+                      kernels_pim._apply_activation(x, "silu"))
+        return
     _write_result(hal, dpu_id, cmd, _silu(x, ctx=_ctx_of(cmd)))
 
 
@@ -948,6 +996,33 @@ def _moe_rows_of(hal, cmd) -> int:
     return int(rows)
 
 
+def _valid_rows_of(hal, cmd) -> int | None:
+    """专家链命令的运行期有效行数 k_e；非专家命令返回 None。
+
+    契约：payload 带 (gate, expert) 标签的命令，激活实参与输出的首维有效
+    行数由 dispatch 写进 `hal.moe_rows`——内核按它截断读入/计算/写出，
+    包络形状只管缓冲分配与编译缓存键，补尾行不是真实工作。
+    """
+    if "gate" not in cmd.payload:
+        return None
+    return _moe_rows_of(hal, cmd)
+
+
+def _eltwise_row_args(cmd) -> tuple[int, ...]:
+    """逐元素命令里「按行携带激活」的实参位：声明形状与输出相同的张量实参。
+
+    链上 mul 的两个操作数与输出同形，都按 k_e 截断；广播操作数（标量、
+    (1,H)）与权重形状不同，不截断。payload 缺实参清单（手搓最小命令）
+    时没有可截断的行实参。
+    """
+    out_shape = tuple(int(d) for d in cmd.payload["out_shape"])
+    return tuple(
+        index for index, (kind, shape) in enumerate(
+            zip(cmd.payload.get("arg_kinds") or (),
+                cmd.payload.get("arg_shapes") or ()))
+        if kind == "tensor" and shape and tuple(shape) == out_shape)
+
+
 def _compiled_gather_rows(table_shape, ids_shape, *, ctx: _OpContext | None = None,
                           dtype: str = "float16", index_dtype: str = "int64"):
     """按包络形状编一个行级 gather（复用 `gather` 入口）；工具链不在位返回 None。
@@ -983,22 +1058,27 @@ def _compiled_gather_rows(table_shape, ids_shape, *, ctx: _OpContext | None = No
 def gather_rows_kernel(hal, dpu_id: int, cmd) -> None:
     """exact_dispatch 的行级路由 gather：命中 token 的行抄进紧凑输入区。
 
-    查表就是 `pim.gather`，复用它的编译入口与镜像；行数之外的索引在本内核
-    钳到 0 行——编译内核按包络整块处理时尾部是行 0 的复制，下游 scatter 的
-    零权重把它挡在累加之外，dispatch 不必预钳位。两条路由产出逐字节相同
-    的包络输出。
+    查表就是 `pim.gather`，复用它的编译入口与镜像。索引段只读前 k_e 个
+    （dispatch 写的段前缀，尾部旧值不进内核），部分命中走镜像只搬 k_e 行、
+    补尾不再复制行 0；全命中（k_e==包络）两条路由产出逐字节相同的包络。
     """
-    table, indices = _read_tensor_args(hal, dpu_id, cmd)[:2]
     rows = _moe_rows_of(hal, cmd)
+    # 索引段（实参 1）按行数截断；表（实参 0）整块读——按值取行，行前缀
+    # 截不出去。
+    table, indices = _read_tensor_args(
+        hal, dpu_id, cmd, trunc_rows=rows, trunc_positions=(1,))[:2]
     declared = cmd.payload.get("arg_dtypes")
     index_dtype = (np.dtype(declared[1]) if declared and declared[1]
                    else np.dtype(indices.dtype))
-    ids = np.ascontiguousarray(
-        np.where(np.arange(indices.shape[0]) < rows, indices, 0),
-        dtype=index_dtype)
-    fn = _compiled_gather_rows(
-        tuple(table.shape), ids.shape, ctx=_ctx_of(cmd),
-        dtype=table.dtype.name, index_dtype=index_dtype.name)
+    ids = np.ascontiguousarray(indices, dtype=index_dtype)
+    # 编译入口只按包络形状进缓存键（行数是运行期值，进键每步都要重编）；
+    # 部分命中即使编译内核在位也走镜像——按包络整块查表会把补尾行当真实
+    # 工作。
+    fn = None
+    if ids.shape[0] == table.shape[0]:
+        fn = _compiled_gather_rows(
+            tuple(table.shape), ids.shape, ctx=_ctx_of(cmd),
+            dtype=table.dtype.name, index_dtype=index_dtype.name)
     if fn is None:
         record_route("gather_rows", "fallback")
         out = kernels_pim.gather(table, ids)
@@ -1014,11 +1094,13 @@ def scatter_add_kernel(hal, dpu_id: int, cmd) -> None:
     """exact_dispatch 的加权散写累加：专家输出按命中行加回累加器。
 
     设备侧没有「按索引累加」的编译入口（散写只有 kv_cache 的不加重），先走
-    镜像。累加器是读改写，多专家的写序靠同 DPU 的 WAW waits 链（发射序 =
+    镜像。累加器整块读改写（共享 (T,h) 输出，包络行）；专家输出/权重/索引
+    段只读前 k_e 行。多专家的写序靠同 DPU 的 WAW waits 链（发射序 =
     专家号升序）串行化。
     """
-    acc, expert_out, weights, indices = _read_tensor_args(hal, dpu_id, cmd)
     rows = _moe_rows_of(hal, cmd)
+    acc, expert_out, weights, indices = _read_tensor_args(
+        hal, dpu_id, cmd, trunc_rows=rows, trunc_positions=(1, 2, 3))
     _write_result(hal, dpu_id, cmd,
                   kernels_pim.scatter_add(acc, expert_out, weights, indices, rows))
 

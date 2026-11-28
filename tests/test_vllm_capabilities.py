@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from backend.vllm_worker import (
+    PIMWorker,
     validate_engine_config,
     validate_new_request,
     validate_scheduler_output,
@@ -150,3 +151,67 @@ def test_structured_output_rejected(overrides: dict) -> None:
     """结构化输出请求在第一步执行前失败。"""
     with pytest.raises(ValueError, match="structured_output"):
         validate_scheduler_output(_scheduled(**overrides))
+
+
+def _fresh_worker() -> "PIMWorker":
+    """跳过 vLLM 基类初始化，装配 __init__ 全程读到的配置字段。"""
+    configs = _configs()
+    worker = object.__new__(PIMWorker)
+    worker.parallel_config = configs["parallel_config"]
+    worker.lora_config = configs["lora_config"]
+    worker.speculative_config = configs["speculative_config"]
+    worker.model_config = SimpleNamespace(
+        dtype=torch.float16, quantization=None, max_model_len=16,
+        hf_config=SimpleNamespace(model_type="llama", eos_token_id=2))
+    worker.scheduler_config = SimpleNamespace(
+        enable_chunked_prefill=True, max_num_batched_tokens=4, max_num_seqs=4)
+    worker.cache_config = SimpleNamespace(block_size=4)
+    return worker
+
+
+_PIM_ENV_KEYS = (
+    "PIM_PARALLEL_SLOTS", "PIM_ACT_POOL_SLOTS", "PIM_PREFILL_SEQ_LEN",
+    "PIM_NUM_DPUS", "PIM_MRAM_BYTES", "PIM_SYS_RESERVE_BYTES",
+    "PIM_KV_POOL_SLOTS", "PIM_KV_WATERMARK", "PIM_KV_RETAIN",
+    "PIM_PROFILE", "PIM_LOG_STEPS", "PIM_WIDTH_POLICY", "PIM_WIDTH_COSTS",
+)
+
+
+@pytest.mark.parametrize("raw", ["0", "-1"])
+def test_worker_rejects_non_positive_parallel_slots_env(
+        monkeypatch, raw: str) -> None:
+    """PIM_PARALLEL_SLOTS=0/-1 在配置解析边界拒绝，不被 `or` 默认值改写。
+
+    round05 问题 3：旧实现把显式 0 透给 compile_llama2 的 `or 4` 默认，
+    编译成功后 sidecar 导出被改写的 4；解析边界先拒，init_device 的
+    线程池配置也不会再吞掉零值。
+    """
+    from unittest.mock import patch
+    from vllm.v1.worker.worker_base import WorkerBase
+
+    for key in _PIM_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PIM_PARALLEL_SLOTS", raw)
+    with patch.object(WorkerBase, "__init__", lambda self, *a, **k: None):
+        worker = _fresh_worker()
+        with pytest.raises(ValueError, match="PIM_PARALLEL_SLOTS"):
+            PIMWorker.__init__(worker, SimpleNamespace())
+
+
+def test_worker_parallel_slots_env_parse(monkeypatch) -> None:
+    """环境变量解析的合法形态：未设为 None，显式正整数原样保留。"""
+    from unittest.mock import patch
+    from vllm.v1.worker.worker_base import WorkerBase
+
+    for key in _PIM_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    with patch.object(WorkerBase, "__init__", lambda self, *a, **k: None):
+        worker = _fresh_worker()
+        PIMWorker.__init__(worker, SimpleNamespace())
+        assert worker.num_parallel_slots is None
+
+    monkeypatch.setenv("PIM_PARALLEL_SLOTS", "3")
+    with patch.object(WorkerBase, "__init__", lambda self, *a, **k: None):
+        worker = _fresh_worker()
+        PIMWorker.__init__(worker, SimpleNamespace())
+        assert worker.num_parallel_slots == 3

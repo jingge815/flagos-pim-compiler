@@ -3,8 +3,9 @@
 审计 S-P2-3：4 个并发请求经 `--max-requests` 映射进编译侧 `num_request_slots`，
 穿 编译器 → oplevel 精化 → placement sidecar（v4 并发块）→ genesim 全链路，
 断言 `completed_requests == 4` 且 summary.json 带三个并发语义读数。张量
-batch 维的执行侧对拍在 `test_group_execution`；genesim 的张量 microbatch
-属 M2 边界，仿真语义仍是一请求一前向。
+batch 维的执行侧对拍在 `test_group_execution`；GeneSim 侧 M2 已按物理组
+执行（可合并算子一次 profile 服务整批、逐行算子按行服务），本链 B=1 产物
+不触发跨请求分组，M2 语义由 `test_pipeline_execution` 常驻用例覆盖。
 """
 
 from __future__ import annotations

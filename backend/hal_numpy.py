@@ -38,6 +38,8 @@ class ExecutionContext:
     # 批量执行时 pos 是逐行的位置数组（长度 = batch）。
     pos: "int | np.ndarray | None" = None
     num_tokens: int | None = None
+    # 静态 B 补齐执行：符号形状与通信行数都按编译包络，不随 num_tokens 收缩。
+    envelope_shapes: bool = False
     events: dict[int, Event] = field(default_factory=dict)
 
 
@@ -139,7 +141,7 @@ class NumpyBackend:
         self._stream_locks: dict[tuple[int, int], Lock] = {}
         self._stream_tail: dict[tuple[int, int], Future[object]] = {}
         self._stream_meta_lock = Lock()
-        # MoE 动态分派：键 (lane_key, dispatch_cmd_id)，值是本步无 token 命中的
+        # MoE exact 派发跳过集：键 (lane_key, dispatch_cmd_id)，值是本步无 token 命中的
         # 专家集合。空字典 = 不跳过任何命令，行为与引入前一致。
         self.gate_skips: dict[tuple[int, int], set[int]] = {}
         # MoE 精确行数分派：键 (lane_key, dispatch_cmd_id, expert)，值是该专家
@@ -167,6 +169,7 @@ class NumpyBackend:
         self._bound_values: dict[str, object] = {}
         self._bound_pos: int | None = None
         self._bound_num_tokens: int | None = None
+        self._bound_envelope_shapes: bool = False
 
     def reset_events(self) -> None:
         """清空本次执行的命令事件表，保留各 DPU 的执行顺序。"""
@@ -239,7 +242,7 @@ class NumpyBackend:
         if cmd.id in events:
             raise ValueError(f"duplicate command id {cmd.id}")
         lane_key = 0 if ctx is None else int(ctx.lane_key)
-        # MoE 动态分派：命令带 gate 标签时，先等 dispatch 算出本步命中集，再决定
+        # MoE exact 派发：命令带 gate 标签时，先等 dispatch 算出本步命中集，再决定
         # 要不要提交。未命中的命令根本不进执行队列——这是分派真正省时间的地方，
         # 只在内核入口查跳过集仍要为每条命令付一次调度与清零成本。
         if "gate" in cmd.payload:
@@ -451,11 +454,17 @@ class NumpyBackend:
         return event.future.done()
 
     def bind_inputs(self, values: dict[str, object], *, pos: int | None = None,
-                    num_tokens: int | None = None) -> None:
-        """绑定本次计划执行的占位符值、KV 写入位置和真实 token 数。"""
+                    num_tokens: int | None = None,
+                    envelope_shapes: bool = False) -> None:
+        """绑定本次计划执行的占位符值、KV 写入位置和真实 token 数。
+
+        `envelope_shapes` 为真时符号形状按编译包络执行（静态 B 补齐），
+        `num_tokens` 只保留「限制每行 KV 写入行数」的语义。
+        """
         self._bound_values = values
         self._bound_pos = pos
         self._bound_num_tokens = num_tokens
+        self._bound_envelope_shapes = envelope_shapes
 
     def bound_value(self, name: str) -> object:
         """取本次绑定的某个 placeholder 值（`exec_plan_gen._resolve_value` 用）。"""
@@ -484,6 +493,14 @@ class NumpyBackend:
         """取本次 `bind_inputs` 绑定的真实 token 数（限制 KV 写入行数）。"""
         ctx = self._current_context()
         return ctx.num_tokens if ctx is not None else self._bound_num_tokens
+
+    @property
+    def bound_shape_tokens(self) -> int | None:
+        """符号形状绑定用的 T；包络执行（静态 B 补齐）时为 None。"""
+        ctx = self._current_context()
+        if ctx is not None:
+            return None if ctx.envelope_shapes else ctx.num_tokens
+        return None if self._bound_envelope_shapes else self._bound_num_tokens
 
     def result_of(self, cmd_id: int) -> object:
         """返回指定命令的执行结果。"""

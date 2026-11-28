@@ -128,15 +128,41 @@ def test_clamped_rows_requires_binding_and_prefix_layout() -> None:
     """行数门控：绑定 token 数 + 单 T 轴且在最外层，缺一不可。"""
     from types import SimpleNamespace
 
+    from contracts.runtime_graph import ShapeExpr
     from runtime.exec_plan_gen import _clamped_rows
 
     entry = _col_shard_entry()               # (1,4,8)，t_axes=(1,) 前缀兼容
-    hal = SimpleNamespace(bound_num_tokens=2)
+    exprs = (None, ShapeExpr.dim("T"), None)
+    hal = SimpleNamespace(bound_shape_tokens=2)
+    entry = CommPlanEntry(**{**entry.__dict__, "shape_exprs": exprs})
     assert _clamped_rows(hal, entry) == 2
-    assert _clamped_rows(SimpleNamespace(bound_num_tokens=None), entry) is None
+    assert _clamped_rows(
+        SimpleNamespace(bound_shape_tokens=None), entry) is None
     # 多 T 轴（(1,1,T,T) 掩码）与 T 在中间维：不能按行前缀收缩。
     mask = CommPlanEntry(**{**entry.__dict__, "shape": (1, 1, 4, 4),
                             "t_axes": (2, 3)})
     assert _clamped_rows(hal, mask) is None
-    mid = CommPlanEntry(**{**entry.__dict__, "shape": (1, 4, 8), "t_axes": (2,)})
+    mid = CommPlanEntry(**{**entry.__dict__, "shape": (1, 4, 8),
+                           "t_axes": (2,), "shape_exprs": (None, None, ShapeExpr.dim("T"))})
     assert _clamped_rows(hal, mid) is None
+    # 声明 t_axes 却没有表达式：契约错误，不能按裸 token 数猜行数。
+    bare = CommPlanEntry(**{**entry.__dict__, "shape_exprs": ()})
+    with pytest.raises(ValueError, match="没有形状表达式"):
+        _clamped_rows(hal, bare)
+
+
+def test_clamped_rows_evaluates_flat_batch_expression() -> None:
+    """扁平 [B*T,·] 边的行数 = 表达式在绑定 T 下的值（B*T），不是裸 T。"""
+    from types import SimpleNamespace
+
+    from contracts.runtime_graph import ShapeExpr
+    from runtime.exec_plan_gen import _clamped_rows
+
+    entry = _col_shard_entry()               # shape (1,4,8)
+    flat = CommPlanEntry(**{
+        **entry.__dict__,
+        "shape": (8, 8), "t_axes": (0,),
+        "shape_exprs": (ShapeExpr.mul(ShapeExpr.const(2), ShapeExpr.dim("T")), None),
+    })
+    hal = SimpleNamespace(bound_shape_tokens=4)
+    assert _clamped_rows(hal, flat) == 8

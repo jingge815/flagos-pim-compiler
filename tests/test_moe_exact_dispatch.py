@@ -45,7 +45,8 @@ def _dispatch_cmds_of(compiled):
             and str(c.payload.get("node", "")).startswith("moe_dispatch_")]
 
 
-def _compile(model, *, num_dpus=2, num_stages=1, num_windows=1):
+def _compile(model, *, num_dpus=2, num_stages=1, num_windows=1,
+             batch_size=1, prefill_seq_len=4):
     from contracts.op_contract import PIMHardwareConfig
     from graph.strategy import llama_strategy
     from memory.mem_planner import HwBudget
@@ -66,9 +67,35 @@ def _compile(model, *, num_dpus=2, num_stages=1, num_windows=1):
         num_dpus=num_dpus, num_tasklets=4, mram_bytes_per_dpu=hw.mram_bytes,
         wram_bytes_per_dpu=65536, dma_align=64)
     return compile_llama2(
-        loaded, strategy, prefill_seq_len=4, max_seq=16,
+        loaded, strategy, prefill_seq_len=prefill_seq_len, max_seq=16,
         hw=hw, hardware=hardware,
-        num_request_slots=num_windows, num_parallel_slots=num_windows)
+        num_request_slots=num_windows, num_parallel_slots=num_windows,
+        batch_size=batch_size)
+
+
+def _run_static_batch(compiled, prompts, steps, *, num_dpus=2):
+    """静态 B 编译产物跑多请求，返回逐请求生成 token（与 HF 对拍用）。"""
+    import numpy as np
+    from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
+    from runtime.compile import causal_mask_of, load_weights
+    from runtime.executor import RequestTable, run_one_step
+    from runtime.kernels import register_all
+
+    backend = NumpyBackend(NumpyBackendConfig(
+        num_dpus=num_dpus, mram_bytes_per_dpu=1 << 28))
+    register_all(backend)
+    load_weights(compiled, backend)
+    table = RequestTable(len(prompts), compiled.kv_pool_slots)
+    for index, prompt in enumerate(prompts):
+        table.add_request(f"req{index}", list(prompt), eos_id=-1)
+    for _ in range(steps):
+        run_one_step(compiled, backend, table, causal_mask_of,
+                     sample_fn=lambda logits: int(np.argmax(logits)))
+    got = {slot.request_id: list(slot.generated)
+           for slot in table.active_slots()}
+    for slot in table.active_slots():
+        table.free_slot(slot.request_id)
+    return [got[f"req{index}"] for index in range(len(prompts))]
 
 
 @pytest.fixture(scope="module")
@@ -373,6 +400,281 @@ def test_exact_skip_set_matches_moe_rows(exact_compiled) -> None:
                     f"命中专家 {expert} 应执行 gather+scatter×2DPU=4 次，实得 {n}")
 
 
+# ---------- 专家链有效行数对账（round14） ----------
+#
+# 契约：payload 带 (gate, expert) 的命令，激活实参与输出的首维有效行数 =
+# hal.moe_rows 里的 k_e；包络形状只管缓冲分配与编译缓存键。编译器按
+# Σk_e == top_k×T 记账，GeneSim 的 exact 计费按同一恒等式逐专家折算
+# （genesim tests/sim/test_moe_execution_cost.py::
+# test_row_counts_conserve_topk_times_tokens）——两仓对同一字面值。
+
+_CHAIN_ROW_READS = {
+    # 内核 → 行携带实参位（read_local 实测首维必须等于 k_e）
+    "aten.linear.default": (0,),
+    "aten.mul.Tensor": (0, 1),
+    "pim.gather_rows": (1,),
+    "pim.scatter_add": (1, 2, 3),
+}
+# compute/gather 的写出首维也必须等于 k_e；scatter 写的是共享累加器（包络）。
+_CHAIN_ROW_WRITES = {"aten.linear.default", "aten.mul.Tensor", "pim.gather_rows"}
+
+
+def _instrument_chain_rows(backend):
+    """包装专家链内核：每条命令记录执行期实际读写形状与当时 k_e。
+
+    并发执行线程共用一个后端实例，读写观测走 thread-local 归集——内核体
+    与它的 read/write_local 在同一线程上，按命令隔离。
+    """
+    import threading
+
+    from contracts.op_semantics import GATHER_ROWS_KERNEL, SCATTER_ADD_KERNEL
+
+    records = []
+    local = threading.local()
+    orig_read, orig_write = backend.read_local, backend.write_local
+
+    def read(dpu, offset, shape, dtype):
+        buf = getattr(local, "buf", None)
+        if buf is not None:
+            buf["reads"].append((offset, tuple(shape)))
+        return orig_read(dpu, offset, shape, dtype)
+
+    def write(dpu, offset, data):
+        buf = getattr(local, "buf", None)
+        if buf is not None:
+            buf["writes"].append((offset, np.asarray(data).shape))
+        return orig_write(dpu, offset, data)
+
+    backend.read_local, backend.write_local = read, write
+    for name in ("aten.linear.default", "aten.mul.Tensor",
+                 GATHER_ROWS_KERNEL, SCATTER_ADD_KERNEL):
+        orig = backend._kernels.lookup(name)
+
+        def wrapper(hal, dpu_id, cmd, _orig=orig, _name=name):
+            if "gate" not in cmd.payload:
+                return _orig(hal, dpu_id, cmd)  # 同名内核的非专家命令不记录
+            local.buf = {"reads": [], "writes": []}
+            try:
+                return _orig(hal, dpu_id, cmd)
+            finally:
+                buf, local.buf = local.buf, None
+                lane = hal.current_lane_key()
+                k_e = hal.moe_rows.get((lane, int(cmd.payload["gate"]),
+                                        int(cmd.payload["expert"])))
+                records.append({"kernel": _name, "node": cmd.payload.get("node"),
+                                "cmd": cmd, "k_e": k_e, "lane": lane,
+                                "reads": buf["reads"], "writes": buf["writes"]})
+
+        backend._kernels.register(name, wrapper)
+    return records
+
+
+def _assert_chain_rows_match_dispatch(records):
+    """逐命令核对有效行数，并按 (泳道, dispatch) 对账 Σk_e == top_k×M。
+
+    同一命令可能在多条泳道各执行一次（B=1 多请求），守恒按泳道分组——
+    各泳道的 Σk_e 独立等于 top_k×M。
+    """
+    by_gate: dict[tuple, dict] = {}
+    for rec in records:
+        cmd = rec["cmd"]
+        gate = int(cmd.payload["gate"])
+        m_rows = int(cmd.payload["arg_shapes"][0][0])
+        k_e = rec["k_e"]
+        assert k_e is not None, f"{rec['node']} 执行时拿不到 moe_rows"
+        assert 0 < k_e <= m_rows, (
+            f"{rec['node']} k_e={k_e} 越界（零命中专家应整支跳过，不应有记录）")
+        for pos in _CHAIN_ROW_READS[rec["kernel"]]:
+            offset = cmd.reads[pos].offset
+            shape = next(s for o, s in rec["reads"] if o == offset)
+            assert shape[0] == k_e, (
+                f"{rec['node']} 实参 {pos} 读 {shape[0]} 行 ≠ k_e={k_e}")
+        if rec["kernel"] in _CHAIN_ROW_WRITES:
+            offset = cmd.writes[0].offset
+            shape = next(s for o, s in rec["writes"] if o == offset)
+            assert shape[0] == k_e, (
+                f"{rec['node']} 写出 {shape[0]} 行 ≠ k_e={k_e}")
+        slot = by_gate.setdefault((rec["lane"], gate), {"m": m_rows, "rows": {}})
+        slot["rows"][int(cmd.payload["expert"])] = k_e
+    # 守恒：同一 (泳道, gate) 内唯一专家的 k_e 合计 == top_k×M（top_k=2）。
+    for (lane, gate), slot in by_gate.items():
+        total = sum(slot["rows"].values())
+        assert total == 2 * slot["m"], (
+            f"泳道 {lane} gate {gate} 行数守恒失败："
+            f"Σk_e={total} ≠ top_k×T={2 * slot['m']}")
+
+
+def _assert_chain_rows_by_step(records, marks):
+    """按 sample 边界把记录切成单次前向，逐组对账。
+
+    prefill 与 decode 计划复用同一批 dispatch 命令号，逐命令行数核对不受
+    影响，但 Σk_e 守恒必须按「一次前向」分组——跨步合并会把两步的行数
+    混进同一个专家键。
+    """
+    bounds = [0] + list(marks) + [len(records)]
+    groups = [records[a:b] for a, b in zip(bounds, bounds[1:]) if b > a]
+    assert groups, "没有按步划分到任何记录"
+    for group in groups:
+        _assert_chain_rows_match_dispatch(group)
+
+
+def test_exact_expert_chain_rows_billed_by_k_e(exact_compiled) -> None:
+    """部分命中专家链的实际行数 == k_e：prefill/decode 逐命令核对 + Σ 对账。
+
+    评审 round14 的探针（修复前）：36 条非零命中 linear 全部按包络 M=4
+    计算，ΣM=144 而 Σk_e=96。本用例把「每个专家链节点的有效计算/访问
+    行数」钉进常驻回归，覆盖部分命中、全命中（k_e==M 原样）、零命中
+    （整支无记录）与 decode T=1（截断 no-op）。
+    """
+    import torch
+
+    from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
+    from runtime.compile import causal_mask_of, load_weights
+    from runtime.executor import run_decode_loop
+    from runtime.kernels import register_all
+
+    compiled = exact_compiled
+    backend = NumpyBackend(NumpyBackendConfig(num_dpus=2, mram_bytes_per_dpu=1 << 28))
+    register_all(backend)
+    load_weights(compiled, backend)
+    records = _instrument_chain_rows(backend)
+    marks: list[int] = []
+
+    def sample(logits):
+        marks.append(len(records))
+        return int(np.argmax(logits))
+
+    got = run_decode_loop(compiled, backend, prompt_ids=torch.tensor([1, 2, 3, 4]),
+                          max_new_tokens=2, eos_id=-1, sample_fn=sample,
+                          causal_mask_of=causal_mask_of)
+    assert got, "对拍运行应产出 token"
+    _assert_chain_rows_by_step(records, marks)
+    # prefill 步（M=4）与 decode 步（M=1）都要有记录，且 prefill 存在部分
+    # 命中（k_e<M）与全命中（k_e==M）两种形态。
+    prefill = [r for r in records
+               if int(r["cmd"].payload["arg_shapes"][0][0]) == 4]
+    decode = [r for r in records
+              if int(r["cmd"].payload["arg_shapes"][0][0]) == 1]
+    assert prefill and decode, f"prefill/decode 记录缺失：{len(prefill)}/{len(decode)}"
+    assert any(int(r["cmd"].payload["arg_shapes"][0][0]) > r["k_e"] for r in prefill), (
+        "prefill 步应存在部分命中（k_e<M）专家")
+    assert any(r["k_e"] == int(r["cmd"].payload["arg_shapes"][0][0])
+               for r in prefill), "prefill 步应存在全命中（k_e==M）专家"
+
+
+def test_exact_static_batch_chain_rows_billed_by_k_e() -> None:
+    """静态 B=2 扁平 prefill/decode：专家链逐命令行数 == k_e，Σ == top_k×B×T。"""
+    import torch
+
+    from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
+    from runtime.compile import causal_mask_of, load_weights
+    from runtime.executor import RequestTable, run_one_step
+    from runtime.kernels import register_all
+
+    compiled = _compile(_moe_model(), num_windows=2, batch_size=2)
+    backend = NumpyBackend(NumpyBackendConfig(num_dpus=2, mram_bytes_per_dpu=1 << 28))
+    register_all(backend)
+    load_weights(compiled, backend)
+    records = _instrument_chain_rows(backend)
+    table = RequestTable(2, compiled.kv_pool_slots)
+    for index, prompt in enumerate([(1, 2, 3, 4), (4, 7, 6, 8)]):
+        table.add_request(f"req{index}", list(prompt), eos_id=-1)
+    marks: list[int] = []
+    run_one_step(compiled, backend, table, causal_mask_of,
+                 sample_fn=lambda logits: (marks.append(len(records)),
+                                           int(np.argmax(logits)))[1])
+    run_one_step(compiled, backend, table, causal_mask_of,
+                 sample_fn=lambda logits: (marks.append(len(records)),
+                                           int(np.argmax(logits)))[1])
+    _assert_chain_rows_by_step(records, marks)
+    # prefill 扁平包络 M = B×T = 8，decode 扁平包络 M = B = 2；每命令按
+    # k_e 截断，部分命中与全命中并存。
+    prefill = [r for r in records if int(r["cmd"].payload["arg_shapes"][0][0]) == 8]
+    decode = [r for r in records if int(r["cmd"].payload["arg_shapes"][0][0]) == 2]
+    assert prefill and decode, (
+        f"prefill/decode 记录缺失：{len(prefill)}/{len(decode)}")
+    assert any(r["k_e"] < 8 for r in prefill), "prefill 应存在部分命中专家"
+    assert any(r["k_e"] == 8 for r in prefill), "prefill 应存在全命中专家"
+    assert any(r["k_e"] < 2 for r in decode), "decode 应存在部分命中专家"
+
+
+def test_exact_group_dispatch_is_one_command_per_expert_projection() -> None:
+    """round15 问题 1 编译器侧锚点：静态 B 的整批一次 dispatch。
+
+    top_k==E、B=2 两真实行：每个 (层, 专家, DPU, 投影) 的 linear 每前向
+    恰一条、权重整份只读一次，命令数不随请求数增长——GeneSim 的组级
+    固定项计费（固定一次 + B 行行项）以这一执行粒度为前提。
+    """
+    import torch
+
+    from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
+    from runtime.compile import causal_mask_of, load_weights
+    from runtime.executor import RequestTable, run_one_step
+    from runtime.kernels import register_all
+
+    compiled = _compile(_moe_model(num_experts=2), num_windows=2, batch_size=2)
+    backend = NumpyBackend(NumpyBackendConfig(num_dpus=2, mram_bytes_per_dpu=1 << 28))
+    register_all(backend)
+    load_weights(compiled, backend)
+    records = _instrument_chain_rows(backend)
+    table = RequestTable(2, compiled.kv_pool_slots)
+    for index, prompt in enumerate([(1, 2, 3, 4), (4, 7, 6, 8)]):
+        table.add_request(f"req{index}", list(prompt), eos_id=-1)
+    marks: list[int] = []
+    for _ in range(2):
+        run_one_step(compiled, backend, table, causal_mask_of,
+                     sample_fn=lambda logits: (marks.append(len(records)),
+                                               int(np.argmax(logits)))[1])
+    _assert_chain_rows_by_step(records, marks)
+    # 每真实行采样一次（marks 成对重复）；按去重边界切前向。
+    steps = sorted(set(marks))
+    assert len(steps) == 2, "应恰好一个 prefill 前向 + 一个 decode 前向"
+    # 每前向的 linear 命令数 = 层 × 专家 × DPU × 投影，与行数（请求数）
+    # 无关：B=2 两真实行共享同一条命令（top_k==E 时 k_e=M），没有再乘
+    # 请求数——权重（组级固定项）每前向只读一次。
+    for lo, hi in zip((0, steps[0]), (steps[0], steps[1])):
+        linear = [r for r in records[lo:hi]
+                  if r["kernel"] == "aten.linear.default"]
+        assert len(linear) == 24, (
+            f"前向 linear 命令数 {len(linear)} != 2 层×2 专家×2 DPU×3 投影")
+        keys = set()
+        for rec in linear:
+            cmd = rec["cmd"]
+            keys.add((cmd.dpu_id, int(cmd.payload["gate"]),
+                      int(cmd.payload["expert"]), rec["node"]))
+            w_shape = tuple(cmd.payload["arg_shapes"][1])
+            offset = cmd.reads[1].offset
+            shape = next(s for o, s in rec["reads"] if o == offset)
+            assert shape == w_shape, (
+                f"{rec['node']} 权重读 {shape} != 声明 {w_shape}")
+        assert len(keys) == len(linear), "同一专家投影在前向内被重复发射"
+
+
+def test_exact_multi_request_rows_isolated_by_lane() -> None:
+    """B=1 两请求并发（各自泳道）：行数按泳道取键，各泳道独立守恒。"""
+    import torch
+
+    from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
+    from runtime.compile import causal_mask_of, load_weights
+    from runtime.executor import RequestTable, run_one_step
+    from runtime.kernels import register_all
+
+    compiled = _compile(_moe_model(), num_windows=2, batch_size=1)
+    backend = NumpyBackend(NumpyBackendConfig(num_dpus=2, mram_bytes_per_dpu=1 << 28))
+    register_all(backend)
+    load_weights(compiled, backend)
+    records = _instrument_chain_rows(backend)
+    table = RequestTable(2, compiled.kv_pool_slots)
+    for index, prompt in enumerate([(1, 2, 3, 4), (4, 7, 6, 8)]):
+        table.add_request(f"req{index}", list(prompt), eos_id=-1)
+    run_one_step(compiled, backend, table, causal_mask_of,
+                 sample_fn=lambda logits: int(np.argmax(logits)))
+    _assert_chain_rows_match_dispatch(records)
+    # 两个泳道各自有记录且独立守恒（守恒按 (泳道, dispatch) 分组在 helper 内）。
+    lanes = {rec["lane"] for rec in records}
+    assert lanes == {0, 1}, f"两请求应各占一条泳道：{lanes}"
+
+
 def test_exact_routing_tables_bitwise(exact_compiled) -> None:
     """路由表逐位：idx/w 表段内容与 dispatch 实读的 mask 重算按字节一致。
 
@@ -599,11 +901,18 @@ def test_exact_topk_equals_experts() -> None:
     backend = NumpyBackend(NumpyBackendConfig(num_dpus=2, mram_bytes_per_dpu=1 << 28))
     register_all(backend)
     load_weights(compiled, backend)
+    # 全命中（top_k==E）不被误改：每个专家链节点都按整包络执行（k_e==M）。
+    records = _instrument_chain_rows(backend)
+    marks: list[int] = []
     got = run_decode_loop(compiled, backend, prompt_ids=torch.tensor([1, 2, 3, 4]),
                           max_new_tokens=3, eos_id=-1,
-                          sample_fn=lambda logits: int(np.argmax(logits)),
+                          sample_fn=lambda logits: (marks.append(len(records)),
+                                                    int(np.argmax(logits)))[1],
                           causal_mask_of=causal_mask_of)
     assert list(got) == expect, f"exact={list(got)} hf={expect}"
+    _assert_chain_rows_by_step(records, marks)
+    assert all(r["k_e"] == int(r["cmd"].payload["arg_shapes"][0][0])
+               for r in records), "全命中配置下 k_e 应恒等于包络 M"
 
     # 计划里行级命令减半：2 层 × 2 专家 × 2 DPU = 8 条 gather。
     gathers = [c for c in compiled.decode.plan.commands
@@ -691,3 +1000,73 @@ def test_exact_pp_no_grad_export_acc_land_on_consumers() -> None:
     got_grad, _ = _decode_tokens(exact_grad, [1, 2, 3, 4], 3, num_dpus=4)
     assert got == expect, f"no_grad exact={got} hf={expect}"
     assert got_grad == expect, f"grad exact={got_grad} hf={expect}"
+
+
+# ---------- 静态 B 多请求 ----------
+
+
+def test_static_batch_two_multi_request_tokens_match_hf() -> None:
+    """静态 B=2 的 exact MoE 两请求（满包络）：token 与 HF 贪心逐字一致。
+
+    扁平 [B*T,H] 通信边的物理行数是 B*T；按裸 T 裁剪会砍掉后部请求的
+    路由/收集段，第二请求 logits 归零（review round01 问题 1 的复现）。
+    """
+    model = _moe_model()
+    # 第二个 prompt 选了 MoE 敏感样本：路由被砍掉时它的 token 会变（避免
+    # tiny 模型 argmax 对 MoE 归零不敏感造成的假阳性）。
+    prompts = [(1, 2, 3, 4), (4, 7, 6, 8)]
+    compiled = _compile(model, num_windows=2, batch_size=2)
+    got = _run_static_batch(compiled, prompts, steps=2)
+    refs = [_hf_reference(model, prompt=p, steps=2) for p in prompts]
+    assert got == refs, f"static-B={got} hf={refs}"
+
+
+def test_static_batch_two_shorter_than_envelope_matches_hf() -> None:
+    """静态 B=2、实际 T < 编译包络：补齐执行仍与 HF 逐字一致。
+
+    包络 8、实际 4：扁平缓冲是补齐 padded 布局，实际行不是包络行前缀，
+    符号形状与通信行数都必须按包络执行（不允许按 T 前缀收缩）。
+    """
+    model = _moe_model()
+    prompts = [(2, 5, 4, 6), (7, 14, 9, 15)]
+    compiled = _compile(model, num_windows=2, batch_size=2,
+                        prefill_seq_len=8)
+    got = _run_static_batch(compiled, prompts, steps=2)
+    refs = [_hf_reference(model, prompt=p, steps=2) for p in prompts]
+    assert got == refs, f"static-B envelope={got} hf={refs}"
+
+
+def test_static_batch_beyond_declared_windows_rejected() -> None:
+    """exact 静态 B 超过声明并行窗口上限：编译期指名失败，不留越限执行。"""
+    model = _moe_model()
+    with pytest.raises(ValueError, match="num_parallel_slots"):
+        _compile(model, num_windows=1, batch_size=2)
+
+
+def test_static_batch_two_run_decode_loop_matches_hf() -> None:
+    """静态 B=2 的 exact MoE 单请求 decode 循环：批量编排影子补齐，与 HF 一致。
+
+    round05 问题 2 的 exact 半边：run_decode_loop 旧实现无条件走单请求
+    step_request，把 [1,T] 输入送进 [B,*] 计划，首个 prefill 即形状错配；
+    修复后经 run_one_step 批量驱动唯一真实行，token 与 HF 贪心逐字一致。
+    """
+    import torch
+    from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
+    from runtime.compile import causal_mask_of, load_weights
+    from runtime.executor import run_decode_loop
+    from runtime.kernels import register_all
+
+    model = _moe_model()
+    prompt = (1, 2, 3, 4)
+    compiled = _compile(model, num_windows=2, batch_size=2)
+    backend = NumpyBackend(NumpyBackendConfig(
+        num_dpus=2, mram_bytes_per_dpu=1 << 28))
+    register_all(backend)
+    load_weights(compiled, backend)
+    got = run_decode_loop(
+        compiled, backend, prompt_ids=torch.tensor(list(prompt)),
+        max_new_tokens=2, eos_id=-1,
+        sample_fn=lambda logits: int(np.argmax(logits)),
+        causal_mask_of=causal_mask_of)
+    assert got == _hf_reference(model, prompt=prompt, steps=2), \
+        f"static-B decode-loop={got} hf={_hf_reference(model, prompt=prompt, steps=2)}"

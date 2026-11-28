@@ -76,6 +76,17 @@ def test_bind_inputs_passes_pos_and_num_tokens() -> None:
     assert hal.bound_num_tokens == 2
 
 
+def test_envelope_shapes_splits_num_tokens_from_shape_binding() -> None:
+    """包络执行契约：num_tokens 仍在（KV 写入行数），符号形状绑定为 None。"""
+    hal = _make_backend()
+    hal.bind_inputs({}, pos=5, num_tokens=4)
+    assert hal.bound_shape_tokens == 4
+
+    hal.bind_inputs({}, pos=5, num_tokens=4, envelope_shapes=True)
+    assert hal.bound_num_tokens == 4
+    assert hal.bound_shape_tokens is None
+
+
 def test_execute_plan_passes_pos_and_num_tokens_to_hal() -> None:
     """execute_plan 把 pos 和 token 数透传给 hal。"""
     hal = _make_backend()
@@ -83,3 +94,11 @@ def test_execute_plan_passes_pos_and_num_tokens_to_hal() -> None:
     execute_plan(plan, hal, values={}, pos=0, num_tokens=1)
     assert hal.bound_pos == 0
     assert hal.bound_num_tokens == 1
+    assert hal.bound_shape_tokens == 1
+
+    from backend.hal_numpy import ExecutionContext
+    ctx = ExecutionContext(lane_key=0)
+    execute_plan(plan, hal, ctx=ctx, values={}, pos=0, num_tokens=2,
+                 envelope_shapes=True)
+    assert ctx.num_tokens == 2
+    assert ctx.envelope_shapes is True

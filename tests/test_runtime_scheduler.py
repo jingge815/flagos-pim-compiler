@@ -41,7 +41,7 @@ class _FakeHAL:
         self.gate_future = gate_future
         self.gate_skips: dict[tuple, set[int]] = {}
         self.gate_stats: dict[tuple, dict[str, int]] = {}
-        self.bound_num_tokens = None
+        self.bound_shape_tokens = None
         self.submitted_event = threading.Event()
 
     def events_table(self, ctx=None):

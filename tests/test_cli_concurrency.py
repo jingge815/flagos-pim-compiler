@@ -22,12 +22,14 @@ def _parse(argv: list[str]):
 
 def test_concurrency_flags_parse_and_map_to_compile_kwargs() -> None:
     args = _parse(["--num-request-slots", "4",
-                   "--act-pool-slots", "8", "--num-parallel-slots", "2"])
+                   "--act-pool-slots", "8", "--num-parallel-slots", "2",
+                   "--batch-size", "2"])
     kwargs = export_pp_placement.concurrency_kwargs(args)
     assert kwargs == {
         "num_request_slots": 4,
         "act_pool_slots": 8,
         "num_parallel_slots": 2,
+        "batch_size": 2,
     }
 
 
@@ -39,7 +41,26 @@ def test_concurrency_flags_default_to_compile_defaults() -> None:
         "num_request_slots": 1,
         "act_pool_slots": None,
         "num_parallel_slots": None,
+        "batch_size": 1,
     }
+
+
+def test_batch_size_flag_distinguishes_merge_capability() -> None:
+    """--batch-size 是编译合并能力的唯一 CLI 来源：B=1/B=2 产物可区分。"""
+    b1 = export_pp_placement.concurrency_kwargs(_parse([]))
+    b2 = export_pp_placement.concurrency_kwargs(_parse(["--batch-size", "2"]))
+    assert b1["batch_size"] == 1 and b2["batch_size"] == 2
+
+
+def test_zero_parallel_slots_flag_passes_through_verbatim() -> None:
+    """--num-parallel-slots 0 原样透传给编译边界，CLI 不在下游猜默认值。
+
+    round05 问题 3：显式 0 是非法声明而不是缺省，改写或吞掉都会让
+    sidecar 导出失真的并发契约；拒绝发生在 compile_llama2 入口。
+    """
+    kwargs = export_pp_placement.concurrency_kwargs(
+        _parse(["--num-parallel-slots", "0"]))
+    assert kwargs["num_parallel_slots"] == 0
 
 
 def test_pipeline_bcd_appends_request_slots() -> None:

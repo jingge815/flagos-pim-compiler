@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import warnings
 from dataclasses import dataclass
+from numbers import Integral
 
 import numpy as np
 import torch
@@ -129,7 +130,8 @@ def capture_shape_exprs(gm: GraphModule, dyn_symbol: str = "T") -> None:
     """记录各节点的符号形状，并把 `val` 取整为 T_max 包络。
 
     导出样例取在包络上（`seq_len == max`），SymInt 的 hint 就是包络值，
-    `int(dim)` 即规划用的整数；表达式留给运行期绑定实际 T。
+    `int(dim)` 即规划用的整数；表达式留给运行期绑定 T（B=1 绑实际长度，
+    静态 B>1 绑包络 T_max）。
     `dyn_symbol` 是导出器给动态维生成的符号名。
 
     必须先读完全部 sympy 表达式再取 `int`：对一个 SymInt 取整会让图中其余
@@ -378,6 +380,26 @@ def graph_tiling_enabled(cfg, tile: bool | None) -> bool:
     return not is_moe_config(cfg)
 
 
+def _require_positive_int(name: str, value):
+    """进产物的数值参数信任边界：真整数且大于零，浮点/布尔/数字串一律拒绝。
+
+    校验通过即规范化为内置 int（np.int64 一类 Integral 只在数值上合法，
+    原值透传会让 sidecar 的标准 JSON 序列化在落盘时才失败——round08
+    问题 2）。这些值会进 CompiledModel 并随 sidecar v4 并发块外流，
+    GeneSim 读侧只做 schema 核对不做转型（round07 问题 3）。
+    """
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+        raise ValueError(f"{name}={value!r} 必须为正整数")
+    return int(value)
+
+
+def _normalize_positive_int(name: str, value):
+    """可选并发参数的规范化入口：None 表示缺省，其余走严格校验。"""
+    if value is None:
+        return None
+    return _require_positive_int(name, value)
+
+
 def compile_llama2(
     model: torch.nn.Module,
     strategy: ShardStrategy,
@@ -398,10 +420,12 @@ def compile_llama2(
     moe_execution: str | None = None,
     act_pool_slots: int | None = None,
 ) -> CompiledModel:
-    """编译 decode 图与单张符号 T 的 prefill 图（动态图，运行期绑定实际长度）。
+    """编译 decode 图与单张符号 T 的 prefill 图（动态图，运行期绑定 T）。
 
-    `prefill_seq_len` 是编译包络 T_max，运行期把实际长度绑进形状
-    （runtime/shape_bind.py）。
+    `prefill_seq_len` 是编译包络 T_max；运行期形状绑定按 batch_size 分流：
+    B=1 把实际长度绑进形状（runtime/shape_bind.py），静态 B>1 由
+    `_exec_group_batched` 以完整 [B, T_max] 包络整批执行（不足 B 行补影子
+    行，实际长度只进因果掩码与采样下标，不进形状）。
     `num_request_slots` 只做 host 侧并发上限记账；设备侧激活区与块表按窗口
     池深规划（`act_pool_slots`，默认 8，`PIM_ACT_POOL_SLOTS` 可覆盖，MRAM
     放不下自动收缩），编译产物只留窗口 0 模板，其余窗口运行期物化
@@ -416,6 +440,36 @@ def compile_llama2(
     主链各入口不再各自读环境变量或写死。
     """
     cfg = model.config
+    # 并发参数的统一类型边界（round07 问题 3）：全部并发参数必须是非布尔
+    # 正整数（None 表示缺省），浮点/布尔/数字串在编译入口拒绝；Integral
+    # 整型校验后立即规范化为内置 int（round08 问题 2），后续计算、
+    # CompiledModel 与 sidecar 落盘只消费规范值。序列参数（round12 问题 2）
+    # 与并发参数走同一原语：max_seq/prefill_seq_len 也会随 KV specs 与
+    # 并发块进 JSON，且 np.int64 的 prefill_seq_len 还会让 torch.export
+    # 在 sympy 处提前炸出难定位的错误。
+    num_request_slots = _require_positive_int(
+        "num_request_slots", num_request_slots)
+    batch_size = _require_positive_int("batch_size", batch_size)
+    kv_slot_tokens = _require_positive_int("kv_slot_tokens", kv_slot_tokens)
+    kv_pool_slots = _normalize_positive_int(
+        "kv_pool_slots", kv_pool_slots)
+    num_parallel_slots = _normalize_positive_int(
+        "num_parallel_slots", num_parallel_slots)
+    block_table_slots = _normalize_positive_int(
+        "block_table_slots", block_table_slots)
+    act_pool_slots = _normalize_positive_int(
+        "act_pool_slots", act_pool_slots)
+    prefill_seq_len = _require_positive_int(
+        "prefill_seq_len", prefill_seq_len)
+    max_seq = _require_positive_int("max_seq", max_seq)
+    # prefill 前向包络必须落在 KV 序列包络内（round13 问题 2）：块表按
+    # max_seq 派生，超长前向要到执行期写块表才失败——与 vLLM worker 的
+    # 同一契约，在图导出与 KV 规划前拒绝。
+    if prefill_seq_len > max_seq:
+        raise ValueError(
+            f"prefill_seq_len={prefill_seq_len} 超过 max_seq={max_seq}："
+            "prefill 前向包络必须落在 KV 序列包络内，请调大 max_seq 或"
+            "调小 prefill_seq_len。")
     # 容量与对齐是同一份契约：HwBudget 决定三区偏移，PIMHardwareConfig 决定
     # 算子编译的 DMA 对齐，两者不一致时 sidecar 自报与真实 MLIR 会各说一套。
     if hw.align != hardware.dma_align:
@@ -507,20 +561,18 @@ def compile_llama2(
     auto_block_table = block_table_slots is None
     # 激活区/块表按窗口池深规划地址，运行期并发宽度另行取值。
     if act_pool_slots is not None:
-        if act_pool_slots < 1:
-            raise ValueError(f"act_pool_slots={act_pool_slots} 必须为正")
         window_pool = act_pool_slots
     else:
         env_pool = os.environ.get("PIM_ACT_POOL_SLOTS")
         window_pool = int(env_pool) if env_pool else 8
     auto_pool = act_pool_slots is None
-    parallel_slots = min(num_parallel_slots or 4, window_pool, num_request_slots)
-    if batch_size > window_pool:
-        # 每个请求占一个激活窗口：池深装不下的并发会被静默截断，那是刚从
-        # 这套系统里删掉的假支持形态，编译期就直接拒绝。
-        raise ValueError(
-            f"batch_size={batch_size} 超过激活窗口池深 {window_pool}："
-            "每请求占一个窗口，请调大 act_pool_slots 或调小 batch_size")
+    # 可选并发参数只有 None 表示缺省：显式值的类型与下界已在入口统一校验
+    # （`or` 默认会把非法零值静默改写成编译默认，sidecar 随之外流）。
+    if num_parallel_slots is None:
+        parallel_slots = min(4, window_pool, num_request_slots)
+    else:
+        parallel_slots = min(num_parallel_slots, window_pool,
+                             num_request_slots)
     if auto_block_table:
         block_table_slots = window_pool
     if block_table_slots < window_pool:
@@ -576,6 +628,17 @@ def compile_llama2(
                     f"×{window_pool} 只能放 {kv_pool_slots} 个；"
                     f"调小 max_model_len、num_request_slots 或 PIM_MRAM_BYTES 不够"
                     f"时调大 PIM_MRAM_BYTES")
+
+    # 静态 B 几何的统一不变量：合并执行占 B 份块表窗口，B 不得超过容量规划
+    # 完成后的激活窗口池、块表窗口数与声明并行窗口上限——自动收缩收小了
+    # 窗口池/并行上限后同样要复查，显式配置矛盾在这里指名失败。
+    if batch_size > min(window_pool, block_table_slots, parallel_slots):
+        raise ValueError(
+            f"batch_size={batch_size} 超过并发窗口上限：激活窗口池 "
+            f"{window_pool}、块表窗口 {block_table_slots}、num_parallel_slots "
+            f"{parallel_slots}（按 min(num_parallel_slots, 窗口池, 请求槽 "
+            f"{num_request_slots}) 收敛）。合并执行越限会破坏跨仓并发契约，"
+            "请调大 num_parallel_slots/act_pool_slots 或调小 batch_size")
 
     mem_plans = _plan(prefill_nodes, kv_pool_slots, block_table_slots,
                       moe_topo_prefill)

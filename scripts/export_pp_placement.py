@@ -115,6 +115,13 @@ def parse_args() -> argparse.Namespace:
         help="并行窗口数上限；缺省 min(4, 池深, 请求槽数)。",
     )
     parser.add_argument(
+        "--batch-size", type=int, default=1,
+        help=(
+            "静态编译的 batch 维字面值：这份产物的张量合并能力，随 sidecar"
+            " 并发块交给 GeneSim 封顶 microbatch 合并宽度。"
+        ),
+    )
+    parser.add_argument(
         "--model-dir", default=None,
         help="模型目录（读 config.json 定架构），默认取 paths 里的 llama2_7b",
     )
@@ -146,6 +153,7 @@ def concurrency_kwargs(args: argparse.Namespace) -> dict:
         "num_request_slots": args.num_request_slots,
         "act_pool_slots": args.act_pool_slots,
         "num_parallel_slots": args.num_parallel_slots,
+        "batch_size": args.batch_size,
     }
 
 

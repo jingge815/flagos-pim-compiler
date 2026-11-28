@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from math import prod
 from typing import Callable
@@ -22,6 +21,7 @@ from contracts.graph_meta import (
 from contracts.op_contract import DpuShard, PIMHardwareConfig
 from contracts.op_semantics import (
     GATHER_ROWS_KERNEL, RMS_NORM_KERNEL, SCATTER_ADD_KERNEL)
+from contracts.runtime_graph import ShapeExpr
 from contracts.unified_ir import (
     ABSORBED_META_KEY, ARG_EXPR_META_KEY, RMS_NORM_META_KEY,
     SHAPE_EXPR_META_KEY)
@@ -682,19 +682,30 @@ def _dma_engine(hal, cmd) -> DmaEngine:
 
 
 def _clamped_rows(hal, entry: CommPlanEntry) -> int | None:
-    """动态执行时通信只搬实际 T 行（scatter 写入 / gather 收集与回写）。
+    """动态执行时通信只搬实际行数（scatter 写入 / gather 收集与回写）。
 
-    多 T 轴或 T 不在最外层非单位维的条目保持包络：行宽/内层步长会变，
-    按行前缀裁剪会写错位置。
+    行数取 T 轴形状表达式在绑定 T 下的值：扁平边（MoE 的 [B*T,H]）物理
+    行数是 B*T，不是裸 T。多 T 轴或 T 不在最外层非单位维的条目保持包络：
+    行宽/内层步长会变，按行前缀裁剪会写错位置。静态 B 补齐执行
+    （bound_shape_tokens 为 None）整单保持包络。
     """
-    if hal.bound_num_tokens is None:
+    tokens = hal.bound_shape_tokens
+    if tokens is None:
         return None
     if len(entry.t_axes) != 1:
         return None
     axis = entry.t_axes[0]
     if any(dim != 1 for dim in entry.shape[:axis]):
         return None
-    return int(hal.bound_num_tokens)
+    if axis >= len(entry.shape_exprs) or entry.shape_exprs[axis] is None:
+        raise ValueError(
+            f"通信条目 {entry.edge_id} 声明了 t_axes 却没有形状表达式："
+            "行收缩的行数必须由表达式求值（扁平 [B*T,·] 的行数是 B*T），"
+            "不能按裸 token 数猜")
+    expr = entry.shape_exprs[axis]
+    if isinstance(expr, dict):
+        expr = ShapeExpr.from_dict(expr)
+    return int(expr.eval({"T": int(tokens)}))
 
 
 def _emit_redistribute(
@@ -705,7 +716,7 @@ def _emit_redistribute(
     """将一条重分布边生成包含全部段访问的命令。
 
     专家子图专属的通信带上 gate/expert：未命中专家时连归约/收集一起跳过，
-    否则动态分派只省计算、不省通信。行收缩只做在「结果不回主机」的条目上：
+    省掉整条链的计算与通信。行收缩只做在「结果不回主机」的条目上：
     主机闭包会混用包络形状的兄弟实参（如 MoE 的 where(mask, expert_out, 0)），
     收缩主机可见形状要求全链闭包统一实际 T，尚未做到；专家条目一律包络，
     路由缓冲的行数不是 T 的行前缀。
@@ -844,7 +855,7 @@ def build_execution_plan(
     by_name = {n.name: n for n in nodes}
     output_cmd_id = -1
     emitted_edges: set[int] = set()
-    # MoE 动态分派：层号 → 本层 dispatch host_op 的命令号。
+    # MoE exact 派发：层号 → 本层 dispatch host_op 的命令号。
     dispatch_by_layer: dict[int, int] = {}
     # 每个节点的唯一专家归属，供整条专家子图（含分块/通信）统一打标。
     provenance = _expert_provenance(nodes)
@@ -1128,7 +1139,7 @@ def build_execution_plan(
                     info = sdpa_info_of(node)
                     if info is not None:
                         payload["sdpa"] = info
-                # MoE 动态分派：专家子图里的每条命令都打上 (gate, expert) 标签，
+                # MoE exact 派发：专家子图里的每条命令都打上 (gate, expert) 标签，
                 # 并把 dispatch 加进 waits——运行期先看跳过集再决定发不发内核。
                 expert = _expert_tag_of(provenance, node)
                 if expert is not None and expert[0] in dispatch_by_layer:

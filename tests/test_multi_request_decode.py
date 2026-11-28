@@ -73,14 +73,15 @@ def _backend_with_weights(compiled, hardware) -> NumpyBackend:
 
 
 def _compile(model, hw, hardware, num_request_slots, kv_slot_tokens=MAX_SEQ,
-             num_parallel_slots=None, act_pool_slots=None):
+             num_parallel_slots=None, act_pool_slots=None, batch_size=1,
+             prefill_seq_len=PREFILL_SEQ_LEN, max_seq=MAX_SEQ):
     strategy = llama_strategies(NUM_DPUS, **STRATEGY_KWARGS)[0]
     return compile_llama2(
-        model, strategy, prefill_seq_len=PREFILL_SEQ_LEN,
-        max_seq=MAX_SEQ, hw=hw, hardware=hardware,
+        model, strategy, prefill_seq_len=prefill_seq_len,
+        max_seq=max_seq, hw=hw, hardware=hardware,
         num_request_slots=num_request_slots, kv_slot_tokens=kv_slot_tokens,
         num_parallel_slots=num_parallel_slots,
-        act_pool_slots=act_pool_slots,
+        act_pool_slots=act_pool_slots, batch_size=batch_size,
     )
 
 
@@ -448,6 +449,180 @@ def test_kv_pool_exhaustion_narrows_wave_multiwave(small_model, hw_and_hardware)
         assert finished[request_id] == ref, (
             f"请求 {request_id} 收窄后生成 {finished[request_id]} "
             f"与单独运行 {ref} 不一致")
+
+
+def test_later_single_row_wave_deferred_until_pool_frees_prefill(
+        small_model, hw_and_hardware) -> None:
+    """round13 问题 1：前波预留耗尽余量后，后继单行波整波推迟。
+
+    旧收窄只在 len(wave)>1 时弹请求：波内剩一行后无论余量够不够都放行并
+    照常累计 reserved，后续单行波对照的余量已经是 0 仍被执行，KV 池在执行
+    中段抛 RuntimeError。B=1、波宽 1、两个 12-token prefill 争 4 块池：
+    首波占 3 块后第二波本步推迟，释放后追平，token 与单独运行逐字一致。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, 2, kv_slot_tokens=4,
+                        num_parallel_slots=1, prefill_seq_len=12)
+    backend = _backend_with_weights(compiled, hardware)
+    prompts = {"a": PROMPT_A * 3, "b": PROMPT_B * 3}
+    table = RequestTable(2, 4)
+    for request_id, prompt in prompts.items():
+        table.add_request(request_id, prompt, eos_id=-1)
+
+    # 首波 a 的 prefill 要 3 块（free=4），放行后余量 1；b 的单行波要 3 块，
+    # 对照 free-reserved=1 装不下——推迟而不是执行到一半耗尽。
+    run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    lengths = {s.request_id: len(s.generated) for s in table.active_slots()}
+    assert lengths == {"a": 1, "b": 0}
+    assert table.kv_slots_free() == 1
+
+    # a 的 decode 跨块要最后一块，b 继续推迟；a 跑满后释放，b 才追平。
+    for _ in range(2):
+        run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    assert len(table.get("a").generated) == MAX_NEW_TOKENS
+    assert len(table.get("b").generated) == 0
+    table.free_slot("a")
+    for _ in range(MAX_NEW_TOKENS):
+        run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    ref = run_decode_loop(
+        compiled, backend, prompt_ids=torch.tensor(prompts["b"]),
+        max_new_tokens=MAX_NEW_TOKENS, eos_id=-1, sample_fn=_greedy,
+        causal_mask_of=causal_mask_of)
+    assert list(table.get("b").generated)[:MAX_NEW_TOKENS] == ref
+
+
+def test_later_single_row_wave_deferred_decode_crossing(
+        small_model, hw_and_hardware) -> None:
+    """decode 跨块边界的同款缺口：wave1 吃掉最后一块后单行 wave2 推迟。
+
+    三路 4-token prefill 占 3 块、余 1 块；decode 首步三路都跨界各要
+    1 块，wave1=[a,b] 收窄到 a 后 reserved=1，单行 wave2=[c] 对照余量 0
+    ——旧实现在这里放行 c 并在 ensure 处耗尽，本用例锁定推迟语义。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, 3, kv_slot_tokens=4,
+                        num_parallel_slots=2)
+    backend = _backend_with_weights(compiled, hardware)
+    prompts = {"a": PROMPT_A, "b": PROMPT_B, "c": [9, 10, 11, 12]}
+    table = RequestTable(3, 4)
+    for request_id, prompt in prompts.items():
+        table.add_request(request_id, prompt, eos_id=-1)
+    run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    assert table.kv_slots_free() == 1
+
+    run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    lengths = {s.request_id: len(s.generated) for s in table.active_slots()}
+    assert lengths == {"a": 2, "b": 1, "c": 1}
+    assert table.kv_slots_free() == 0
+
+    # 释放 a 的块（a 恰好跑满）后 b/c 先跨界再逐步追平，token 与单独一致。
+    table.free_slot("a")
+    for _ in range(MAX_NEW_TOKENS):
+        run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    for request_id, prompt in prompts.items():
+        if request_id == "a":
+            continue
+        ref = run_decode_loop(
+            compiled, backend, prompt_ids=torch.tensor(prompt),
+            max_new_tokens=MAX_NEW_TOKENS, eos_id=-1, sample_fn=_greedy,
+            causal_mask_of=causal_mask_of)
+        assert list(table.get(request_id).generated)[:MAX_NEW_TOKENS] == ref, (
+            f"请求 {request_id} 推迟后生成与单独运行不一致")
+
+
+def test_static_batch_later_single_row_wave_deferred_prefill(
+        small_model, hw_and_hardware) -> None:
+    """静态 B 摊平消费同一份过滤后幸存集合：后继单行波推迟不进本步执行。
+
+    B=2、波宽 2、三个 12-token prefill 争 4 块池：首波收窄到 a（3 块）、
+    单行波 [c] 对照余量 1 装不下——旧实现把 c 也摊平进本步待执行集合，
+    在第二真实行分配时耗尽；本用例锁定只有幸存行进 step_wave_batched。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, 3, kv_slot_tokens=4,
+                        num_parallel_slots=2, batch_size=2,
+                        prefill_seq_len=12)
+    backend = _backend_with_weights(compiled, hardware)
+    prompts = {"a": PROMPT_A * 3, "b": PROMPT_B * 3, "c": [9, 10] * 6}
+    table = RequestTable(3, 4)
+    for request_id, prompt in prompts.items():
+        table.add_request(request_id, prompt, eos_id=-1)
+
+    run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    lengths = {s.request_id: len(s.generated) for s in table.active_slots()}
+    assert lengths == {"a": 1, "b": 0, "c": 0}
+    assert table.kv_slots_free() == 1
+
+    # a 跑满（decode 跨块吃掉余量，b/c 持续推迟）后逐个释放，b/c 先后追平。
+    for _ in range(2):
+        run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    assert len(table.get("a").generated) == MAX_NEW_TOKENS
+    finished = {"a": list(table.get("a").generated)[:MAX_NEW_TOKENS]}
+    table.free_slot("a")
+    for _ in range(MAX_NEW_TOKENS):
+        run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    assert len(table.get("b").generated) == MAX_NEW_TOKENS
+    finished["b"] = list(table.get("b").generated)[:MAX_NEW_TOKENS]
+    table.free_slot("b")
+    for _ in range(MAX_NEW_TOKENS):
+        run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    finished["c"] = list(table.get("c").generated)[:MAX_NEW_TOKENS]
+    for request_id, prompt in prompts.items():
+        ref = run_decode_loop(
+            compiled, backend, prompt_ids=torch.tensor(prompt),
+            max_new_tokens=MAX_NEW_TOKENS, eos_id=-1, sample_fn=_greedy,
+            causal_mask_of=causal_mask_of)
+        assert finished[request_id] == ref, (
+            f"请求 {request_id} 推迟后生成与单独运行不一致")
+
+
+def test_static_batch_later_single_row_wave_deferred_decode_crossing(
+        small_model, hw_and_hardware) -> None:
+    """静态 B 的 decode 跨块同款：wave1 收窄后单行 wave2 推迟、不进摊平。"""
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, 3, kv_slot_tokens=4,
+                        num_parallel_slots=2, batch_size=2)
+    backend = _backend_with_weights(compiled, hardware)
+    prompts = {"a": PROMPT_A, "b": PROMPT_B, "c": [9, 10, 11, 12]}
+    table = RequestTable(3, 4)
+    for request_id, prompt in prompts.items():
+        table.add_request(request_id, prompt, eos_id=-1)
+    run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    assert table.kv_slots_free() == 1
+
+    run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    lengths = {s.request_id: len(s.generated) for s in table.active_slots()}
+    assert lengths == {"a": 2, "b": 1, "c": 1}
+
+    table.free_slot("a")
+    for _ in range(MAX_NEW_TOKENS):
+        run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
+    for request_id, prompt in prompts.items():
+        if request_id == "a":
+            continue
+        ref = run_decode_loop(
+            compiled, backend, prompt_ids=torch.tensor(prompt),
+            max_new_tokens=MAX_NEW_TOKENS, eos_id=-1, sample_fn=_greedy,
+            causal_mask_of=causal_mask_of)
+        assert list(table.get(request_id).generated)[:MAX_NEW_TOKENS] == ref, (
+            f"请求 {request_id} 推迟后生成与单独运行不一致")
+
+
+def test_single_request_beyond_total_pool_still_raises(
+        small_model, hw_and_hardware) -> None:
+    """整波推迟只覆盖「暂时装不下」：独占全池也装不下仍是容量配置错误。
+
+    12-token prefill 要 3 块而池只有 2 块，该请求在任何池状态下都不可
+    运行——保留执行、照旧在 ensure 处报 KV 耗尽，不静默推迟成死等。
+    """
+    hw, hardware = hw_and_hardware
+    compiled = _compile(small_model, hw, hardware, 1, kv_slot_tokens=4,
+                        num_parallel_slots=1, prefill_seq_len=12)
+    backend = _backend_with_weights(compiled, hardware)
+    table = RequestTable(1, 2)
+    table.add_request("a", PROMPT_A * 3, eos_id=-1)
+    with pytest.raises(RuntimeError, match="KV 物理槽已耗尽"):
+        run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
 
 
 def test_external_blocks_skip_narrowing(small_model, hw_and_hardware) -> None:

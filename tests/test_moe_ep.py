@@ -258,16 +258,29 @@ def test_ep_pp2ep4_exact_matches_hf(ep_model_dir) -> None:
         num_dpus=8, mram_bytes_per_dpu=1 << 28))
     register_all(backend)
     load_weights(compiled, backend)
+    # 专家链有效行数对账（round14）：EP 下每专家整链在宿主台按 k_e 执行，
+    # 宿主段不串行数。prefill T=4 必有部分命中专家。
+    from tests.test_moe_exact_dispatch import (
+        _assert_chain_rows_by_step, _instrument_chain_rows)
+    records = _instrument_chain_rows(backend)
+    marks: list = []
     got = run_decode_loop(
         compiled, backend, prompt_ids=torch.tensor([1, 2, 3, 4]),
         max_new_tokens=3, eos_id=-1,
-        sample_fn=lambda logits: int(np.argmax(logits)),
+        sample_fn=lambda logits: (marks.append(len(records)),
+                                  int(np.argmax(logits)))[1],
         causal_mask_of=causal_mask_of)
     torch.manual_seed(6)
     ref_model = Qwen3MoeForCausalLM(Qwen3MoeConfig(**MODEL_KWARGS)).eval().to(torch.float16)
     ref = ref_model.generate(torch.tensor([[1, 2, 3, 4]]),
                              max_new_tokens=3, do_sample=False)
     assert got == ref[0][4:].tolist()
+    _assert_chain_rows_by_step(records, marks)
+    prefill = [r for r in records
+               if int(r["cmd"].payload["arg_shapes"][0][0]) == 4]
+    assert prefill, "EP prefill 应有专家链记录"
+    assert any(r["k_e"] < int(r["cmd"].payload["arg_shapes"][0][0])
+               for r in prefill), "EP prefill 应存在部分命中专家"
 
 
 def test_dpu_to_host_reads_are_war_protected(ep_model_dir) -> None:

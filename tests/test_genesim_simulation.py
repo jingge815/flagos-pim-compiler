@@ -2470,7 +2470,7 @@ def test_moe_identity_rejects_a_top_k_that_disagrees_with_the_config() -> None:
     """top-k 不进入权重字节，A 段必须拿 config 派生值逐字段核对。
 
     只比较 IR 与 sidecar 自洽时，把 top_k 写成 7 的 IR 能一路通过 A/BCD/E，
-    动态分派比例与 MOE_ROUTE 成本随之失真。
+    exact 行占比与 MOE_ROUTE 成本随之失真。
     """
     from scripts.run_full_pipeline import StepFailed, _validate_moe_identity
 

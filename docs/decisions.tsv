@@ -23,3 +23,46 @@ ts	phase	decision	why	evidence	result
 2026-11-25T19:55:00	S4	阶段失败安全暂停	FlowStop/LoopStop	/home/jgfeng/.cache/devflow/runs/multi-batch-audit/20261125-182810-3018952	S4 评审修复迭代未通过（loop.py 退出码 1）；各轮报告见 /data/fjg/pengcheng/flagOS/flagos-pim-compiler/docs，运行记录见 run 目录与 loop 汇总
 2026-11-25T19:55:10	watchdog	看门狗结束	心跳/存活性监控，无事故	watchdog-report-multi-batch-audit.md	ok
 2026-11-25T20:15:00	S4	S4 结构性不适用→会话内对抗核查替代	loop.py 评审范围=代码 diff，docs 硬排除；审计交付物只有文档	progress-multi-batch-audit-20261125.md 20:15 条目	阻塞级 0，报告 round01 通过
+2026-11-26T11:23:53	review	round 1 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261126-round01.md	严重 3｜高 2｜中 2｜低 0
+2026-11-26T12:39:00	fix	round 1 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-26T12:59:58	review	round 2 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261126-round02.md	严重 0｜高 2｜中 0｜低 0
+2026-11-26T13:26:46	fix	round 2 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK 高 2 项确认成立并修复（R8 执行前契约/R9 静态 B 几何不变量）
+2026-11-26T13:27:48	fix	round 2 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-26T13:47:36	review	round 3 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261126-round03.md	严重 0｜高 2｜中 0｜低 0
+2026-11-26T14:18:13	fix	round 3 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-26T14:47:09	review	round 4 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261126-round04.md	严重 1｜高 1｜中 2｜低 1
+2026-11-26T16:11:02	fix	round 4 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK 严重 1｜高 1｜中 2｜低 1 全部确认成立并修复（R12 影子数据面/R13 静态 B 跨仓真源/R14 包络预检/R15 强度收尾/R16 全命中行数）；m<B 计费口径登记 Q3 待确认
+2026-11-26T18:09:04	review	round 5 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261126-round05.md	严重 0｜高 2｜中 1｜低 0
+2026-11-26T18:43:13	fix	round 5 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK 高 2｜中 1 全部确认成立并修复（R17 m<B 包络计费并关闭 Q3/R18 decode 循环入口收敛/R19 并发参数边界）；逐行算子影子服务口径登记 Q4 待定案
+2026-11-26T18:47:01	fix	round 5 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-26T19:06:35	review	round 6 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261126-round06.md	严重 0｜高 1｜中 0｜低 0
+2026-11-26T19:36:01	fix	round 6 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK 高 1 全部确认成立并修复（R20 静态 B 物理执行组：包络计费独立于合并开关与合并资格，逐行算子补首行影子服务）；Q4 随之关闭
+2026-11-26T19:37:04	fix	round 6 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-26T19:56:11	review	round 7 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261126-round07.md	严重 0｜高 1｜中 2｜低 0
+2026-11-26T20:47:44	fix	round 7 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK 高 1 中 2 全部确认成立并修复（R21 跨仓物理组契约：decode 兼容键不含 prompt 长度、prefill 跨 wave 凑组、GeneSim 凑组上限改编译 B；R22 逐行聚合事件按真实成员计调用数；R23 编译与 v4 加载双边界并发字段严格 schema）
+2026-11-26T20:48:16	fix	round 7 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-26T21:09:36	review	round 8 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261126-round08.md	严重 1｜高 0｜中 1｜低 1
+2026-11-26T22:02:12	fix	round 8 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-26T22:31:16	review	round 9 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261126-round09.md	严重 1｜高 0｜中 0｜低 1
+2026-11-26T23:23:56	review	round 10 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261126-round10.md	严重 3｜高 0｜中 0｜低 1
+2026-11-27T00:32:47	fix	round 10 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-27T00:34:06	fix	round 10 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-27T00:58:45	review	round 11 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261127-round11.md	严重 1｜高 0｜中 0｜低 1
+2026-11-27T01:37:06	fix	round 11 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-27T01:58:15	review	round 12 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261127-round12.md	严重 0｜高 1｜中 1｜低 0
+2026-11-27T02:23:14	fix	round 12 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-27T02:50:43	review	round 13 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261127-round13.md	严重 1｜高 1｜中 0｜低 0
+2026-11-27T13:19:37	review	round 14 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261127-round14.md	严重 1｜高 0｜中 0｜低 0
+2026-11-27T14:34:14	fix	round 14 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-27T14:39:29	fix	round 14 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-27T15:09:17	review	round 15 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261127-round15.md	严重 1｜高 0｜中 1｜低 0
+2026-11-27T15:50:43	fix	round 15 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-27T16:08:38	review	round 16 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261127-round16.md	严重 1｜高 0｜中 1｜低 0
+2026-11-27T16:38:08	fix	round 16 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-27T16:58:20	review	round 17 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261127-round17.md	严重 0｜高 1｜中 0｜低 0
+2026-11-27T17:31:28	review	round 18 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261127-round18.md	严重 0｜高 1｜中 1｜低 0
+2026-11-27T21:55:45	fix	round 18 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-27T22:12:13	review	round 19 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261127-round19.md	严重 0｜高 1｜中 0｜低 0
+2026-11-27T23:10:02	fix	round 19 修复完成	评审-修复自动迭代	implement-multi-batch-exact-20261126.md	status=OK
+2026-11-27T23:26:56	review	round 20 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261127-round20.md	严重 0｜高 1｜中 0｜低 0
+2026-11-28T09:39:54	review	round 21 评审完成	评审-修复自动迭代	review-multi-batch-exact-20261128-round21.md	严重 0｜高 0｜中 0｜低 0

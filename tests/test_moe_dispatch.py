@@ -222,7 +222,7 @@ def _decode_three_tokens(compiled):
 
 
 def test_dispatch_skips_and_matches_hf(moe_compiled) -> None:
-    """开启动态分派：每层跳过 E-top_k 个专家，贪心生成与 HF 一致。"""
+    """exact 派发：每层跳过 E-top_k 个专家，贪心生成与 HF 一致。"""
     import torch
     from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
