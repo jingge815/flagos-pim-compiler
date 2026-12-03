@@ -303,15 +303,11 @@ def step_wave_batched(
     *,
     sample_fn=None,
 ) -> None:
-    """静态 B 图的 wave 批量执行：按兼容键分组（decode 任意行、prefill 等长），
-    组内按 B 切块、影子行补齐。
+    """B_max 蓝图的 wave 批量执行：decode 任意行、prefill 等长分组。
 
-    静态 B 图只有一份 [B,*] 计划，没有单行计划可退，所以每次执行都必须凑满
-    B 行：行数不足时用组内首行的影子补齐——`replace` 浅拷贝共享同一份 KV 块表，
-    影子行重复写同一批物理槽的同一批位置，值相同，幂等无害，logits 弃用。
-    线性算子把 B×T 折进 M 维，一次 GEMM 完成整批（权重只读一遍）；注意力内核
-    逐行回退（各行块表、KV 位置独立）。每个真实行仍只产生一个 token，语义与
-    逐请求执行一致。
+    新产物的 decode 按实际组宽绑定动态 B；prefill 与旧静态 decode 产物仍
+    复制首行补足 B_max。影子行共享首行 KV、不采样，线性算子一次处理整批，
+    注意力内核逐行处理各自块表和位置。每个真实行只产生一个 token。
     """
     if sample_fn is None:
         sample_fn = lambda logits: int(np.argmax(logits))
@@ -348,9 +344,8 @@ def step_wave_batched(
         # 整批绑定共享 num_tokens 与采样下标，只并等长行。
         length = 0 if phase == "decode" else len(slot.prompt_ids)
         groups.setdefault((phase, length), []).append(slot)
-    # 组宽契约：静态 B 的每次执行严格匹配编译字面 B，组内按 B 连续切块，
-    # 不足一块的末块补影子行（`_exec_group_batched` 内补齐）。默认与外部
-    # waves 共用这一层，外部超宽 wave 不会被拒绝也不会越界绑定。
+    # 组宽以 B_max 为上限。动态 decode 的末组直接绑定实际行数；静态
+    # prefill/旧 decode 的末组才由 `_exec_group_batched` 补影子。
     for (phase, length), group in groups.items():
         for start in range(0, len(group), batch):
             _exec_group_batched(compiled, hal, group[start:start + batch],
@@ -368,14 +363,18 @@ def _exec_group_batched(
     *,
     sample_fn,
 ) -> None:
-    """按阶段及兼容键分组的一组行凑满 batch 执行一次计划，只给真实行记账。
+    """按阶段及兼容键执行一组真实行，只给真实行采样。
 
-    decode 行各带自己的 position/KV 历史，prompt 长度不是兼容条件，组内
-    可含不同长度；prefill 的整批绑定共享 num_tokens 与采样下标，只并
-    实际长度一致的行。prefill 按编译包络 [B, T_max] 整批执行，decode
-    逐行绑定实际位置。"""
+    decode 行各带自己的 position/KV 历史，prompt 长度不是兼容条件。新产物
+    按实际行数绑定动态 B；旧静态 decode 与 prefill 仍按编译包络补齐执行。
+    prefill 的整批绑定共享 num_tokens 与采样下标，只并实际长度一致的行。
+    """
     batch = compiled.batch_size
-    rows = list(group) + [replace(group[0]) for _ in range(batch - len(group))]
+    dynamic_decode = phase == "decode" and getattr(
+        compiled, "decode_dynamic_batch", False)
+    rows = list(group)
+    if not dynamic_decode:
+        rows += [replace(group[0]) for _ in range(batch - len(group))]
 
     # 1. 逐行确保 KV 块并把块表写进各自的块表窗口（行 b 用窗口 b）。
     for row_index, slot in enumerate(rows):
@@ -383,14 +382,13 @@ def _exec_group_batched(
         slot.blocks.ensure(_blocks_for(total, compiled.kv_slot_tokens))
         _write_block_table(compiled, hal, slot, slot_index=row_index)
 
-    # 2. 按阶段整批绑定。prefill 绑定按编译包络 [B, T_max] 补齐：B>1 时通信
-    #    条目不支持按行前缀收缩（主机摊平序与包络不一致），图算子在包络形状
-    #    上整批算完，因果掩码把补齐列挡在可见范围外，采样只取真实长度处。
+    # 2. 按阶段绑定。动态 decode 用真实行数；prefill 仍按编译包络
+    #    [B_max, T_max] 补齐，因果掩码挡住补齐列，采样只取真实长度处。
     if phase == "decode":
         values = {
             "input_ids": torch.tensor(
                 [[slot.generated[-1]] for slot in rows], dtype=torch.long),
-            "causal_mask": causal_mask_of(1, batch_size=batch),
+            "causal_mask": causal_mask_of(1, batch_size=len(rows)),
             "position_ids": torch.tensor(
                 [[slot.valid_len] for slot in rows], dtype=torch.long),
         }
@@ -414,14 +412,13 @@ def _exec_group_batched(
         plan = _prefill_plan(compiled, 0)
         output_cmd_id = compiled.prefill.output_cmd_id
 
-    # 3. 整批执行窗口 0 计划，逐行采样并记账（影子行在 rows 尾部，跳过）。
-    #    符号形状按包络执行：扁平 [B*T,...] 边的补齐布局里实际行不是包络
-    #    行前缀，按 T 前缀绑定形状/裁剪通信会砍掉后部请求；num_tokens 仍
-    #    逐行限制 KV 写入行数。
+    # 3. 执行窗口 0 计划并逐行采样。动态 decode 绑定实际 B；包络路径的
+    #    影子行在 rows 尾部，不参与采样，num_tokens 仍限制每行 KV 写入。
     events = execute_plan(
         plan, hal, ctx=ExecutionContext(lane_key=0),
         values=values, pos=pos, num_tokens=num_tokens,
-        causal_mask_standard=True, envelope_shapes=True)
+        batch_size=len(rows) if dynamic_decode else None,
+        causal_mask_standard=True, envelope_shapes=not dynamic_decode)
     logits = np.asarray(hal.wait(events[output_cmd_id]))
     for offset, slot in enumerate(group):
         if phase == "decode":
@@ -492,9 +489,9 @@ def run_one_step(
 
     wave 默认按 FCFS 组成（`plan_wave`）；外部批处理器（如 vLLM）可用 `waves`
     直接给定，此时原样执行。B=1 时 wave 内并发、wave 之间串行，每个请求用
-    wave 内自己的窗口（激活区与块表都不相交）。静态 B>1 时 wave 只决定谁
-    执行：本步全部 wave 摊平成一个待执行集合，行的物理编组（按 B 连续切块
-    + 影子行补齐）跨 wave 边界进行，窗口占用按组计 B 份。
+    wave 内自己的窗口（激活区与块表都不相交）。B_max>1 时 wave 只决定谁
+    执行：本步全部 wave 摊平成待执行集合，按 B_max 跨 wave 切块；动态 decode
+    使用实际组宽，prefill 与旧静态 decode 再补影子，窗口占用不超过 B_max。
     """
     slots = table.active_slots()
     results: list[tuple[str, list[int]]] = []
@@ -545,11 +542,9 @@ def run_one_step(
                     f"wave 长度 {len(wave)} 超过并行窗口数 {max_windows}，"
                     "外部给定的 wave 太宽")
     else:
-        # 静态 B 图只有一份 [B,*] 计划：物理组按兼容键在整个本步待执行集合
-        # 上凑组（跨 FCFS wave 边界——wave 只决定本步谁执行，行的物理编组
-        # 与 GeneSim 就绪堆凑组同口径，round07 问题 1），组内按 B 切块、
-        # 行数不足用影子补齐，单行绑定根本进不了 B>1 的图；一次合并执行
-        # 的窗口占用是 B 不是 wave 宽，外部超宽 wave 由切块层保证不越界。
+        # B_max>1 的物理组在整个待执行集合上跨 wave 凑组。动态 decode
+        # 绑定实际组宽，prefill 与旧静态 decode 才补影子；单次执行占用
+        # 不超过 B_max 个窗口，外部超宽 wave 由切块层保证不越界。
         rows = [slot for wave in waves for slot in wave]
         step_wave_batched(
             compiled, hal, rows, causal_mask_of, sample_fn=sample_fn)
@@ -581,6 +576,7 @@ def execute_plan(plan: ExecutionPlan, hal, *, ctx=None,
                  values: dict[str, object] | None = None,
                  pos: int | None = None,
                  num_tokens: int | None = None,
+                 batch_size: int | None = None,
                  causal_mask_standard: bool = False,
                  envelope_shapes: bool = False) -> dict[int, object]:
     """执行计划并返回按命令编号索引的事件。
@@ -591,20 +587,22 @@ def execute_plan(plan: ExecutionPlan, hal, *, ctx=None,
     为空时沿用全局事件表，保持单请求语义。
     `causal_mask_standard` 声明本次传入的掩码就是标准因果掩码，注意力内核
     据此走融合路径；自定义掩码（滑动窗口、bias）不要置位。
-    `envelope_shapes` 声明本次执行按编译包络形状跑（静态 B 补齐执行）：
-    符号 T 不绑定、通信行数不收缩；`num_tokens` 仍限制每行 KV 写入行数。
+    `envelope_shapes` 声明本次执行按编译包络形状跑，不绑定符号或收缩通信；
+    否则 `num_tokens` 和 `batch_size` 分别绑定符号 T、B。包络执行时
+    `num_tokens` 仍限制每行 KV 写入行数。
     """
     if causal_mask_standard:
         values = {**(values or {}), "causal_mask_standard": True}
     if ctx is None:
         hal.reset_events()
         hal.bind_inputs(values or {}, pos=pos, num_tokens=num_tokens,
-                        envelope_shapes=envelope_shapes)
+                        batch_size=batch_size, envelope_shapes=envelope_shapes)
     else:
         ctx.events.clear()
         ctx.values = values or {}
         ctx.pos = pos
         ctx.num_tokens = num_tokens
+        ctx.batch_size = batch_size
         ctx.envelope_shapes = envelope_shapes
     from runtime.scheduler import EventScheduler
     return EventScheduler(plan, hal, ctx).run()
@@ -622,9 +620,8 @@ def run_decode_loop(
 ) -> list[int]:
     """执行预填充和逐 token 解码，返回新生成的 token 编号。
 
-    静态 B 产物按编译 B 分流（round05 问题 2）：B>1 时唯一真实行也经
-    `run_one_step` 的批量编排驱动（影子行补齐整批执行），不能绕过批量
-    编排直接做单请求绑定；B=1 保持逐请求原路径。
+    B_max>1 时唯一真实行也经 `run_one_step` 批量编排：prefill 按包络补影子，
+    decode 绑定实际一行；B=1 保持逐请求原路径。
     """
     prompt = list(prompt_ids) if not hasattr(prompt_ids, "tolist") else prompt_ids.reshape(-1).tolist()
     table = RequestTable(1, compiled.kv_pool_slots)

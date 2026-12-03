@@ -166,3 +166,19 @@ def test_clamped_rows_evaluates_flat_batch_expression() -> None:
     })
     hal = SimpleNamespace(bound_shape_tokens=4)
     assert _clamped_rows(hal, flat) == 8
+
+
+def test_clamped_rows_evaluates_dynamic_batch() -> None:
+    """动态 decode 的通信按实际 B 截行，不按 B_max 包络搬运。"""
+    from types import SimpleNamespace
+
+    from contracts.runtime_graph import ShapeExpr
+    from runtime.exec_plan_gen import _clamped_rows
+
+    entry = CommPlanEntry(**{
+        **_col_shard_entry().__dict__,
+        "shape": (4, 8), "t_axes": (0,),
+        "shape_exprs": (ShapeExpr.dim("B"), None),
+    })
+    hal = SimpleNamespace(bound_shape_env={"B": 3})
+    assert _clamped_rows(hal, entry) == 3

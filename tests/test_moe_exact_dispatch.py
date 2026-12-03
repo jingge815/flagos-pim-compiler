@@ -472,8 +472,9 @@ def _instrument_chain_rows(backend):
 def _assert_chain_rows_match_dispatch(records):
     """逐命令核对有效行数，并按 (泳道, dispatch) 对账 Σk_e == top_k×M。
 
-    同一命令可能在多条泳道各执行一次（B=1 多请求），守恒按泳道分组——
-    各泳道的 Σk_e 独立等于 top_k×M。
+    同一命令可能在多条泳道各执行一次（B=1 多请求），守恒按泳道分组。
+    gather/scatter 的首维是路由缓冲容量 B_max，不作为实际 M；M 取专家
+    投影命令绑定后的首维，动态 decode 因而按真实行数对账。
     """
     by_gate: dict[tuple, dict] = {}
     for rec in records:
@@ -494,10 +495,14 @@ def _assert_chain_rows_match_dispatch(records):
             shape = next(s for o, s in rec["writes"] if o == offset)
             assert shape[0] == k_e, (
                 f"{rec['node']} 写出 {shape[0]} 行 ≠ k_e={k_e}")
-        slot = by_gate.setdefault((rec["lane"], gate), {"m": m_rows, "rows": {}})
+        slot = by_gate.setdefault((rec["lane"], gate), {"m": None, "rows": {}})
+        if not rec["node"].startswith("moe:"):
+            assert slot["m"] in (None, m_rows), "同一专家组绑定了不同的实际行数"
+            slot["m"] = m_rows
         slot["rows"][int(cmd.payload["expert"])] = k_e
     # 守恒：同一 (泳道, gate) 内唯一专家的 k_e 合计 == top_k×M（top_k=2）。
     for (lane, gate), slot in by_gate.items():
+        assert slot["m"] is not None, "专家组缺少投影命令，无法确定实际行数"
         total = sum(slot["rows"].values())
         assert total == 2 * slot["m"], (
             f"泳道 {lane} gate {gate} 行数守恒失败："
@@ -1044,11 +1049,10 @@ def test_static_batch_beyond_declared_windows_rejected() -> None:
 
 
 def test_static_batch_two_run_decode_loop_matches_hf() -> None:
-    """静态 B=2 的 exact MoE 单请求 decode 循环：批量编排影子补齐，与 HF 一致。
+    """B_max=2 单请求：prefill 补影子，decode 动态绑定一行，与 HF 一致。
 
-    round05 问题 2 的 exact 半边：run_decode_loop 旧实现无条件走单请求
-    step_request，把 [1,T] 输入送进 [B,*] 计划，首个 prefill 即形状错配；
-    修复后经 run_one_step 批量驱动唯一真实行，token 与 HF 贪心逐字一致。
+    run_decode_loop 统一经 run_one_step 批量编排；专家链同时核对 decode 的
+    命令包络与实际 k_e 都按一行计算，不再附带影子行。
     """
     import torch
     from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
@@ -1063,10 +1067,21 @@ def test_static_batch_two_run_decode_loop_matches_hf() -> None:
         num_dpus=2, mram_bytes_per_dpu=1 << 28))
     register_all(backend)
     load_weights(compiled, backend)
+    records = _instrument_chain_rows(backend)
+    marks = []
+
+    def sample(logits):
+        marks.append(len(records))
+        return int(np.argmax(logits))
+
     got = run_decode_loop(
         compiled, backend, prompt_ids=torch.tensor(list(prompt)),
         max_new_tokens=2, eos_id=-1,
-        sample_fn=lambda logits: int(np.argmax(logits)),
+        sample_fn=sample,
         causal_mask_of=causal_mask_of)
+    _assert_chain_rows_by_step(records, marks)
+    decode = [r for r in records
+              if int(r["cmd"].payload["arg_shapes"][0][0]) == 1]
+    assert decode, "动态 decode 应按一个真实行发射专家链"
     assert got == _hf_reference(model, prompt=prompt, steps=2), \
-        f"static-B decode-loop={got} hf={_hf_reference(model, prompt=prompt, steps=2)}"
+        f"dynamic-B decode-loop={got} hf={_hf_reference(model, prompt=prompt, steps=2)}"

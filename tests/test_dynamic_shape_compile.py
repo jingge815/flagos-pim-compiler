@@ -223,7 +223,7 @@ def test_capture_shape_exprs_propagates_conversion_errors(monkeypatch) -> None:
                          "y": {1: Dim("T2", min=1, max=32)}}),
     )
 
-    def _boom(raw, hint, dyn_symbol):
+    def _boom(raw, hint, dyn_symbol, dim_name):
         raise RuntimeError("conversion sentinel")
 
     monkeypatch.setattr(compile_mod, "_sympy_to_shape_expr", _boom)

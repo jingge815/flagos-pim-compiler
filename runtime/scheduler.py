@@ -76,13 +76,22 @@ class EventScheduler:
             self.error = exc
 
     def _shape_env(self) -> dict[str, int]:
-        """本次执行的符号维取值：T = 真实 token 数（包络执行时不绑定）。
+        """本次执行的符号维取值；包络执行时不绑定。
 
         提交线程没有安装 ExecutionContext（只有 worker 线程装），ctx 路径
         要直接读调度器自己持有的 ctx，不能走 hal 的线程局部回退。
         """
-        if self.ctx is not None:
-            tokens = None if self.ctx.envelope_shapes else self.ctx.num_tokens
-        else:
+        if self.ctx is None:
+            env = getattr(self.hal, "bound_shape_env", None)
+            if env is not None:
+                return dict(env)
             tokens = self.hal.bound_shape_tokens
-        return {"T": int(tokens)} if tokens else {}
+            return {"T": int(tokens)} if tokens else {}
+        if self.ctx.envelope_shapes:
+            return {}
+        env = {}
+        if self.ctx.num_tokens is not None:
+            env["T"] = int(self.ctx.num_tokens)
+        if self.ctx.batch_size is not None:
+            env["B"] = int(self.ctx.batch_size)
+        return env

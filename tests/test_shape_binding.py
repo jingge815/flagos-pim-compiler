@@ -1,4 +1,4 @@
-"""验证运行期形状绑定：按实际 T 求值 payload 表达式。"""
+"""验证运行期形状绑定：按实际 T/B 求值 payload 表达式。"""
 
 from __future__ import annotations
 
@@ -107,3 +107,13 @@ def test_bind_skips_layouts_that_do_not_shrink_as_a_prefix() -> None:
         {"out_shape": [1, 1, 16, 16],
          "out_shape_expr": [None, None, _t_expr(), None]})
     assert bind_command_shapes(ok, {"T": 5}).payload["out_shape"] == [1, 1, 5, 16]
+
+
+def test_host_literals_bind_b_but_keep_t_envelope() -> None:
+    """主机动态 B 参数收缩；动态 T 与主机包络通信保持一致。"""
+    from runtime.exec_plan_gen import _bind_host_arg_exprs
+
+    args = (8, [2, 1, -1])
+    exprs = (ShapeExpr.dim("T"), [ShapeExpr.dim("B"), None, None])
+    assert _bind_host_arg_exprs(args, exprs, {"T": 1, "B": 3}) == (
+        8, [3, 1, -1])

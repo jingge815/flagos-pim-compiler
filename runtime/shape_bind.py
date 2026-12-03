@@ -1,4 +1,4 @@
-"""运行期形状绑定：按实际 T 求值命令携带的形状表达式。"""
+"""运行期形状绑定：按实际 T/B 求值命令携带的形状表达式。"""
 
 from __future__ import annotations
 
@@ -22,22 +22,22 @@ def _bind_dims(entries, envelope, env) -> list | None:
 
 
 def _t_axes(entries) -> list[int]:
-    """形状表达式里依赖 T 的维。"""
+    """形状表达式里依赖动态 T/B 的维。"""
     axes = []
     for axis, entry in enumerate(entries or ()):
         if entry is None:
             continue
-        if "T" in ShapeExpr.from_dict(entry).free_dims():
+        if ShapeExpr.from_dict(entry).free_dims() & {"T", "B"}:
             axes.append(axis)
     return axes
 
 
 def _bindable(shape, entries) -> bool:
-    """T 行收缩是否保持行主序前缀布局。
+    """动态行收缩是否保持行主序前缀布局。
 
-    只有 T 是唯一符号维、且排在所有非单位维之前时，实际形状的前几行才和
-    包络缓冲逐一对应；T 在中间维（如 (1,heads,T,head_dim)）会改变内层步长，
-    多 T 轴（如 (1,1,T,T)）连行宽都会变，都不能按前缀绑定。
+    只有 T/B 依赖集中在一个符号维、且排在所有非单位维之前时，实际形状的
+    前几行才和包络缓冲逐一对应；符号在中间维会改变内层步长，多符号轴
+    （如 (1,1,T,T)）连行宽都会变，都不能按前缀绑定。
     """
     if not entries:
         return True

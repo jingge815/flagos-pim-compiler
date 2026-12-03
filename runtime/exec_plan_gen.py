@@ -681,16 +681,24 @@ def _dma_engine(hal, cmd) -> DmaEngine:
     )
 
 
+def _shape_env_of(hal) -> dict[str, int]:
+    env = getattr(hal, "bound_shape_env", None)
+    if env is not None:
+        return dict(env)
+    tokens = hal.bound_shape_tokens
+    return {"T": int(tokens)} if tokens is not None else {}
+
+
 def _clamped_rows(hal, entry: CommPlanEntry) -> int | None:
     """动态执行时通信只搬实际行数（scatter 写入 / gather 收集与回写）。
 
-    行数取 T 轴形状表达式在绑定 T 下的值：扁平边（MoE 的 [B*T,H]）物理
-    行数是 B*T，不是裸 T。多 T 轴或 T 不在最外层非单位维的条目保持包络：
-    行宽/内层步长会变，按行前缀裁剪会写错位置。静态 B 补齐执行
-    （bound_shape_tokens 为 None）整单保持包络。
+    行数取动态轴形状表达式在实际 T/B 下的值：扁平边（MoE 的 [B*T,H]）
+    物理行数是 B*T，不是裸 T。多动态轴或动态轴不在最外层非单位维的条目
+    保持包络：行宽/内层步长会变，按行前缀裁剪会写错位置。包络执行
+    （形状环境为空）整单保持包络。
     """
-    tokens = hal.bound_shape_tokens
-    if tokens is None:
+    env = _shape_env_of(hal)
+    if not env:
         return None
     if len(entry.t_axes) != 1:
         return None
@@ -705,7 +713,7 @@ def _clamped_rows(hal, entry: CommPlanEntry) -> int | None:
     expr = entry.shape_exprs[axis]
     if isinstance(expr, dict):
         expr = ShapeExpr.from_dict(expr)
-    return int(expr.eval({"T": int(tokens)}))
+    return int(expr.eval(env))
 
 
 def _emit_redistribute(
@@ -716,10 +724,9 @@ def _emit_redistribute(
     """将一条重分布边生成包含全部段访问的命令。
 
     专家子图专属的通信带上 gate/expert：未命中专家时连归约/收集一起跳过，
-    省掉整条链的计算与通信。行收缩只做在「结果不回主机」的条目上：
-    主机闭包会混用包络形状的兄弟实参（如 MoE 的 where(mask, expert_out, 0)），
-    收缩主机可见形状要求全链闭包统一实际 T，尚未做到；专家条目一律包络，
-    路由缓冲的行数不是 T 的行前缀。
+    省掉整条链的计算与通信。动态 T 的主机结果保留包络，避免闭包混用不同
+    形状；动态 B 的非专家主机结果可按实际行数收缩，主机字面参数已同步绑定。
+    专家条目一律包络，路由缓冲的行数不是动态行前缀。
     """
     # 专家打标提前算好：行收缩的豁免判断和跳过 payload 用同一份。
     tag = None
@@ -727,7 +734,11 @@ def _emit_redistribute(
         found = _expert_tag_of(provenance, src_node)
         if found is not None and found[0] in dispatch_by_layer:
             tag = found
-    clamped = tag is None and edge.dst_loc.get("device") != DEVICE_HOST
+    dynamic_batch_host = any(
+        "B" in (ShapeExpr.from_dict(expr) if isinstance(expr, dict) else expr).free_dims()
+        for expr in entry.shape_exprs if expr is not None)
+    clamped = tag is None and (
+        edge.dst_loc.get("device") != DEVICE_HOST or dynamic_batch_host)
 
     reads, writes = _edge_accesses(entry)
     waits = _deps_of(reads, builder.writers)
@@ -788,6 +799,28 @@ def _emit_redistribute(
         builder.register_reader(f"redist:e{edge.edge_id}", r.loc[1], cmd.id)
 
 
+def _bind_host_arg_exprs(args, exprs, env: dict[str, int]):
+    """按形状环境重算主机算子的动态 B 字面参数，动态 T 保持包络。"""
+    if not exprs or not env:
+        return args
+
+    def bind(value, expr):
+        if expr is None:
+            return value
+        if isinstance(expr, list):
+            return [bind(item, entry) for item, entry in zip(value, expr)]
+        if isinstance(expr, dict):
+            expr = ShapeExpr.from_dict(expr)
+        if expr.free_dims() != {"B"}:
+            return value
+        return expr.eval(env)
+
+    bound = list(args)
+    for index, expr in enumerate(exprs[:len(bound)]):
+        bound[index] = bind(bound[index], expr)
+    return tuple(bound)
+
+
 def _emit_host_op(builder: _PlanBuilder, node: Node, host_handler_of: HostHandlerFn | None) -> Command:
     """生成一个解析节点实参后执行的 host 命令。"""
     waits: list[int] = []
@@ -801,16 +834,21 @@ def _emit_host_op(builder: _PlanBuilder, node: Node, host_handler_of: HostHandle
     arg_getters = map_arg(node.args, collect)
     kwarg_getters = map_arg(node.kwargs, collect)
     resolve = lambda x, hal: x(hal) if callable(x) else x  # noqa: E731
+    arg_exprs = node.meta.get(ARG_EXPR_META_KEY)
+
+    def resolve_args(hal):
+        args = map_aggregate(arg_getters, lambda x: resolve(x, hal))
+        return _bind_host_arg_exprs(args, arg_exprs, _shape_env_of(hal))
 
     handler = host_handler_of(node) if host_handler_of is not None else None
     if handler is not None:
-        def fn(hal, cmd, _h=handler, _a=arg_getters, _k=kwarg_getters):
-            args = map_aggregate(_a, lambda x: resolve(x, hal))
+        def fn(hal, cmd, _h=handler, _k=kwarg_getters):
+            args = resolve_args(hal)
             kwargs = map_aggregate(_k, lambda x: resolve(x, hal))
             return _h(hal, cmd, args, kwargs)
     else:
-        def fn(hal, cmd, _target=node.target, _a=arg_getters, _k=kwarg_getters):
-            args = map_aggregate(_a, lambda x: resolve(x, hal))
+        def fn(hal, cmd, _target=node.target, _k=kwarg_getters):
+            args = resolve_args(hal)
             kwargs = map_aggregate(_k, lambda x: resolve(x, hal))
             return _target(*args, **kwargs)
 

@@ -44,8 +44,8 @@ class CommPlanEntry:
     dst_loc: dict                  # {"device": "host"} 或 {"device": "dpu", "dpus": [...]}
     wait_for: tuple[int, ...]      # 边级读前等待：全部源 DPU（host 源为空）
     segments: list[CommSegment] = field(default_factory=list)
-    # 动态形状（D2-full）：依赖 T 的维与逐维表达式。空 = 静态形状；多个
-    # T 轴当前不支持行收缩（如 4-D mask (1,1,T,T)），由 comm.lowering 显式拒绝。
+    # 动态形状：依赖 T/B 的维与逐维表达式。空 = 静态形状；多个动态轴
+    # 当前不支持行收缩（如 4-D mask (1,1,T,T)），由 comm.lowering 显式拒绝。
     t_axes: tuple[int, ...] = ()
     shape_exprs: tuple = ()
 
@@ -231,7 +231,7 @@ def _check_endpoint_location(name: str, location: dict, spec: PIMTensorSpec) -> 
 
 
 def t_axes_from_exprs(shape: tuple[int, ...], exprs) -> tuple[int, ...]:
-    """从逐维 ShapeExpr 字典求依赖 T 的轴；形状或表达式不齐时返回空。"""
+    """从逐维 ShapeExpr 字典求依赖动态 T/B 的轴；形状不齐时返回空。"""
     if not exprs or len(exprs) != len(shape):
         return ()
     axes = []
@@ -239,7 +239,7 @@ def t_axes_from_exprs(shape: tuple[int, ...], exprs) -> tuple[int, ...]:
         if entry is None:
             continue
         expr = ShapeExpr.from_dict(entry) if isinstance(entry, dict) else entry
-        if "T" in expr.free_dims():
+        if expr.free_dims() & {"T", "B"}:
             axes.append(axis)
     return tuple(axes)
 

@@ -38,7 +38,8 @@ class ExecutionContext:
     # 批量执行时 pos 是逐行的位置数组（长度 = batch）。
     pos: "int | np.ndarray | None" = None
     num_tokens: int | None = None
-    # 静态 B 补齐执行：符号形状与通信行数都按编译包络，不随 num_tokens 收缩。
+    batch_size: int | None = None
+    # 包络执行：符号形状与通信行数都按编译包络，不随实际输入收缩。
     envelope_shapes: bool = False
     events: dict[int, Event] = field(default_factory=dict)
 
@@ -169,6 +170,7 @@ class NumpyBackend:
         self._bound_values: dict[str, object] = {}
         self._bound_pos: int | None = None
         self._bound_num_tokens: int | None = None
+        self._bound_batch_size: int | None = None
         self._bound_envelope_shapes: bool = False
 
     def reset_events(self) -> None:
@@ -454,16 +456,17 @@ class NumpyBackend:
         return event.future.done()
 
     def bind_inputs(self, values: dict[str, object], *, pos: int | None = None,
-                    num_tokens: int | None = None,
+                    num_tokens: int | None = None, batch_size: int | None = None,
                     envelope_shapes: bool = False) -> None:
-        """绑定本次计划执行的占位符值、KV 写入位置和真实 token 数。
+        """绑定本次计划执行的占位符值、KV 位置和实际形状。
 
-        `envelope_shapes` 为真时符号形状按编译包络执行（静态 B 补齐），
-        `num_tokens` 只保留「限制每行 KV 写入行数」的语义。
+        `envelope_shapes` 为真时按编译包络执行；否则 `num_tokens` 和
+        `batch_size` 分别提供符号 T、B 的运行期取值。
         """
         self._bound_values = values
         self._bound_pos = pos
         self._bound_num_tokens = num_tokens
+        self._bound_batch_size = batch_size
         self._bound_envelope_shapes = envelope_shapes
 
     def bound_value(self, name: str) -> object:
@@ -495,12 +498,28 @@ class NumpyBackend:
         return ctx.num_tokens if ctx is not None else self._bound_num_tokens
 
     @property
-    def bound_shape_tokens(self) -> int | None:
-        """符号形状绑定用的 T；包络执行（静态 B 补齐）时为 None。"""
+    def bound_shape_env(self) -> dict[str, int]:
+        """本次执行的符号形状取值；包络执行时为空。"""
         ctx = self._current_context()
         if ctx is not None:
-            return None if ctx.envelope_shapes else ctx.num_tokens
-        return None if self._bound_envelope_shapes else self._bound_num_tokens
+            if ctx.envelope_shapes:
+                return {}
+            tokens, batch = ctx.num_tokens, ctx.batch_size
+        else:
+            if self._bound_envelope_shapes:
+                return {}
+            tokens, batch = self._bound_num_tokens, self._bound_batch_size
+        env = {}
+        if tokens is not None:
+            env["T"] = int(tokens)
+        if batch is not None:
+            env["B"] = int(batch)
+        return env
+
+    @property
+    def bound_shape_tokens(self) -> int | None:
+        """符号形状绑定用的 T；未绑定或包络执行时为 None。"""
+        return self.bound_shape_env.get("T")
 
     def result_of(self, cmd_id: int) -> object:
         """返回指定命令的执行结果。"""

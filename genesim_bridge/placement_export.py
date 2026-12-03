@@ -875,9 +875,10 @@ def concurrency_payload(compiled) -> Dict[str, Any]:
         "blocks_per_request": spec.blocks_per_request,
         "kv_slot_tokens": compiled.kv_slot_tokens,
         "max_seq": spec.max_seq,
-        # 静态 B 是这份产物的张量合并能力：容量字段再宽，B=1 的产物也只
-        # 走逐请求执行，仿真侧的 microbatch 合并宽度要按它封顶。
+        # B_max 是产物的最大张量合并宽度，仿真配置不得越过它。
         "batch_size": compiled.batch_size,
+        # 新产物的 decode 按实际行数绑定 B；旧 v4 缺省该字段即静态 decode。
+        "decode_dynamic_batch": getattr(compiled, "decode_dynamic_batch", False),
         # 静态 B prefill 的物理包络是 (batch_size, prefill_seq_len) 不可
         # 分割：编译器把每行 prefill 补齐到 prefill_seq_len 个查询 token，
         # 仿真侧的合并绑定、逐行影子、exact 与 trace 重复数统一按它计。
@@ -887,10 +888,18 @@ def concurrency_payload(compiled) -> Dict[str, Any]:
     # 字段以非内置 int（np.int64 一类 Integral）到达导出边界即失败——
     # 未来新增字段不得绕过编译入口的规范化。
     for field, value in payload.items():
+        if field == "decode_dynamic_batch":
+            continue
         if type(value) is not int or value < 1:
             raise ValueError(
                 f"并发块字段 {field}={value!r} 必须为内置正整数：编译入口"
                 "的整型规范化被绕过（round12 问题 2），请检查该字段的来源。")
+    if type(payload["decode_dynamic_batch"]) is not bool:
+        raise ValueError("并发块字段 decode_dynamic_batch 必须为内置布尔值")
+    if payload["decode_dynamic_batch"] != (payload["batch_size"] > 1):
+        raise ValueError(
+            "并发块整体不可执行：decode_dynamic_batch 必须仅在 batch_size>1 "
+            "时开启；当前编译器只支持 B_max>1 的动态 decode 产物。")
     # 整体不变量终检（round12 问题 1 写侧镜像，round20 问题 1 补并行宽
     # 派生）：编译期保证的派生关系在导出边界再核一次，错配产物不外流
     # （读侧同款核对在 GeneSim 加载边界）。

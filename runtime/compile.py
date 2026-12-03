@@ -52,7 +52,8 @@ class CompiledModel:
     kv_slot_tokens: int = 16
     kv_pool_slots: int = 0
     prefill_seq_len: int = 0
-    batch_size: int = 1                    # 静态编译的 batch 维字面值。
+    batch_size: int = 1                    # 编译包络的最大批大小 B_max。
+    decode_dynamic_batch: bool = False     # decode 是否按实际批大小绑定 B。
     num_parallel_slots: int = 1            # 同一步并发执行的请求窗口数。
     act_pool_slots: int = 0                # 激活窗口池深（并发块的规划真值）。
     act_stride: int = 0                    # 相邻激活窗口的统一步长。
@@ -95,27 +96,31 @@ def causal_mask_of(
     return mask
 
 
-def _sympy_to_shape_expr(expr, hint: int, dyn_symbol: str = "T"):
+def _sympy_to_shape_expr(
+        expr, hint: int, dyn_symbol: str = "T", dim_name: str = "T"):
     """sympy 表达式转 ShapeExpr；不支持的形状退回包络常量。
 
-    `dyn_symbol` 是导出器为 Dim("T") 生成的符号名（如 `s30`），只有它映射到
-    运行期绑定维 T；形状环境派生的辅助符号没有绑定来源，按包络常量处理。
+    `dyn_symbol` 是导出器生成的内部符号名或名称集合，`dim_name` 是运行期
+    绑定名 T 或 B；形状环境派生的辅助符号没有绑定来源，按包络常量处理。
     """
     import sympy
 
+    dyn_symbols = {dyn_symbol} if isinstance(dyn_symbol, str) else set(dyn_symbol)
     if isinstance(expr, sympy.Integer):
         return ShapeExpr.const(int(expr))
     if isinstance(expr, sympy.Symbol):
-        if str(expr.name) == dyn_symbol:
-            return ShapeExpr.dim("T")
+        if str(expr.name) in dyn_symbols:
+            return ShapeExpr.dim(dim_name)
         return ShapeExpr.const(hint)
-    if not all(str(s) == dyn_symbol for s in expr.free_symbols):
+    if not all(str(s) in dyn_symbols for s in expr.free_symbols):
         return ShapeExpr.const(hint)
     if isinstance(expr, sympy.Add):
-        parts = [_sympy_to_shape_expr(a, hint, dyn_symbol) for a in expr.args]
+        parts = [_sympy_to_shape_expr(a, hint, dyn_symbol, dim_name)
+                 for a in expr.args]
         return ShapeExpr.add(*parts)
     if isinstance(expr, sympy.Mul):
-        parts = [_sympy_to_shape_expr(a, hint, dyn_symbol) for a in expr.args]
+        parts = [_sympy_to_shape_expr(a, hint, dyn_symbol, dim_name)
+                 for a in expr.args]
         return ShapeExpr.mul(*parts)
     return ShapeExpr.const(hint)
 
@@ -126,13 +131,13 @@ def _shape_exprs_of(gm: GraphModule):
     return exprs.get
 
 
-def capture_shape_exprs(gm: GraphModule, dyn_symbol: str = "T") -> None:
-    """记录各节点的符号形状，并把 `val` 取整为 T_max 包络。
+def capture_shape_exprs(
+        gm: GraphModule, dyn_symbol: str = "T", dim_name: str = "T") -> None:
+    """记录各节点的符号形状，并把 `val` 取整为编译包络。
 
-    导出样例取在包络上（`seq_len == max`），SymInt 的 hint 就是包络值，
-    `int(dim)` 即规划用的整数；表达式留给运行期绑定 T（B=1 绑实际长度，
-    静态 B>1 绑包络 T_max）。
-    `dyn_symbol` 是导出器给动态维生成的符号名。
+    导出样例取在包络上，SymInt 的 hint 就是包络值，`int(dim)` 即规划用的
+    整数；表达式留给运行期按 `dim_name` 指定的 T 或 B 绑定。
+    `dyn_symbol` 是导出器为各占位符声明维生成的内部符号名或名称集合。
 
     必须先读完全部 sympy 表达式再取 `int`：对一个 SymInt 取整会让图中其余
     SymInt 的 `.node.expr` 一并退化成常量，之后读到的就只剩包络值。
@@ -157,13 +162,14 @@ def capture_shape_exprs(gm: GraphModule, dyn_symbol: str = "T") -> None:
             if raw is None:
                 exprs.append(None)
                 continue
-            exprs.append(_sympy_to_shape_expr(raw, int(dim), dyn_symbol))
+            exprs.append(_sympy_to_shape_expr(
+                raw, int(dim), dyn_symbol, dim_name))
         node.meta[SHAPE_EXPR_META_KEY] = tuple(exprs)
         node.meta[VAL_META_KEY] = val.new_empty(tuple(int(d) for d in dims))
     nodes = {node.name: node for node in gm.graph.nodes}
     scalar_exprs = {
         name: _sympy_to_shape_expr(
-            raw, int(nodes[name].meta[VAL_META_KEY]), dyn_symbol)
+            raw, int(nodes[name].meta[VAL_META_KEY]), dyn_symbol, dim_name)
         for name, raw in scalar_raw.items()}
     _fold_symbolic_scalars(gm, scalar_exprs)
 
@@ -225,15 +231,14 @@ def export_annotated_graph(
     model: torch.nn.Module, seq_len: int, position_ids: torch.Tensor, *,
     dtype: torch.dtype = torch.float16,
     dynamic_shapes: dict | None = None,
+    dynamic_dim: str = "T",
     batch_size: int = 1,
 ) -> GraphModule:
     """导出图并标记节点设备和分区编号。
 
-    `dynamic_shapes` 为空时保持原来的具体形状导出；动态路径只把序列维符号化，
-    导出后立刻把 `val` 取整为包络，下游 pass 与内存规划只见整数。
-    `batch_size` 是静态编译参数：例张量带 batch 维、dynamic_shapes 不声明
-    batch 维，导出形状里 B 就是字面值（input_ids [B,T]、掩码 [B,1,T,T]）；
-    B=1 与历史形状逐维一致。
+    动态路径把 `dynamic_dim` 指定的一个维度符号化，导出后立刻把 `val`
+    取整为包络，下游 pass 与内存规划只见整数。prefill 只动态绑定 T；
+    decode 只动态绑定 B，其序列维固定为 1。
     """
     input_ids = torch.arange(seq_len, dtype=torch.long).repeat(batch_size, 1)
     program = torch.export.export(
@@ -244,11 +249,27 @@ def export_annotated_graph(
     )
     gm = program.module()
     if dynamic_shapes is not None:
-        symbols = {str(sym) for sym in program.range_constraints}
-        if len(symbols) != 1:
-            raise ValueError(
-                f"动态导出应只有一个符号维 T，实际得到 {sorted(symbols)}")
-        capture_shape_exprs(gm, symbols.pop())
+        if dynamic_dim not in ("T", "B"):
+            raise ValueError(f"不支持的动态维 {dynamic_dim}")
+        placeholders = {
+            node.name: node for node in gm.graph.nodes
+            if node.op == "placeholder"
+        }
+        constraints = {str(sym) for sym in program.range_constraints}
+        dyn_symbols = set()
+        for name, dims in dynamic_shapes.items():
+            shape = placeholders[name].meta[VAL_META_KEY].shape
+            for axis in dims:
+                symbolic_dim = shape[axis]
+                if isinstance(symbolic_dim, int):
+                    raise ValueError(f"{name} 第 {axis} 维没有符号化")
+                symbol = str(symbolic_dim.node.expr)
+                if symbol not in constraints:
+                    raise ValueError(
+                        f"{name} 第 {axis} 维的内部符号 {symbol} 缺少范围约束")
+                dyn_symbols.add(symbol)
+        capture_shape_exprs(
+            gm, tuple(sorted(dyn_symbols)), dim_name=dynamic_dim)
     partition_graph(gm)
     return gm
 
@@ -420,12 +441,12 @@ def compile_llama2(
     moe_execution: str | None = None,
     act_pool_slots: int | None = None,
 ) -> CompiledModel:
-    """编译 decode 图与单张符号 T 的 prefill 图（动态图，运行期绑定 T）。
+    """编译动态 B 的 decode 图与单张符号 T 的 prefill 图。
 
-    `prefill_seq_len` 是编译包络 T_max；运行期形状绑定按 batch_size 分流：
-    B=1 把实际长度绑进形状（runtime/shape_bind.py），静态 B>1 由
-    `_exec_group_batched` 以完整 [B, T_max] 包络整批执行（不足 B 行补影子
-    行，实际长度只进因果掩码与采样下标，不进形状）。
+    `batch_size` 是资源包络 B_max。B>1 时 decode 在 1..B_max 内按真实请求数
+    绑定；prefill 仍由 `_exec_group_batched` 按 [B_max, T_max] 包络执行，
+    不足 B_max 行补影子。B=1 保持单请求动态 T 的 prefill 与静态 decode。
+    `prefill_seq_len` 是 prefill 编译包络 T_max。
     `num_request_slots` 只做 host 侧并发上限记账；设备侧激活区与块表按窗口
     池深规划（`act_pool_slots`，默认 8，`PIM_ACT_POOL_SLOTS` 可覆盖，MRAM
     放不下自动收缩），编译产物只留窗口 0 模板，其余窗口运行期物化
@@ -486,9 +507,9 @@ def compile_llama2(
             "MoE（exact_dispatch）与 graph_tiling=True 是不支持组合（分块会把 "
             "router linear 拆碎）。请改 graph_tiling=False。")
     seq_len = prefill_seq_len
+    from torch.export import Dim
 
     def _export_prefill() -> GraphModule:
-        from torch.export import Dim
         t_dim = Dim("T", min=1, max=seq_len)
         shapes = {"input_ids": {1: t_dim}, "causal_mask": {2: t_dim, 3: t_dim},
                   "position_ids": {1: t_dim}}
@@ -498,8 +519,17 @@ def compile_llama2(
             dtype=dtype, dynamic_shapes=shapes, batch_size=batch_size)
 
     prefill_gm = _export_prefill()
+    decode_dynamic_shapes = None
+    if batch_size > 1:
+        b_dim = Dim("B", min=1, max=batch_size)
+        decode_dynamic_shapes = {
+            "input_ids": {0: b_dim},
+            "causal_mask": {0: b_dim},
+            "position_ids": {0: b_dim},
+        }
     decode_gm = export_annotated_graph(
         model, 1, torch.zeros(batch_size, 1, dtype=torch.long), dtype=dtype,
+        dynamic_shapes=decode_dynamic_shapes, dynamic_dim="B",
         batch_size=batch_size,
     )
     # 切分传播看到的必须是优化后的图，否则分块拆出的子节点没有布局。
@@ -734,6 +764,7 @@ def compile_llama2(
         kv_pool_slots=kv_pool_slots,
         prefill_seq_len=prefill_seq_len,
         batch_size=batch_size,
+        decode_dynamic_batch=batch_size > 1,
         num_parallel_slots=parallel_slots,
         act_pool_slots=window_pool,
         act_stride=act_stride,

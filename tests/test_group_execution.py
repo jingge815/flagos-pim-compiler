@@ -1,10 +1,8 @@
-"""G2-M1 执行侧：满 batch 的 wave 整批执行，与逐请求单跑 token 级一致。
+"""多请求执行：B_max 内动态 decode 与静态 prefill 都和逐请求参考一致。
 
-审计 S-P0-2（A 轴）的执行器半边：静态 B 图整批绑定、计划只跑一次（线性层
-B×T 折进 M 维，权重只读一遍），注意力内核逐行回退；所有静态 B 组都按兼容
-键分组、组内按 B 连续切块，不足 B 人的末块补影子行（只占窗口不采样、只给
-真实行采样）——没有逐请求回退分支。判据是主等式：合并执行与
-`run_decode_loop` 逐请求单跑 token 逐字一致。
+decode 按真实组宽绑定，计划只跑一次；prefill 仍按 B_max 包络补齐。分组跨
+wave 边界按 B_max 切块，注意力保留逐行位置与 KV 历史，所有真实行逐 token
+对拍，部分组另检查实际 B 绑定以确认没有影子 decode。
 """
 
 from __future__ import annotations
@@ -174,9 +172,9 @@ def test_mixed_prompt_lengths_decode_rows_keep_own_positions(
     assert got == refs
 
 
-def test_partial_wave_padded_with_shadows(
+def test_partial_decode_wave_binds_real_rows_without_shadows(
         small_model, hw_and_hardware, monkeypatch):
-    """batch=4 只剩 3 个活跃请求：影子行补齐整批执行，真实行 token 仍逐字一致。"""
+    """B_max=4 只剩 3 个请求：decode 绑定 B=3，不复制影子行且 token 一致。"""
     hw, hardware = hw_and_hardware
     compiled = _compile(small_model, hw, hardware)
     backend = _backend_with_weights(compiled, hardware)
@@ -185,11 +183,24 @@ def test_partial_wave_padded_with_shadows(
     run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
     table.free_slot("req3")
 
+    import runtime.executor as executor_mod
+
     calls = []
+    bindings = []
     monkeypatch.setattr("runtime.executor.step_wave_batched", _spy_batched(calls))
+    real_execute = executor_mod.execute_plan
+
+    def spy_execute(plan, hal, **kwargs):
+        if kwargs.get("batch_size") is not None:
+            bindings.append((kwargs["batch_size"], kwargs["envelope_shapes"],
+                             len(kwargs["values"]["input_ids"])))
+        return real_execute(plan, hal, **kwargs)
+
+    monkeypatch.setattr("runtime.executor.execute_plan", spy_execute)
     for _ in range(MAX_NEW_TOKENS - 1):
         run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
-    assert calls == [3, 3]  # 每步整批执行（3 真实行 + 1 影子补齐）
+    assert calls == [3, 3]
+    assert bindings == [(3, False, 3), (3, False, 3)]
 
     refs = _reference_tokens(small_model, hw_and_hardware, PROMPTS_EQUAL[:3],
                              max_new_tokens=MAX_NEW_TOKENS)
@@ -433,14 +444,9 @@ def test_external_overwide_wave_chunked_by_batch(
     _free_all(table)
 
 
-def test_run_decode_loop_static_batch_routes_through_batched_orchestration(
+def test_run_decode_loop_dynamic_batch_routes_through_batched_orchestration(
         small_model, hw_and_hardware):
-    """B=2 产物上 run_decode_loop 经批量编排驱动唯一真实行（round05 问题 2）。
-
-    旧实现无条件调用单请求 step_request，把 [1,T] 输入送进静态 B 计划，
-    首个 prefill 即形状错配；修复后 prefill 与后续 decode 都走影子补齐的
-    批量路径，token 与 B=1 参考及 run_one_step 循环逐字一致。
-    """
+    """B_max=2 的单请求循环经批量编排，prefill 包络与动态 decode 都对拍。"""
     hw, hardware = hw_and_hardware
     compiled = _compile(small_model, hw, hardware, batch_size=2)
     backend = _backend_with_weights(compiled, hardware)
@@ -451,7 +457,7 @@ def test_run_decode_loop_static_batch_routes_through_batched_orchestration(
                           sample_fn=_greedy, causal_mask_of=causal_mask_of)
     assert len(got) == MAX_NEW_TOKENS
 
-    # 与 run_one_step 驱动的同一产物对照（唯一真实行 + 影子补齐）。
+    # 与 run_one_step 驱动的同一产物对照：prefill 有影子，decode 只有真实行。
     table = _arm_table(compiled, [prompt])
     for _ in range(MAX_NEW_TOKENS):
         run_one_step(compiled, backend, table, causal_mask_of,

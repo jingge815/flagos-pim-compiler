@@ -75,6 +75,12 @@ def test_bind_inputs_passes_pos_and_num_tokens() -> None:
     assert hal.bound_pos == 5
     assert hal.bound_num_tokens == 2
 
+    hal.bind_inputs({}, pos=5, num_tokens=1, batch_size=3)
+    assert hal.bound_shape_env == {"T": 1, "B": 3}
+    hal.bind_inputs({}, pos=5, num_tokens=1, batch_size=3,
+                    envelope_shapes=True)
+    assert hal.bound_shape_env == {}
+
 
 def test_envelope_shapes_splits_num_tokens_from_shape_binding() -> None:
     """包络执行契约：num_tokens 仍在（KV 写入行数），符号形状绑定为 None。"""

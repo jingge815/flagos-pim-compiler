@@ -65,6 +65,7 @@ def test_concurrency_payload_comes_from_compiled_model() -> None:
         "kv_slot_tokens": compiled.kv_slot_tokens,
         "max_seq": spec.max_seq,
         "batch_size": compiled.batch_size,
+        "decode_dynamic_batch": compiled.decode_dynamic_batch,
         "prefill_seq_len": compiled.prefill_seq_len,
     }
     assert payload["num_request_slots"] == 4
@@ -93,7 +94,10 @@ def test_concurrency_payload_carries_compiled_batch_size() -> None:
     b1 = concurrency_payload(_tiny_compiled(act_pool_slots=8))
     b2 = concurrency_payload(_tiny_compiled(act_pool_slots=8, batch_size=2))
     assert b1["batch_size"] == 1 and b2["batch_size"] == 2
-    rest = {key for key in b1 if key != "batch_size"}
+    assert b1["decode_dynamic_batch"] is False
+    assert b2["decode_dynamic_batch"] is True
+    rest = {key for key in b1
+            if key not in ("batch_size", "decode_dynamic_batch")}
     assert {key: b1[key] for key in rest} == {key: b2[key] for key in rest}
 
 
@@ -136,7 +140,8 @@ def test_export_normalizes_non_builtin_integers_on_disk(
     block = on_disk["concurrency"]
     assert block == sidecar["concurrency"]
     for key, value in block.items():
-        assert type(value) is int, key
+        expected_type = bool if key == "decode_dynamic_batch" else int
+        assert type(value) is expected_type, key
     assert block["batch_size"] == 2
     assert block["kv_pool_slots"] == 64
 
@@ -174,6 +179,10 @@ def test_payload_rejects_non_builtin_int_fields() -> None:
     compiled = _tiny_compiled(act_pool_slots=8, batch_size=2)
     with pytest.raises(ValueError, match="batch_size"):
         concurrency_payload(replace(compiled, batch_size=np.int64(2)))
+    with pytest.raises(ValueError, match="decode_dynamic_batch"):
+        concurrency_payload(replace(compiled, decode_dynamic_batch=1))
+    with pytest.raises(ValueError, match="decode_dynamic_batch"):
+        concurrency_payload(replace(compiled, decode_dynamic_batch=False))
 
 
 def test_payload_rejects_cross_field_geometry_mismatch() -> None:

@@ -1,8 +1,7 @@
-"""G2-M1 编译侧：batch_size 是静态编译参数，B 以字面值进编译产物。
+"""批大小编译契约：prefill 使用静态 B_max，decode 使用有上限的动态 B。
 
-审计 S-P0-2（A 轴结构性恒 1）的编译器半边：图导出 [B,T]/[B,1]，掩码按 batch
-广播；权重区不随 B 增长、激活区随 B 增长；B 与 prefill_seq_len 同待遇，
-不引入新的动态符号。
+图与显存按 B_max 包络规划，decode 节点保留 B 形状表达式供运行期绑定；
+B=1 保持历史静态 decode 图。
 """
 
 from __future__ import annotations
@@ -70,10 +69,13 @@ def test_batch_size_one_keeps_legacy_shapes() -> None:
         "causal_mask": [1, 1, 1, 1],
         "position_ids": [1, 1],
     }
+    assert compiled.decode_dynamic_batch is False
 
 
-def test_batch_four_enters_graph_as_literal() -> None:
-    """B=4：prefill [4,T]/[4,1,T,T]/[4,T]，decode [4,1]，掩码按 batch 广播。"""
+def test_batch_four_prefill_literal_decode_keeps_dynamic_exprs() -> None:
+    """B_max=4：prefill 保持静态包络，decode 元数据按 4 规划并保留 B 表达式。"""
+    from contracts.unified_ir import SHAPE_EXPR_META_KEY
+
     compiled = _tiny_compiled(batch_size=4)
     assert _placeholder_shapes(compiled.prefill_gm) == {
         "input_ids": [4, 16],
@@ -85,6 +87,15 @@ def test_batch_four_enters_graph_as_literal() -> None:
         "causal_mask": [4, 1, 1, 1],
         "position_ids": [4, 1],
     }
+    assert compiled.decode_dynamic_batch is True
+    placeholders = {
+        node.name: node for node in compiled.decode_gm.graph.nodes
+        if node.op == "placeholder"
+    }
+    for name in ("input_ids", "causal_mask", "position_ids"):
+        expr = placeholders[name].meta[SHAPE_EXPR_META_KEY][0]
+        assert expr.free_dims() == {"B"}
+        assert expr.eval({"B": 3}) == 3
 
 
 def test_activation_region_grows_with_batch_weights_do_not() -> None:
@@ -185,7 +196,8 @@ def test_concurrency_params_normalize_non_builtin_integers() -> None:
     assert type(compiled.batch_size) is int
     payload = concurrency_payload(compiled)
     for key, value in payload.items():
-        assert type(value) is int, key
+        expected_type = bool if key == "decode_dynamic_batch" else int
+        assert type(value) is expected_type, key
     assert json.loads(json.dumps(payload)) == payload
 
     plain = _tiny_compiled(
@@ -217,7 +229,8 @@ def test_sequence_params_normalize_non_builtin_integers() -> None:
     assert type(spec.max_seq) is int
     payload = concurrency_payload(compiled)
     for key, value in payload.items():
-        assert type(value) is int, key
+        expected_type = bool if key == "decode_dynamic_batch" else int
+        assert type(value) is expected_type, key
     assert json.loads(json.dumps(payload)) == payload
 
     plain = _tiny_compiled(max_seq=16, prefill_seq_len=16)

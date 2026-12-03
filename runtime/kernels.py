@@ -1526,12 +1526,8 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
     num_tokens = min(num_tokens, tq)
 
     batch = q.shape[0]
-    # 单请求一个标量位置；批量执行时 pos 是逐行位置数组，行 b 的块表在窗口 0
-    # 基址上平移 b 份块表步长。
-    if batch == 1:
-        positions = [pos]
-    else:
-        positions = list(np.asarray(pos).reshape(batch))
+    # pos 可为单请求标量或批量逐行列表，统一按实际 batch 展开。
+    positions = list(np.asarray(pos).reshape(batch))
     geometry: dict[int, dict] = info["dpus"]
     block_tables = {
         owner: [hal.read_local(owner, geo["bt_base"] + r * int(geo["bt_stride"]),
