@@ -867,7 +867,7 @@ _REAL_TEST_CONTRACT_LITERALS = (
 
 
 @pytest.mark.parametrize(
-    "name", ["test_qwen3_8b_real.py", "test_qwen3_30b_real.py"])
+    "name", ["test_qwen3_30b_real.py"])
 def test_real_weight_tests_derive_capacity_from_the_single_factory(
         name: str) -> None:
     """真实测试不得手写容量三件套；契约变化必须经同一工厂传播。"""

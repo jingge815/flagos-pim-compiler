@@ -26,13 +26,13 @@ from contracts.unified_ir import (
     STAGE_PARTITIONED,
     STAGE_PLANNED,
     STAGE_SPECS,
-    dimensions_of,
     mark_stage,
-    meta_keys_of,
     require_stage,
-    spec_of,
     stages_of,
 )
+
+# 被删查询助手的内联替代：键 → 维度，供守卫测试用。
+_DIMS_OF = {s.key: s.dimensions for s in META_KEYS}
 
 # 登记表以外的读者目录：源码扫描的范围。
 SCAN_DIRS = ("graph", "gml_bridge", "genesim_bridge", "opcompiler_bridge",
@@ -112,7 +112,7 @@ def test_no_four_dimension_key_is_read_by_bare_string() -> None:
         for py in (root / d).rglob("*.py"):
             for i, line in enumerate(py.read_text(encoding="utf-8").splitlines(), 1):
                 for key in literal.findall(line):
-                    if dimensions_of(key) != (DIM_INFRA,):
+                    if _DIMS_OF.get(key) != (DIM_INFRA,):
                         offenders.append(f"{py.relative_to(root)}:{i} 读了 {key!r}")
     assert offenders == [], f"四维键被裸字符串读取：{offenders}"
 
@@ -141,38 +141,6 @@ def test_each_key_declares_a_producer() -> None:
         assert spec.producer, f"{spec.key} 没写生产方"
 
 
-def test_dimensions_are_queryable() -> None:
-    """四维都能查出自己的键，且至少有一个。"""
-    for dim in DIMENSIONS:
-        keys = meta_keys_of(dim)
-        assert keys, f"维度 {dim} 没有任何键"
-        assert all(dim in dimensions_of(k) for k in keys)
-
-
-def test_unknown_key_or_dimension_raises() -> None:
-    """未登记的键、未知维度都直接抛错 —— 契约不满足不静默。"""
-    with pytest.raises(ValueError, match="未登记的 meta 键"):
-        dimensions_of("not_a_key")
-    with pytest.raises(ValueError, match="未知维度"):
-        meta_keys_of("not_a_dimension")
-
-
-def test_spec_of_raises_when_absent() -> None:
-    """spec_of 缺 spec 直接抛错，不返回 None（否则调用方到处要判空）。"""
-    from contracts.graph_meta import SPEC_META_KEY
-
-    class _Node:
-        name = "fake"
-        meta: dict = {}
-
-    with pytest.raises(ValueError, match="没有 spec"):
-        spec_of(_Node())
-
-    node = _Node()
-    node.meta[SPEC_META_KEY] = "sentinel"
-    assert spec_of(node) == "sentinel"
-
-
 def test_dtype_and_mem_layout_live_inside_spec_not_at_top_level() -> None:
     """数据类型与 Memory Layout 都挂在 spec 内部，不另开顶层键。
 
@@ -182,8 +150,7 @@ def test_dtype_and_mem_layout_live_inside_spec_not_at_top_level() -> None:
     top_level = {s.key for s in META_KEYS if s.dimensions != (DIM_INFRA,)}
     assert not any("dtype" in k for k in top_level)
     assert not any("stride" in k or "layout" in k for k in top_level)
-    dims_of_spec = dimensions_of("spec")
-    assert set(dims_of_spec) == {DIM_PLACEMENT, DIM_MEM_LAYOUT, DIM_DTYPE}
+    assert set(_DIMS_OF["spec"]) == {DIM_PLACEMENT, DIM_MEM_LAYOUT, DIM_DTYPE}
 
 
 # ---- 阶段协议：登记的每个阶段都要可达，入口断言要真的挡住 ----

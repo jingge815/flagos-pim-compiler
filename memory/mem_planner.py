@@ -558,6 +558,7 @@ def fit_pool_slots(
     return min(caps)
 
 
+# 测试对拍入口，生产不调用。
 def format_mem_plan(plans: dict[int, DPUPlan], hw: HwBudget) -> str:
     """把各 DPU 的内存蓝图格式化为可读文本（对齐 format_kv_layout/format_comm_plan 惯例）。"""
     budget = hw.mram_bytes - hw.sys_reserve_bytes

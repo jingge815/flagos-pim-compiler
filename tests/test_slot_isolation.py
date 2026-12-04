@@ -9,7 +9,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
+from backend.hal_numpy import ExecutionContext, NumpyBackend, NumpyBackendConfig
 from contracts.exec_plan import ExecutionPlan
 from memory.kv_layout import KVRegionSpec, build_kv_layout, write_block_table
 from runtime.executor import KVBlockTable, KVSlotPool, execute_plan
@@ -36,7 +36,7 @@ def _spec(dpu_id: int = 0, pool_slots: int = 4) -> KVRegionSpec:
         head_dim=HEAD_DIM,
         dtype_bytes=DTYPE_BYTES,
         kv_base=0,
-        slot_tokens=SLOT_TOKENS,
+        kv_slot_tokens=SLOT_TOKENS,
     )
     return build_kv_layout(spec, align=64, pool_slots=pool_slots)
 
@@ -50,60 +50,48 @@ def test_two_requests_use_disjoint_physical_slots() -> None:
     first.ensure(2)
     second = KVBlockTable(pool)
     second.ensure(2)
-    assert set(first.slots).isdisjoint(second.slots)
+    assert set(first.block_ids).isdisjoint(second.block_ids)
 
-    write_row(hal, spec, first.slots[0], 0, 0, "k", 0, np.full(HEAD_DIM, 7.0))
-    write_row(hal, spec, second.slots[0], 0, 0, "k", 0, np.full(HEAD_DIM, 3.0))
+    write_row(hal, spec, first.block_ids[0], 0, 0, "k", 0, np.full(HEAD_DIM, 7.0))
+    write_row(hal, spec, second.block_ids[0], 0, 0, "k", 0, np.full(HEAD_DIM, 3.0))
 
-    write_block_table(spec, hal, first.slots)
+    write_block_table(spec, hal, first.block_ids)
     assert np.array_equal(read_rows(hal, spec, 0, 0, "k", 1)[0],
                           np.full(HEAD_DIM, 7.0))
 
-    write_block_table(spec, hal, second.slots)
+    write_block_table(spec, hal, second.block_ids)
     assert np.array_equal(read_rows(hal, spec, 0, 0, "k", 1)[0],
                           np.full(HEAD_DIM, 3.0))
 
 
-def test_bind_inputs_passes_pos_and_num_tokens() -> None:
-    """bind_inputs 默认不绑定位置；显式传入后按原值暴露。"""
-    hal = _make_backend()
-    hal.bind_inputs({}, pos=None)
-    assert hal.bound_pos is None
-    assert hal.bound_num_tokens is None
-
-    hal.bind_inputs({}, pos=5, num_tokens=2)
-    assert hal.bound_pos == 5
-    assert hal.bound_num_tokens == 2
-
-    hal.bind_inputs({}, pos=5, num_tokens=1, batch_size=3)
-    assert hal.bound_shape_env == {"T": 1, "B": 3}
-    hal.bind_inputs({}, pos=5, num_tokens=1, batch_size=3,
-                    envelope_shapes=True)
-    assert hal.bound_shape_env == {}
-
-
 def test_envelope_shapes_splits_num_tokens_from_shape_binding() -> None:
-    """包络执行契约：num_tokens 仍在（KV 写入行数），符号形状绑定为 None。"""
+    """包络执行契约：num_tokens 仍在（KV 写入行数），符号形状绑定为空。"""
     hal = _make_backend()
-    hal.bind_inputs({}, pos=5, num_tokens=4)
-    assert hal.bound_shape_tokens == 4
+    ctx = ExecutionContext(pos=5, num_tokens=4)
+    with hal._install_context(ctx):
+        assert hal.bound_shape_tokens == 4
 
-    hal.bind_inputs({}, pos=5, num_tokens=4, envelope_shapes=True)
-    assert hal.bound_num_tokens == 4
-    assert hal.bound_shape_tokens is None
+    ctx = ExecutionContext(pos=5, num_tokens=4, envelope_shapes=True)
+    with hal._install_context(ctx):
+        assert hal.bound_num_tokens == 4
+        assert hal.bound_shape_env == {}
+        assert hal.bound_shape_tokens is None
 
 
 def test_execute_plan_passes_pos_and_num_tokens_to_hal() -> None:
-    """execute_plan 把 pos 和 token 数透传给 hal。"""
+    """execute_plan 把 pos 和 token 数写进 ctx，hal 从 ctx 读。"""
     hal = _make_backend()
     plan = ExecutionPlan(commands=[])
-    execute_plan(plan, hal, values={}, pos=0, num_tokens=1)
-    assert hal.bound_pos == 0
-    assert hal.bound_num_tokens == 1
-    assert hal.bound_shape_tokens == 1
+    ctx = ExecutionContext()
+    execute_plan(plan, hal, ctx=ctx, values={}, pos=0, num_tokens=1)
+    assert ctx.pos == 0
+    assert ctx.num_tokens == 1
+    with hal._install_context(ctx):
+        assert hal.bound_pos == 0
+        assert hal.bound_num_tokens == 1
+        assert hal.bound_shape_tokens == 1
 
-    from backend.hal_numpy import ExecutionContext
-    ctx = ExecutionContext(lane_key=0)
+    ctx = ExecutionContext()
     execute_plan(plan, hal, ctx=ctx, values={}, pos=0, num_tokens=2,
                  envelope_shapes=True)
     assert ctx.num_tokens == 2

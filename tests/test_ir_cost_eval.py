@@ -206,7 +206,7 @@ def test_absorbed_activation_is_not_billed_twice(tmp_path):
     sidecar = export_costs_to_genesim(
         ir_path, tmp_path / "out.ir", tmp_path / "out.json",
         seq_len=4, cross_validate=False, ir_level="oplevel",
-        placement_sidecar=placement,
+        placement_file=placement,
     )
     billed = [
         entry for entry in sidecar["operators"].values()
@@ -302,7 +302,7 @@ def test_more_operators_with_less_traffic_costs_less(tmp_path):
     off_sc = export_costs_to_genesim(
         ir_path, tmp_path / "off.ir", tmp_path / "off_cost.json",
         seq_len=4, cross_validate=False, ir_level="oplevel",
-        placement_sidecar=off,
+        placement_file=off,
     )
     on = tmp_path / "on.json"
     _placement_sidecar(on, [
@@ -312,7 +312,7 @@ def test_more_operators_with_less_traffic_costs_less(tmp_path):
     on_sc = export_costs_to_genesim(
         ir_path, tmp_path / "on.ir", tmp_path / "on_cost.json",
         seq_len=4, cross_validate=False, ir_level="oplevel",
-        placement_sidecar=on,
+        placement_file=on,
     )
 
     off_ir = json.loads((tmp_path / "off.ir").read_text())
@@ -349,7 +349,7 @@ def test_more_operators_but_less_traffic_costs_less(tmp_path):
         sidecar = export_costs_to_genesim(
             ir_path, tmp_path / f"{tag}.out.ir", tmp_path / f"{tag}_cost.json",
             seq_len=4, cross_validate=False, ir_level="oplevel",
-            placement_sidecar=place,
+            placement_file=place,
         )
         total = sum(
             entry["measurements"]["decode"]["data_bytes"]
@@ -379,7 +379,7 @@ def test_fusion_saves_exactly_the_absorbed_tensor_bytes(tmp_path):
         export_costs_to_genesim(
             ir_path, out_ir, tmp_path / (out_ir.stem + "_cost.json"),
             seq_len=4, cross_validate=False, ir_level="oplevel",
-            placement_sidecar=sidecar_path,
+            placement_file=sidecar_path,
         )
         total = 0.0
         for op in json.loads(out_ir.read_text())["operators"]:
@@ -463,7 +463,7 @@ def test_absorbed_operator_is_not_billed(tmp_path):
     sidecar = export_costs_to_genesim(
         ir_path, tmp_path / "out.ir", tmp_path / "out.json",
         seq_len=4, cross_validate=False, ir_level="oplevel",
-        placement_sidecar=placement,
+        placement_file=placement,
     )
     refined = json.loads((tmp_path / "out.ir").read_text())
     absorbed = [op for op in refined["operators"] if op["op_type"] == "SILU"]
@@ -497,7 +497,7 @@ def test_absorbed_operator_is_not_billed_at_pimir_level(tmp_path):
     sidecar = export_costs_to_genesim(
         ir_path, tmp_path / "out.ir", tmp_path / "out.json",
         seq_len=4, cross_validate=False, ir_level="pimir",
-        placement_sidecar=placement,
+        placement_file=placement,
     )
     refined = json.loads((tmp_path / "out.ir").read_text())
     absorbed = [op for op in refined["operators"] if op["op_type"] == "SILU"]
@@ -525,7 +525,7 @@ def test_fused_gemm_exports_at_pimir_level(tmp_path):
     sidecar = export_costs_to_genesim(
         ir_path, tmp_path / "out.ir", tmp_path / "out.json",
         seq_len=4, cross_validate=False, ir_level="pimir",
-        placement_sidecar=placement,
+        placement_file=placement,
     )
     gemm = sidecar["operators"]["0"]
     assert gemm["op_type"] == "GEMM"
@@ -550,7 +550,7 @@ def test_fused_projection_bills_one_result_traversal_at_pimir_level(tmp_path):
     sidecar = export_costs_to_genesim(
         ir_path, tmp_path / "out.ir", tmp_path / "out.json",
         seq_len=4, cross_validate=False, ir_level="pimir",
-        placement_sidecar=placement,
+        placement_file=placement,
     )
     gate = sidecar["operators"]["0"]["mram_traffic_bytes"]["prefill"]
     up = sidecar["operators"]["2"]["mram_traffic_bytes"]["prefill"]
@@ -600,7 +600,7 @@ def _export_gate_up(tmp_path, *, gate_first: bool, tag: str) -> tuple[float, flo
     sidecar = export_costs_to_genesim(
         ir_path, tmp_path / f"{tag}_out.ir", tmp_path / f"{tag}_out.json",
         seq_len=4, cross_validate=False, ir_level="oplevel",
-        placement_sidecar=placement,
+        placement_file=placement,
     )
     return (
         sidecar["operators"]["0"]["mram_traffic_bytes"]["prefill"],
@@ -696,7 +696,7 @@ def test_fusion_comes_from_the_placement_sidecar(tmp_path):
     export_costs_to_genesim(
         ir_path, tmp_path / "off.ir", tmp_path / "off_cost.json",
         seq_len=4, cross_validate=False, ir_level="oplevel",
-        placement_sidecar=off,
+        placement_file=off,
     )
     off_ir = json.loads((tmp_path / "off.ir").read_text())
     assert all(op["data_bytes_coeffs"] for op in off_ir["operators"]), \
@@ -710,7 +710,7 @@ def test_fusion_comes_from_the_placement_sidecar(tmp_path):
     export_costs_to_genesim(
         ir_path, tmp_path / "on.ir", tmp_path / "on_cost.json",
         seq_len=4, cross_validate=False, ir_level="oplevel",
-        placement_sidecar=on,
+        placement_file=on,
     )
     on_ir = json.loads((tmp_path / "on.ir").read_text())
     cleared = [op for op in on_ir["operators"] if not op["data_bytes_coeffs"]]
@@ -737,7 +737,7 @@ def test_absorbed_activation_clears_concrete_data_bytes_too(tmp_path):
     sidecar = export_costs_to_genesim(
         ir_path, tmp_path / "out.ir", tmp_path / "out.json",
         seq_len=4, cross_validate=False, ir_level="oplevel",
-        placement_sidecar=placement,
+        placement_file=placement,
     )
 
     refined = json.loads((tmp_path / "out.ir").read_text())
@@ -773,7 +773,7 @@ def test_fusion_rejects_activation_name_mismatch(tmp_path):
         export_costs_to_genesim(
             ir_path, tmp_path / "out.ir", tmp_path / "out.json",
             seq_len=4, cross_validate=False, ir_level="oplevel",
-            placement_sidecar=placement,
+            placement_file=placement,
         )
 
 
@@ -868,7 +868,7 @@ def test_absorbed_ops_are_listed_for_the_simulator(tmp_path, ir_level):
     export_costs_to_genesim(
         ir_path, tmp_path / "out.ir", tmp_path / "out.json",
         seq_len=4, cross_validate=False, ir_level=ir_level,
-        placement_sidecar=placement,
+        placement_file=placement,
     )
     updated = json.loads(placement.read_text())
     absorbed = next(

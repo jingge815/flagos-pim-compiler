@@ -87,31 +87,6 @@ def _referenced_buffers(nodes: list[Node]) -> set[str]:
     return referenced
 
 
-def export_graph(gm: GraphModule, *, version: str = GML_VERSION,
-                 phase_source=None) -> GmlArtifact:
-    """把一张已导出的 FX 图转成 GML。
-
-    融合在这里做，不要求调用方先做：GML 没有独立激活节点的表达方式，所以这一步
-    不是可选的。
-
-    `phase_source` 是 `opcompiler_bridge.phase_source.PhaseSource`：多相算子发
-    几套 `*_phase_N` 字段由**算子编译器**决定。没给则退回静态表
-    `contracts.gml_quant.PHASE_COUNTS`。两条路径当前产出相同的 GML，因为算子
-    编译器算出的相位数与静态表一致——这是 `cross_check()` 保证的，也是验收
-    判据（接入前后逐字节相同）。但依赖是真的：pass 改了相位结构，字段套数变。
-
-    **不幂等**：对同一个 `gm` 调两次会得到不同的图（实测第二次 206 节点而非
-    200）。要在融合与序列化之间插一步（比如跑算子编译器），用
-    `fuse_for_gml` + `serialize_gml` 这对函数，不要调两次本函数。
-    """
-    report = fuse_for_gml(gm)
-    # 回传宽度只在 A 路产出，不给硬件配置就收集不到。用默认硬件，
-    # 调用方有自己的配置时应改走 serialize_gml 显式传入。
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
-    return serialize_gml(gm, report, version=version, phase_source=phase_source,
-                         hardware=DEFAULT_HARDWARE_CONFIG)
-
-
 @dataclass
 class FusionReport:
     """`fuse_for_gml` 的产出，喂给 `serialize_gml`。"""
@@ -433,25 +408,6 @@ def write_artifact(artifact: GmlArtifact, out_dir: Path) -> Path:
     return path
 
 
-def export_llama2(
-    model: torch.nn.Module,
-    *,
-    seq_len: int,
-    dtype: torch.dtype = torch.float16,
-    version: str = GML_VERSION,
-) -> GmlArtifact:
-    """从 Llama 模型直接产出 GML。
-
-    只走 prefill 那张图：decode 图的结构与它同构，KV 按最大长度固定 + mask，
-    所以一张图就够，不必每步重发。
-    """
-    from runtime.compile import export_annotated_graph
-
-    position_ids = torch.arange(seq_len, dtype=torch.long).unsqueeze(0)
-    gm = export_annotated_graph(model, seq_len, position_ids, dtype=dtype)
-    return export_graph(gm, version=version)
-
-
 def write_runtime_files(
     artifact: GmlArtifact, out_dir: Path, *, gm: GraphModule | None = None,
     verbose: bool = False, scales=None,
@@ -472,29 +428,8 @@ def write_runtime_files(
     `scales`（`quant.calibration.ActivationScales`）给了时，KV cache 与静态 int8
     入口的 scale 取它的标定值；不给则取 `calib_data` 内置常数。
     """
-    from gml_bridge.runtime_files import (
-        WrittenFiles,
-        verify_against_graph,
-        write_activation_scale,
-        write_data_buffer,
-        write_dq_phases,
-        write_fixed_point_scaling,
-        write_fused_silu_lut,
-        write_scaling,
-        write_output_scale,
-        write_per_tensor_weight,
-        write_phase_output_buffer,
-        write_named_buffer,
-        placeholder_weight,
-        write_rope_buffer,
-        write_softmax_phases,
-        write_zero_point,
-        write_rms_norm_epsilon,
-        write_weight,
-    )
-    from gml_bridge import calib_data
-    from gml_bridge.phase_data import dynamic_scaling, softmax
-    from quant.weights import quantize_weight, quantize_weight_int8
+    from gml_bridge.runtime_files import WrittenFiles, verify_against_graph
+    from gml_bridge.phase_data import dynamic_scaling
 
     out_dir.mkdir(parents=True, exist_ok=True)
     files = WrittenFiles(out_dir)
@@ -532,343 +467,438 @@ def write_runtime_files(
     # 逐个节点按它实际引用的名字写，而不是遍历所有可能的名字——后者会写出
     # GML 没引用的垃圾文件，交叉校验会拦下来。
     for node in artifact.nodes:
-        # DQ 节点的各相 bin 由 phase_data 算，一次写全，然后跳过逐字段扫描
-        # —— 那些名字都是本节点自命名的，不走边的形状。
-        spec = artifact.dq_specs.get(node.node_id)
-        phases = dq_phases.get(node.node_id)
-        if phases is not None:
-            if verbose:
-                print(f"[DQ] 节点 {node.node_id}: {phases!r}")
-            # RoPE 折叠的 DQ 逐组发 FPSU 三族，普通 DQ 发标量（参考实测）。
-            write_dq_phases(
-                files, node.node_id, phases,
-                per_group_fpsu=node.fields.get("op_type")
-                == "Llama2ActivationDQ",
-                fpsu_groups=spec.groups // slots.tokens if rewrite else None)
-            # 输出 requant scale 逐字节等于 phase1（下游走跨节点引用时读它），
-            # 所以直接取那一相，不另写一份。
-            write_output_scale(files, node.node_id, phases.output_scale)
-            # **不能 continue**：DQ 节点除了 phase 族，还有走通用路径的
-            # `input_buffer` / `input_sf`（它在图里仍是一条边的消费者）。
-            # 早退会让那两个引用悬空。
-
-        # 每个输入槽的上游节点，用来定该槽的形状。
-        sources = {
-            slot: value
-            for slot in range(32)
-            if (value := node.fields.get(f"input{slot}_node_id")) is not None
-        }
-
-        # RoPE 子块里只有 cos/sin 乘积缓冲按整张激活计元素数（参考 8192 字节
-        # = 4096 个 fp16），其余定标零点族都是单元素标量、宽度在
-        # `write_rope_buffer` 里按族定，不看这个值。
-        rope_elements = elements_between.get(
-            (sources.get(0), node.node_id), 1)
-
-        # Softmax 五相：本节点自命名的 phase 族一次写全，同 DQ 的处理——
-        # 一直没接（`gml_bridge/runtime_files.py::write_softmax_phases`
-        # 早就写好了，之前只是没在这里调用），是 1051 个悬空引用里最大的一块
-        # （见 docs/prepare_out-代码评审-20260920.md §3.1）。numel 取自
-        # 输入边（bmm1 输出 -> Softmax）。
-        #
-        # 输入与 DQ 同取标定激活，**不喂零张量**：零输入会让 phase0（落 -max）
-        # 变 -0.0、phase1 全 1.0、phase2 = 组长，那是「没算」而不是算出来的，
-        # 与 `_dq_source` 同一类问题（设计 3.3 的判定原则）。
-        if node.fields.get("op_type") == "Softmax":
-            softmax_numel = slots.seq * slots.tokens if rewrite else elements_between.get(
-                (sources.get(0), node.node_id), 1)
-            # prefill 一张图有 tokens 行，每行 seq 宽，逐行归约（与 rewrite 时的槽位同源）。
-            write_softmax_phases(
-                files, node.node_id,
-                softmax(calib_data.activation_for(softmax_numel).astype(np.float32),
-                        row_width=slots.seq if rewrite else None))
-            # **不能 continue**：Softmax 节点的 `input_buffer`/`input_sf`
-            # 仍走通用路径（它在图里是一条边的消费者），同 DQ 的道理。
-
-        # 顶层字段 + 嵌套块（vpu_params）里的字段都要扫：子块引用的文件
-        # 同样要落盘，否则是悬空引用。
-        entries = list(node.fields.items())
-        for block_fields in node.nested.values():
-            entries += list(block_fields.items())
-
-        for key, value in entries:
-            if not isinstance(value, str) or not value.endswith(names.SUFFIX):
-                continue
-            # phase 族与 DQ 的 output_sf 已在上面按四相公式写过，跳过避免重复
-            # （重复写不会出错，但会把 total_bytes 算重）。Softmax 的相位族
-            # 同理在上面写过，但它的 `output_sf` 不是 phase 推出来的——GML
-            # 节点上是与其它算子一样的通用字段，仍要走下面的通用路径写，
-            # 不能跟 DQ 一起跳过（跳过会让这个引用悬空）。
-            if spec is not None and ("_phase_" in key or key == "output_sf"):
-                continue
-            if (node.fields.get("op_type") == "Softmax"
-                    and "_phase_" in key):
-                continue
-            slot = _slot_of(key)
-            # RMSNorm 系列的 sf 是 fp32（实测唯一的 dtype 例外），其余 fp16。
-            scale_dtype = (
-                np.float32
-                if node.fields.get("input_sf_dtype") == "float32"
-                else np.float16)
-
-            if key == "activation_lut_file":
-                write_fused_silu_lut(files, node.node_id)
-            elif "kantor" in key.lower() and "_phase_" not in key:
-                # Gemm v_proj / mlp_mul 的 Kantor 系数：scale 2B、bias 4B、Shift 1B。
-                if value in files.names_written:
-                    continue
-                if "Shift" in key or "shift" in key:
-                    files._write(
-                        value,
-                        np.full(1, _kantor_shift_of(key, node), dtype=np.int8))
-                elif "bias" in key.lower():
-                    files._write(value, np.zeros(1, dtype=np.float32))
-                else:
-                    files._write(
-                        value,
-                        np.full(1, _kantor_scale_of(key, node, by_id,
-                                                    consumers_of, scales),
-                                dtype=np.float16))
-            elif key == "RMSNorm_Add_Const":
-                # eps 取自图里读出的真实值，不假设 config.json。
-                write_rms_norm_epsilon(
-                    files, node.node_id, _epsilon_of(gm, artifact, node.node_id))
-            elif key == "output_scale_factor_buffer":
-                # vpu_params 里的 output_sf 与顶层 output_sf 字段指向同一个
-                # 文件名（都是 output_sf_<id>.bin），取值走同一处计算，
-                # 不能各写一份——写死 1.0 会在 _output_scale_of 将来对
-                # RMSNorm 给出别的值时静默盖掉计算结果（评审 r4 问题3）。
-                write_output_scale(
-                    files, node.node_id, _output_scale_of(node, by_id, scales),
-                    dtype=scale_dtype)
-            elif _is_rope_file(key):
-                # **必须排在通用 Scaling_buffer_file 分支之前**：
-                # RoPE 子块的键名也以 Scaling_buffer_file 开头
-                # （`Scaling_buffer_file_1_Llama2Activation_Add_Cos`），
-                # 排在后面会被通用分支截住，写成 `Bias_buffer_file_1_<id>.bin`
-                # 之类——一边悬空一边多余。
-                write_rope_buffer(files, key, value, rope_elements)
-            elif key.startswith("Scaling_buffer_file"):
-                # matmul1 的定标是 1/√head_dim（attention scale 折在这里，
-                # 漏掉数值全错）；其余算子 1.0。
-                #
-                # KV_Cache_DMA 是 (scale 2.0, post_shift 14) 这一对固定值：
-                # 参考两个 DMA 节点都是这一对，且都没有声明
-                # `weight_sf_multiplier`，所以推不出来，是 TVM 侧对这个算子
-                # 写死的常量。post_shift 一直按这条发 14，scale 却落到了通用
-                # 分支算成 1.0，与同一处注释自称的 2.0 打架（评审 r7 问题 5）。
-                scaling = node.fields.get(_ATTENTION_SCALE_FIELD)
-                slot = _slot_of(key)
-                mode = node.fields.get(
-                    "fpsu_mode" if slot is None else f"fpsu_mode_{slot}")
-                if mode in _FIXED_POINT_FPSU_MODES:
-                    # 定点 FPSU：缩放因子编成 int16 mul + 右移（KV DMA 进出同 scale 得 16384/14）。
-                    write_fixed_point_scaling(
-                        files, node.node_id,
-                        _fixed_point_factor(node, by_id, gm, artifact, scales, mode),
-                        slot=slot)
-                    continue
-                if scaling is not None:
-                    scale_val = float(scaling)
-                else:
-                    multiplier = int(node.fields.get("weight_sf_multiplier") or 1)
-                    scale_val = 1.0 / multiplier
-                write_scaling(files, node.node_id, scale_val, slot=slot)
-            elif key.startswith(("Bias_buffer_file", "Scaling_PS_buffer_file")):
-                continue  # 与 Scaling_buffer_file 同一次写出（三族一起）
-            elif (key in ("output_sf", "output_zp")
-                  and re.match(r"input_(\d+_)?(sf|zp)_", value)):
-                # 输出定标引用消费者的 input_sf/zp 文件（厂商口径：入口缓冲、直连出口的
-                # 布局算子），文件属于消费者，由消费者写一次。
-                continue
-            elif key.startswith("updates_") and not key.endswith("_dtype"):
-                # updates 那一路的量化参数，按本节点编号。sf 与本节点的
-                # output_sf 同一块 cache、同一个 scale（P0-2：quantize/
-                # dequantize 共用同一常量），不能各写一份 0。
-                if key.endswith("_zp"):
-                    write_zero_point(files, value)
-                else:
-                    write_named_buffer(
-                        files, value, 1, dtype=np.float16,
-                        content=np.full(
-                            1, _output_scale_of(node, by_id, scales), dtype=np.float16))
-            elif "_zp" in key and not key.endswith("_dtype"):
-                # 对称量化：4 字节 int32 的 0，但文件必须存在。
-                write_zero_point(files, value)
-            elif key == "output_sf":
-                # 输出的 requant scale 按**本节点**编号，不是消费者
-                # —— 走 write_output_scale。落到下面那个 input_sf 分支会
-                # 写成 input_sf_<id>.bin，两边都错（一个悬空、一个多余）。
-                write_output_scale(
-                    files, node.node_id, _output_scale_of(node, by_id, scales),
-                    dtype=scale_dtype)
-            elif (key.startswith("input_")
-                  and value.startswith(("output_buffer", "weight_buffer"))):
-                # 这一路**引用生产者的文件**（上游是 phase 型 DQ）：
-                # DQ 自命名 output_buffer_<self>，它 phase1 的输出就是
-                # 这条边的 scale。文件由那个 DQ 自己写过了，消费者只是
-                # 引用，不能按消费者编号再写一份 —— 否则既悬空
-                # （GML 引用的名字没落盘）又多余（写的名字没人引用）。
-                continue
-            elif ("_sf" in key and not key.endswith("_dtype")
-                  and not key.startswith("weight")):
-                # `weight_sf` 必须留给下面那个 weight 分支 ——
-                # 它和 `weight_buffer` 共用一次量化。落到这里会被
-                # 按消费者编号写成 `input_sf_<id>.bin`：一个多余的文件，
-                # 而真正的 weight_sf 由 weight 分支另写一份。
-                #
-                # 这个 bug 一直被名字巧合掩盖：以前节点自己的 `input_sf`
-                # 恰好也叫 `input_sf_<id>.bin`，多写的那份正好有人引用。
-                # 直到 input_sf 改成引用上游 DQ 的文件，它才暴露成
-                # 「写了盘但 GML 没引用」。
-                #
-                # KV 那一路的 `input_sf` 取那块 cache 的 scale，不写死 1.0：
-                # 它读的是 int8 的 cache 平面，1.0 等于宣称「没量化」。参考在
-                # 同一批节点上三个 sf 字段是同一个常量（节点 28 的
-                # input/updates/output_sf 全为 0.0459），我方以前只改了后两个
-                # （评审 r2 问题 1）。判据按 K/V 角色，不按 dtype —— 其余 int8
-                # 输入的 sf 是**引用上游 DQ 的 phase1 文件**（上面那条
-                # `input_` 分支已 continue），不走这里。
-                write_activation_scale(
-                    files, node.node_id,
-                    _input_scale_of(node, by_id, slot, scales),
-                    slot, dtype=scale_dtype)
-            elif key.startswith("input_buffer"):
-                source = sources.get(slot if slot is not None else 0)
-                count = elements_between.get((source, node.node_id), 1)
-                op = node.fields.get("op_type")
-                # KV 三槽按编译期槽位，不按导出图边宽。
-                if op == "KV_Cache_DMA" and rewrite:
-                    if slot == 0:
-                        count = slots.kv_cache_elems
-                    elif slot == 1:
-                        count = slots.kv_index_elems
-                    elif slot == 2:
-                        count = slots.kv_new_elems
-                elif op == "Mask" and slot == 1 and rewrite:
-                    count = slots.seq * slots.tokens
-                declared = node.fields.get(
-                    f"{key}_dtype" if slot is None
-                    else f"input_buffer_{slot}_dtype",
-                    node.fields.get("input_buffer_dtype"))
-                dtype = np.int8
-                if declared == "float16":
-                    dtype = np.float16
-                elif declared == "int16":
-                    dtype = np.int16
-                const = node.fields.get("pim_rope_const")
-                if const is not None and slot in (1, 2) and gm is not None:
-                    # prefill 的 cos/sin 是编译期常量：直接落图里的表，Registry 会嵌进去。
-                    table = _attr_tensor(gm, const[slot - 1]).detach().float().clone()
-                    if slot == 1 and const[2] == "standard":
-                        # 硬件 sin 槽是后半维取反的编码（与 decode 时 runner 传入的一致）；
-                        # 导出把 sin×符号折成了 HF 的 sin，这里还原。
-                        table[..., table.shape[-1] // 2:] *= -1
-                    files._write(value, table.numpy().astype(np.float16).ravel())
-                elif value == names.data_buffer(node.node_id, slot):
-                    # 这条边的上游是图入口缓冲时，内容取那个入口自己的标定
-                    # 常数（cos / sin / mask / kv_position 各一份），不是
-                    # hidden state 平铺（评审 r7 问题 1）。
-                    producer = by_id.get(source)
-                    write_data_buffer(
-                        files, node.node_id, count, slot, dtype=dtype,
-                        calib_role=producer.fields.get("pim_calib_role")
-                        if producer else None)
-                # 否则是跨节点引用（本节点复用另一个节点的 input_buffer，
-                # 如 RoPE 的 Q/K 两路共享同一份 cos/sin 乘积）：那个名字属于
-                # 它真正的生产者，会在处理那个节点时按上面的分支写出。这里
-                # 不再兜底补零——补零会先写一份错误内容，等生产者后写时才
-                # 覆盖，同一个文件名在一次导出里被写两种内容，谁生效取决于
-                # 节点遍历顺序（评审 r4 问题4）。真的没有生产者时，
-                # `verify_against_graph` 会以"GML 引用了但没写盘"报出来，
-                # 比静默产零更早暴露问题。
-            elif key == "output_buffer" and value.startswith("weight_buffer"):
-                # 本节点的输出流进下游的**权重通路**，所以按
-                # `weight_buffer_<消费者>` 命名（见 from_fx 那段说明）。
-                # llama2-7B 的 MatMul 权重是 KV cache 平面，按编译期 S×hd。
-                consumer = _consumer_of(artifact, value)
-                count = elements_between.get(
-                    (node.node_id, consumer), 1) if consumer else 1
-                if rewrite:
-                    count = slots.bmm_weight_elems
-                # 也是 KV cache 平面走权重通路，内容同样不能是全零——见
-                # `placeholder_weight` 的说明。
-                write_named_buffer(files, value, count,
-                                   content=placeholder_weight(node.node_id,
-                                                              count))
-            elif key in ("weight_buffer", "weight_sf"):
-                # Gemm/RMSNorm：两个字段共用一次量化，靠 names_written 去重。
-                # MatMul：`weight_buffer` 往往已经被上游（Split / KV_Cache_DMA）
-                # 按权重通路写过，但 `weight_sf` 仍要另写——跳过整支会让
-                # 64 个 weight_sf 悬空（评审 3 §2.1）。
-                already = names.weight_buffer(node.node_id) in files.names_written
-                tensor = _weight_tensor(gm, artifact, node.node_id)
-                if tensor is None:
-                    if (node.fields.get("op_type") == "MatMul"
-                            and node.fields.get("MatMul_input_as_weight")):
-                        if not already:
-                            count = _matmul_weight_elements(
-                                node, elements_between, slots, rewrite=rewrite)
-                            write_named_buffer(
-                                files, names.weight_buffer(node.node_id),
-                                count, dtype=np.int8,
-                                content=placeholder_weight(node.node_id, count))
-                        if names.weight_scale(node.node_id) not in files.names_written:
-                            # 权重通路读的是 int8 KV cache 切片，scale 即那块 cache 的 scale。
-                            role = _kv_role_of(
-                                by_id.get(node.fields.get("input1_node_id")), by_id)
-                            files._write(
-                                names.weight_scale(node.node_id),
-                                np.array([1.0 if role is None else
-                                          _kv_scale(scales, is_key=role)],
-                                         dtype=np.float16))
-                    continue
-                if already:
-                    continue
-
-                if node.fields.get("weight_sf_dtype") == "float32":
-                    # RMSNorm 的缩放张量是**一维 per-tensor int8**，不是 int4
-                    # per-group：实测 weight_buffer_25 是 4096 个 int8、
-                    # weight_sf_25 是单个 **fp32**（= 1/127）。
-                    # 走 int4 per-group 会因 4096 % 128 的分组语义完全错位。
-                    write_per_tensor_weight(files, node.node_id, tensor)
-                elif node.fields.get("weight_buffer_dtype") == "int8":
-                    # 静态量化矩阵乘（输出头）：int8 per-tensor。
-                    write_weight(files, node.node_id, quantize_weight_int8(tensor),
-                                 shape=tensor.shape)
-                else:
-                    quantized = quantize_weight(
-                        tensor, guard_subnormal=bool(
-                            node.fields.get("use_dynamic_quantization")))
-                    declared = int(node.fields.get("weight_sf_multiplier") or 1)
-                    if quantized.multiplier != declared:
-                        raise ValueError(
-                            f"节点 {node.node_id} 声明的 weight_sf_multiplier {declared} "
-                            f"与量化得出的 {quantized.multiplier} 不一致")
-                    write_weight(files, node.node_id, quantized, shape=tensor.shape)
-            elif value == names.phase_output_buffer_self(node.node_id):
-                # phase 型节点自命名的输出缓冲：装本节点的完整输出
-                # （量化后的 int8），不是某条边的数据。参考产物上它与
-                # `output_buffer_phase_3_<id>.bin` 逐字节相同，所以直接取那一相。
-                # 走到这里的必是 phase 型节点，spec 一定在（`output_buffer_<self>`
-                # 这个名字只有它们自己发）。断言让违反时立刻炸，不靠默认值兜。
-                #
-                # 判据是「名字里的尾号是不是自己」，不能只看前缀：布局算子把
-                # 上游 DQ 的定点数据传下去时，它的 output_buffer 也叫
-                # `output_buffer_<那个 DQ>`，那是**引用**、由 DQ 自己写盘
-                # （评审 r8 问题 1）。
-                assert spec is not None, (
-                    f"节点 {node.node_id} 自命名 output_buffer 但没有 dq_spec")
-                write_phase_output_buffer(
-                    files, node.node_id, spec.numel, phases.phase3)
-            elif key == "output_buffer":
-                # 输出缓冲区按消费者命名，所以它是下游节点的输入缓冲——
-                # 会在那个节点自己的 input_buffer 里写到，这里跳过避免重复。
-                continue
+        _rt_node(files, node, artifact, gm, slots=slots, rewrite=rewrite,
+                 elements_between=elements_between, by_id=by_id,
+                 consumers_of=consumers_of, dq_phases=dq_phases,
+                 scales=scales, verbose=verbose)
 
     verify_against_graph(files, artifact.buffer_names)
     write_io_info(artifact, out_dir)
     return files
+
+
+def _rt_node(files, node, artifact, gm, *, slots, rewrite, elements_between,
+             by_id, consumers_of, dq_phases, scales, verbose) -> None:
+    """按单节点实际引用的文件族逐字段分发写盘。
+
+    分发梯子的**分支顺序就是行为**（RoPE 必须排在通用 Scaling 之前等），
+    各族的写盘细节见对应 `_rt_<族>`。
+    """
+    from gml_bridge.runtime_files import (
+        write_fused_silu_lut,
+        write_output_scale,
+        write_rope_buffer,
+        write_rms_norm_epsilon,
+        write_zero_point,
+    )
+
+    # DQ 节点的各相 bin 由 phase_data 算，一次写全，然后跳过逐字段扫描
+    # —— 那些名字都是本节点自命名的，不走边的形状。
+    spec = artifact.dq_specs.get(node.node_id)
+    phases = dq_phases.get(node.node_id)
+    if phases is not None:
+        _rt_dq_phases(files, node, spec, phases,
+                      slots=slots, rewrite=rewrite, verbose=verbose)
+        # **不能 continue**：DQ 节点除了 phase 族，还有走通用路径的
+        # `input_buffer` / `input_sf`（它在图里仍是一条边的消费者）。
+        # 早退会让那两个引用悬空。
+
+    # 每个输入槽的上游节点，用来定该槽的形状。
+    sources = {
+        slot: value
+        for slot in range(32)
+        if (value := node.fields.get(f"input{slot}_node_id")) is not None
+    }
+
+    # RoPE 子块里只有 cos/sin 乘积缓冲按整张激活计元素数（参考 8192 字节
+    # = 4096 个 fp16），其余定标零点族都是单元素标量、宽度在
+    # `write_rope_buffer` 里按族定，不看这个值。
+    rope_elements = elements_between.get(
+        (sources.get(0), node.node_id), 1)
+
+    # Softmax 五相族见 _rt_softmax_phases；numel 取自输入边（bmm1 输出 -> Softmax）。
+    if node.fields.get("op_type") == "Softmax":
+        _rt_softmax_phases(files, node, slots=slots, rewrite=rewrite,
+                           sources=sources, elements_between=elements_between)
+        # **不能 continue**：Softmax 节点的 `input_buffer`/`input_sf`
+        # 仍走通用路径（它在图里是一条边的消费者），同 DQ 的道理。
+
+    # 顶层字段 + 嵌套块（vpu_params）里的字段都要扫：子块引用的文件
+    # 同样要落盘，否则是悬空引用。
+    entries = list(node.fields.items())
+    for block_fields in node.nested.values():
+        entries += list(block_fields.items())
+
+    for key, value in entries:
+        if not isinstance(value, str) or not value.endswith(names.SUFFIX):
+            continue
+        # phase 族与 DQ 的 output_sf 已在上面按四相公式写过，跳过避免重复
+        # （重复写不会出错，但会把 total_bytes 算重）。Softmax 的相位族
+        # 同理在上面写过，但它的 `output_sf` 不是 phase 推出来的——GML
+        # 节点上是与其它算子一样的通用字段，仍要走下面的通用路径写，
+        # 不能跟 DQ 一起跳过（跳过会让这个引用悬空）。
+        if spec is not None and ("_phase_" in key or key == "output_sf"):
+            continue
+        if (node.fields.get("op_type") == "Softmax"
+                and "_phase_" in key):
+            continue
+        slot = _slot_of(key)
+        # RMSNorm 系列的 sf 是 fp32（实测唯一的 dtype 例外），其余 fp16。
+        scale_dtype = (
+            np.float32
+            if node.fields.get("input_sf_dtype") == "float32"
+            else np.float16)
+
+        if key == "activation_lut_file":
+            write_fused_silu_lut(files, node.node_id)
+        elif "kantor" in key.lower() and "_phase_" not in key:
+            # Gemm v_proj / mlp_mul 的 Kantor 系数族。
+            _rt_kantor(files, key, value, node,
+                       by_id=by_id, consumers_of=consumers_of, scales=scales)
+        elif key == "RMSNorm_Add_Const":
+            # eps 取自图里读出的真实值，不假设 config.json。
+            write_rms_norm_epsilon(
+                files, node.node_id, _epsilon_of(gm, artifact, node.node_id))
+        elif key == "output_scale_factor_buffer":
+            # vpu_params 里的 output_sf 与顶层 output_sf 字段指向同一个
+            # 文件名（都是 output_sf_<id>.bin），取值走同一处计算，
+            # 不能各写一份——写死 1.0 会在 _output_scale_of 将来对
+            # RMSNorm 给出别的值时静默盖掉计算结果（评审 r4 问题3）。
+            write_output_scale(
+                files, node.node_id, _output_scale_of(node, by_id, scales),
+                dtype=scale_dtype)
+        elif _is_rope_file(key):
+            # **必须排在通用 Scaling_buffer_file 分支之前**：
+            # RoPE 子块的键名也以 Scaling_buffer_file 开头
+            # （`Scaling_buffer_file_1_Llama2Activation_Add_Cos`），
+            # 排在后面会被通用分支截住，写成 `Bias_buffer_file_1_<id>.bin`
+            # 之类——一边悬空一边多余。
+            write_rope_buffer(files, key, value, rope_elements)
+        elif key.startswith("Scaling_buffer_file"):
+            _rt_scaling(files, node, key, value, slot,
+                        by_id=by_id, gm=gm, artifact=artifact, scales=scales)
+        elif key.startswith(("Bias_buffer_file", "Scaling_PS_buffer_file")):
+            continue  # 与 Scaling_buffer_file 同一次写出（三族一起）
+        elif (key in ("output_sf", "output_zp")
+              and re.match(r"input_(\d+_)?(sf|zp)_", value)):
+            # 输出定标引用消费者的 input_sf/zp 文件（厂商口径：入口缓冲、直连出口的
+            # 布局算子），文件属于消费者，由消费者写一次。
+            continue
+        elif key.startswith("updates_") and not key.endswith("_dtype"):
+            _rt_updates_scale(files, key, value, node,
+                              by_id=by_id, scales=scales)
+        elif "_zp" in key and not key.endswith("_dtype"):
+            # 对称量化：4 字节 int32 的 0，但文件必须存在。
+            write_zero_point(files, value)
+        elif key == "output_sf":
+            # 输出的 requant scale 按**本节点**编号，不是消费者
+            # —— 走 write_output_scale。落到下面那个 input_sf 分支会
+            # 写成 input_sf_<id>.bin，两边都错（一个悬空、一个多余）。
+            write_output_scale(
+                files, node.node_id, _output_scale_of(node, by_id, scales),
+                dtype=scale_dtype)
+        elif (key.startswith("input_")
+              and value.startswith(("output_buffer", "weight_buffer"))):
+            # 这一路**引用生产者的文件**（上游是 phase 型 DQ）：
+            # DQ 自命名 output_buffer_<self>，它 phase1 的输出就是
+            # 这条边的 scale。文件由那个 DQ 自己写过了，消费者只是
+            # 引用，不能按消费者编号再写一份 —— 否则既悬空
+            # （GML 引用的名字没落盘）又多余（写的名字没人引用）。
+            continue
+        elif ("_sf" in key and not key.endswith("_dtype")
+              and not key.startswith("weight")):
+            # 判据与坑的说明见 _rt_input_sf。
+            _rt_input_sf(files, node, slot,
+                         by_id=by_id, scales=scales, dtype=scale_dtype)
+        elif key.startswith("input_buffer"):
+            # 跨节点引用与兜底取舍的说明见 _rt_input_buffer。
+            _rt_input_buffer(files, node, key, value, slot,
+                             sources=sources, gm=gm, by_id=by_id,
+                             elements_between=elements_between,
+                             slots=slots, rewrite=rewrite)
+        elif key == "output_buffer" and value.startswith("weight_buffer"):
+            # 权重通路的输出缓冲，见 _rt_weight_output_buffer。
+            _rt_weight_output_buffer(files, node, value,
+                                     artifact=artifact,
+                                     elements_between=elements_between,
+                                     slots=slots, rewrite=rewrite)
+        elif key in ("weight_buffer", "weight_sf"):
+            # 两字段共用一次量化与跳过规则的说明见 _rt_weights。
+            _rt_weights(files, node,
+                        gm=gm, artifact=artifact,
+                        elements_between=elements_between,
+                        slots=slots, rewrite=rewrite,
+                        by_id=by_id, scales=scales)
+        elif value == names.phase_output_buffer_self(node.node_id):
+            # 判据是「名字里的尾号是不是自己」的说明见 _rt_phase_output。
+            _rt_phase_output(files, node, spec, phases)
+        elif key == "output_buffer":
+            # 输出缓冲区按消费者命名，所以它是下游节点的输入缓冲——
+            # 会在那个节点自己的 input_buffer 里写到，这里跳过避免重复。
+            continue
+
+
+def _rt_dq_phases(files, node, spec, phases, *, slots, rewrite, verbose) -> None:
+    """DQ 四相族：phase 1-4 与输出 requant scale 一次写全。"""
+    from gml_bridge.runtime_files import write_dq_phases, write_output_scale
+
+    if verbose:
+        print(f"[DQ] 节点 {node.node_id}: {phases!r}")
+    # RoPE 折叠的 DQ 逐组发 FPSU 三族，普通 DQ 发标量（参考实测）。
+    write_dq_phases(
+        files, node.node_id, phases,
+        per_group_fpsu=node.fields.get("op_type")
+        == "Llama2ActivationDQ",
+        fpsu_groups=spec.groups // slots.tokens if rewrite else None)
+    # 输出 requant scale 逐字节等于 phase1（下游走跨节点引用时读它），
+    # 所以直接取那一相，不另写一份。
+    write_output_scale(files, node.node_id, phases.output_scale)
+
+
+def _rt_softmax_phases(files, node, *, slots, rewrite, sources,
+                       elements_between) -> None:
+    """Softmax 五相族：本节点自命名的 phase 族一次写全。
+
+    输入与 DQ 同取标定激活，**不喂零张量**：零输入会让 phase0（落 -max）
+    变 -0.0、phase1 全 1.0、phase2 = 组长，那是「没算」而不是算出来的。
+    """
+    from gml_bridge import calib_data
+    from gml_bridge.phase_data import softmax
+    from gml_bridge.runtime_files import write_softmax_phases
+
+    softmax_numel = slots.seq * slots.tokens if rewrite else elements_between.get(
+        (sources.get(0), node.node_id), 1)
+    # prefill 一张图有 tokens 行，每行 seq 宽，逐行归约（与 rewrite 时的槽位同源）。
+    write_softmax_phases(
+        files, node.node_id,
+        softmax(calib_data.activation_for(softmax_numel).astype(np.float32),
+                row_width=slots.seq if rewrite else None))
+
+
+def _rt_kantor(files, key, value, node, *, by_id, consumers_of, scales) -> None:
+    """Kantor 系数族：scale 2B、bias 4B、Shift 1B。"""
+    if value in files.names_written:
+        return
+    if "Shift" in key or "shift" in key:
+        files._write(
+            value,
+            np.full(1, _kantor_shift_of(key, node), dtype=np.int8))
+    elif "bias" in key.lower():
+        files._write(value, np.zeros(1, dtype=np.float32))
+    else:
+        files._write(
+            value,
+            np.full(1, _kantor_scale_of(key, node, by_id,
+                                        consumers_of, scales),
+                    dtype=np.float16))
+
+
+def _rt_scaling(files, node, key, value, slot, *,
+                by_id, gm, artifact, scales) -> None:
+    """Scaling_buffer_file 族：attention scale 与定点 FPSU 编码。
+
+    matmul1 的定标是 1/√head_dim（attention scale 折在这里，漏掉数值全错）；
+    其余算子 1.0。KV_Cache_DMA 是 (scale 2.0, post_shift 14) 这一对固定值
+    （评审 r7 问题 5）。
+    """
+    from gml_bridge.runtime_files import write_fixed_point_scaling, write_scaling
+
+    scaling = node.fields.get(_ATTENTION_SCALE_FIELD)
+    mode = node.fields.get(
+        "fpsu_mode" if slot is None else f"fpsu_mode_{slot}")
+    if mode in _FIXED_POINT_FPSU_MODES:
+        # 定点 FPSU：缩放因子编成 int16 mul + 右移（KV DMA 进出同 scale 得 16384/14）。
+        write_fixed_point_scaling(
+            files, node.node_id,
+            _fixed_point_factor(node, by_id, gm, artifact, scales, mode),
+            slot=slot)
+        return
+    if scaling is not None:
+        scale_val = float(scaling)
+    else:
+        multiplier = int(node.fields.get("weight_sf_multiplier") or 1)
+        scale_val = 1.0 / multiplier
+    write_scaling(files, node.node_id, scale_val, slot=slot)
+
+
+def _rt_input_sf(files, node, slot, *, by_id, scales, dtype) -> None:
+    """input_sf 激活定标族：KV 平面取 cache scale，其余按节点编号。
+
+    KV 那一路的 `input_sf` 取那块 cache 的 scale，不写死 1.0：它读的是
+    int8 的 cache 平面，1.0 等于宣称「没量化」。判据按 K/V 角色，不按
+    dtype——其余 int8 输入的 sf 是引用上游 DQ 的 phase1 文件，不走这里
+    （评审 r2 问题 1）。
+    """
+    from gml_bridge.runtime_files import write_activation_scale
+
+    write_activation_scale(
+        files, node.node_id,
+        _input_scale_of(node, by_id, slot, scales),
+        slot, dtype=dtype)
+
+
+def _rt_updates_scale(files, key, value, node, *, by_id, scales) -> None:
+    """updates 量化参数族：sf 与本节点 output_sf 同一常量，zp 为 int32 零。"""
+    from gml_bridge.runtime_files import write_named_buffer, write_zero_point
+
+    if key.endswith("_zp"):
+        write_zero_point(files, value)
+    else:
+        write_named_buffer(
+            files, value, 1, dtype=np.float16,
+            content=np.full(
+                1, _output_scale_of(node, by_id, scales), dtype=np.float16))
+
+
+def _rt_input_buffer(files, node, key, value, slot, *,
+                     sources, gm, by_id, elements_between,
+                     slots, rewrite) -> None:
+    """输入数据缓冲族：KV 三槽按编译期槽位，入口缓冲取标定常数。"""
+    from gml_bridge.runtime_files import write_data_buffer
+
+    source = sources.get(slot if slot is not None else 0)
+    count = elements_between.get((source, node.node_id), 1)
+    op = node.fields.get("op_type")
+    # KV 三槽按编译期槽位，不按导出图边宽。
+    if op == "KV_Cache_DMA" and rewrite:
+        if slot == 0:
+            count = slots.kv_cache_elems
+        elif slot == 1:
+            count = slots.kv_index_elems
+        elif slot == 2:
+            count = slots.kv_new_elems
+    elif op == "Mask" and slot == 1 and rewrite:
+        count = slots.seq * slots.tokens
+    declared = node.fields.get(
+        f"{key}_dtype" if slot is None
+        else f"input_buffer_{slot}_dtype",
+        node.fields.get("input_buffer_dtype"))
+    dtype = np.int8
+    if declared == "float16":
+        dtype = np.float16
+    elif declared == "int16":
+        dtype = np.int16
+    const = node.fields.get("pim_rope_const")
+    if const is not None and slot in (1, 2) and gm is not None:
+        # prefill 的 cos/sin 是编译期常量：直接落图里的表，Registry 会嵌进去。
+        table = _attr_tensor(gm, const[slot - 1]).detach().float().clone()
+        if slot == 1 and const[2] == "standard":
+            # 硬件 sin 槽是后半维取反的编码（与 decode 时 runner 传入的一致）；
+            # 导出把 sin×符号折成了 HF 的 sin，这里还原。
+            table[..., table.shape[-1] // 2:] *= -1
+        files._write(value, table.numpy().astype(np.float16).ravel())
+    elif value == names.data_buffer(node.node_id, slot):
+        # 这条边的上游是图入口缓冲时，内容取那个入口自己的标定
+        # 常数（cos / sin / mask / kv_position 各一份），不是
+        # hidden state 平铺（评审 r7 问题 1）。
+        producer = by_id.get(source)
+        write_data_buffer(
+            files, node.node_id, count, slot, dtype=dtype,
+            calib_role=producer.fields.get("pim_calib_role")
+            if producer else None)
+    # 否则是跨节点引用（本节点复用另一个节点的 input_buffer，
+    # 如 RoPE 的 Q/K 两路共享同一份 cos/sin 乘积）：那个名字属于
+    # 它真正的生产者，会在处理那个节点时按上面的分支写出。这里
+    # 不再兜底补零——补零会先写一份错误内容，等生产者后写时才
+    # 覆盖，同一个文件名在一次导出里被写两种内容，谁生效取决于
+    # 节点遍历顺序（评审 r4 问题4）。真的没有生产者时，
+    # `verify_against_graph` 会以"GML 引用了但没写盘"报出来，
+    # 比静默产零更早暴露问题。
+
+
+def _rt_weight_output_buffer(files, node, value, *, artifact,
+                             elements_between, slots, rewrite) -> None:
+    """权重通路的输出缓冲：按 `weight_buffer_<消费者>` 命名落盘。"""
+    from gml_bridge.runtime_files import placeholder_weight, write_named_buffer
+
+    consumer = _consumer_of(artifact, value)
+    count = elements_between.get(
+        (node.node_id, consumer), 1) if consumer else 1
+    if rewrite:
+        count = slots.bmm_weight_elems
+    # KV cache 平面走权重通路，内容同样不能是全零——见 placeholder_weight 的说明。
+    write_named_buffer(files, value, count,
+                       content=placeholder_weight(node.node_id,
+                                                  count))
+
+
+def _rt_weights(files, node, *, gm, artifact, elements_between,
+                slots, rewrite, by_id, scales) -> None:
+    """权重族：weight_buffer/weight_sf 共用一次量化，靠 names_written 去重。
+
+    MatMul：`weight_buffer` 往往已经被上游（Split / KV_Cache_DMA）按权重
+    通路写过，但 `weight_sf` 仍要另写——跳过整支会让 64 个 weight_sf
+    悬空（评审 3 §2.1）。
+    """
+    from gml_bridge.runtime_files import (
+        placeholder_weight,
+        write_named_buffer,
+        write_per_tensor_weight,
+        write_weight,
+    )
+    from quant.weights import quantize_weight, quantize_weight_int8
+
+    already = names.weight_buffer(node.node_id) in files.names_written
+    tensor = _weight_tensor(gm, artifact, node.node_id)
+    if tensor is None:
+        if (node.fields.get("op_type") == "MatMul"
+                and node.fields.get("MatMul_input_as_weight")):
+            if not already:
+                count = _matmul_weight_elements(
+                    node, elements_between, slots, rewrite=rewrite)
+                write_named_buffer(
+                    files, names.weight_buffer(node.node_id),
+                    count, dtype=np.int8,
+                    content=placeholder_weight(node.node_id, count))
+            if names.weight_scale(node.node_id) not in files.names_written:
+                # 权重通路读的是 int8 KV cache 切片，scale 即那块 cache 的 scale。
+                role = _kv_role_of(
+                    by_id.get(node.fields.get("input1_node_id")), by_id)
+                files._write(
+                    names.weight_scale(node.node_id),
+                    np.array([1.0 if role is None else
+                              _kv_scale(scales, is_key=role)],
+                             dtype=np.float16))
+        return
+    if already:
+        return
+
+    if node.fields.get("weight_sf_dtype") == "float32":
+        # RMSNorm 的缩放张量是**一维 per-tensor int8**，不是 int4
+        # per-group：实测 weight_buffer_25 是 4096 个 int8、
+        # weight_sf_25 是单个 **fp32**（= 1/127）。
+        # 走 int4 per-group 会因 4096 % 128 的分组语义完全错位。
+        write_per_tensor_weight(files, node.node_id, tensor)
+    elif node.fields.get("weight_buffer_dtype") == "int8":
+        # 静态量化矩阵乘（输出头）：int8 per-tensor。
+        write_weight(files, node.node_id, quantize_weight_int8(tensor),
+                     shape=tensor.shape)
+    else:
+        quantized = quantize_weight(
+            tensor, guard_subnormal=bool(
+                node.fields.get("use_dynamic_quantization")))
+        declared = int(node.fields.get("weight_sf_multiplier") or 1)
+        if quantized.multiplier != declared:
+            raise ValueError(
+                f"节点 {node.node_id} 声明的 weight_sf_multiplier {declared} "
+                f"与量化得出的 {quantized.multiplier} 不一致")
+        write_weight(files, node.node_id, quantized, shape=tensor.shape)
+
+
+def _rt_phase_output(files, node, spec, phases) -> None:
+    """phase 型节点自命名输出缓冲：装本节点完整输出，内容取 phase3。
+
+    参考产物上它与 `output_buffer_phase_3_<id>.bin` 逐字节相同。判据是
+    「名字里的尾号是不是自己」：布局算子把上游 DQ 的定点数据传下去时，
+    它的 output_buffer 也叫 `output_buffer_<那个 DQ>`，那是引用、由 DQ
+    自己写盘（评审 r8 问题 1）。
+    """
+    from gml_bridge.runtime_files import write_phase_output_buffer
+
+    assert spec is not None, (
+        f"节点 {node.node_id} 自命名 output_buffer 但没有 dq_spec")
+    write_phase_output_buffer(
+        files, node.node_id, spec.numel, phases.phase3)
 
 
 def fill_weight_hashes(artifact: GmlArtifact, files: "WrittenFiles") -> None:

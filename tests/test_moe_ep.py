@@ -69,7 +69,7 @@ def test_ep_weight_specs_and_host_aggregation(ep_model_dir) -> None:
     # 层 0 在段 0（dpu 0,1）：专家 e → dpu[e % 2]，单 DPU 整块。
     for expert, dpu in ((0, 0), (1, 1), (2, 0), (3, 1)):
         spec = spec_of(f"layers.0.mlp.experts.{expert}.gate_proj.weight")
-        assert spec.placement.kind == "Replicate", expert
+        assert spec.placement.kind == "replicate", expert
         assert set(spec.shard_map) == {dpu}, f"expert{expert}: {set(spec.shard_map)}"
     # 层 2 在段 1（dpu 2,3）：4 层 ÷ 2 段，层 0-1 在段 0、层 2-3 在段 1。
     spec = spec_of("layers.2.mlp.experts.0.gate_proj.weight")

@@ -26,7 +26,7 @@ class StepStats:
     attn_hit: int = 0            # 融合 paged_attn 的累计调用次数
     attn_fallback: int = 0       # 退回主机两遍路径的累计次数
 
-    def record(self, scheduled: dict[str, int], *, width: int, slots) -> None:
+    def record(self, scheduled: dict[str, int], *, width: int, requests) -> None:
         """记一步：请求数、token 数、选中窗口、wave 个数、块占用与路由累计值。"""
         count = len(scheduled)
         self.steps += 1
@@ -39,7 +39,7 @@ class StepStats:
             self.width_steps[width] = self.width_steps.get(width, 0) + 1
             self.waves += -(-count // width)
             self.widest_wave = max(self.widest_wave, width)
-        self.pool_used = len({block for slot in slots for block in slot.blocks.slots})
+        self.pool_used = len({block for req in requests for block in req.blocks.block_ids})
         routes = route_counts()
         self.attn_hit = routes.get(("paged_attn", "hit"), 0)
         self.attn_fallback = routes.get(("paged_attn", "fallback"), 0)

@@ -1,6 +1,5 @@
 """运行期窗口物化：按窗口号从窗口 0 模板现算其余窗口的计划。
 
-静态路径仍在编译期物化全部窗口（`runtime/binding.py::bind_plan`）；动态路径
 编译期只留窗口 0 模板和符号化访问表（`RegionRef`），运行期由 `materialize`
 按 `{"W": 窗口号}` 解析出具体地址——窗口数不再锁死在编译产物里。平移语义与
 `bind_plan` 逐字节一致，`tests/test_runtime_materialize.py` 有等价锚点。

@@ -501,12 +501,6 @@ def _decode_dims(dims: str, export_seq: int | None,
     return "x".join(str(p) for p in parts)
 
 
-def _rewrite_seq_axis(dims: str, export_seq: int | None,
-                      slots: CompileSlots) -> str:
-    """兼容旧名字：decode 参考把 token 轴写成 1，不是 `slots.seq`。"""
-    return _decode_dims(dims, export_seq, slots)
-
-
 # 动态量化算子：输入 fp16、输出定点，四种量化参数由它们自己算。
 #   DynamicScaling 36 个（attn 分数 32 + hidden/MLP）+ Q 路 RoPE 那一个。
 _DQ_OPS = frozenset({"DynamicScaling", "Llama2ActivationDQ"})
@@ -974,74 +968,9 @@ def _assert_no_standalone_activation(gm: GraphModule) -> None:
             f"{standalone}。请先跑 gml_bridge.export.fuse_for_gml")
 
 
-def convert(
-    gm: GraphModule, *, version: str = GML_VERSION, phase_source=None,
-    decode_block_only: bool = False,
-    slots: CompileSlots | None = None,
-    placed_elem_bytes=None,
-) -> tuple[list[Node], list[Edge], dict[int, str], dict[int, object]]:
-    """把融合后的图转成 GML 节点与边。
-
-    要求 `gm` 已经跑过 `graph.fuse.fuse_graph`：图里若还有独立激活节点，
-    GML 无法表达，这里会直接抛。
-
-    `phase_source` 是 `opcompiler_bridge.phase_source.PhaseSource`：**相位数的
-    真源**。给了它，每个多相算子发几套 `*_phase_N` 字段就由算子编译器
-    （FlagTree 的 `-pim-expand-phases`）决定；没给则退回
-    `contracts.gml_quant.PHASE_COUNTS` 静态表。
-
-    两条路径当前产出**相同**的 GML，因为算子编译器算出的相位数与静态表一致
-    ——这正是 `phase_source.cross_check()` 在保证的。但依赖是真的：pass 若改了
-    相位结构，GML 的字段套数会跟着变。
-
-    `slots` 是编译期槽位。边的 dims、KV cache 边界节点按它写，不按导出图的
-    seq_len（prepare_out 的尺寸真源，见 contracts.compile_slots）。
-    """
-    slots = slots or DEFAULT_SLOTS
-    _assert_no_standalone_activation(gm)
-    rewrite_dims = any(
-        4096 in tuple(int(x) for x in getattr(n.meta.get("val"), "shape", ()) or ())
-        for n in gm.graph.nodes)
-    export_seq = _export_seq_len(gm)
-    emittable = {node for node in gm.graph.nodes if _is_emittable(node)}
-    if decode_block_only:
-        # decode 块以隐藏态为图入口、词嵌入在块外，那条导出不发 `Gather`
-        # ——参考产物里没有这个节点。**必须在这里裁**，不能留到收尾：
-        # 节点编号按 `len(ordered)` 逆拓扑算，少一个节点全图编号都会平移。
-        emittable = {
-            node for node in emittable
-            if node.target is not torch.ops.aten.embedding.default}
-    if not emittable:
-        raise ValueError("图里没有可映射到 GML 的算子")
-
-    # 版本号定版一次：接了算子编译器就以 IR 的模块属性为真源。
-    rtl_version = _resolve_rtl_version(
-        getattr(phase_source, "rtl_version", None))
-
-    def phase_count(op_type: str, label: str) -> int:
-        """这个算子发几套 `*_phase_N` 字段。
-
-        真源是算子编译器；没接上时退回静态表。两者不一致会在
-        `phase_source.cross_check()` 里被拦下，所以这里直接用。
-        """
-        return _phase_count_for(phase_source, op_type, label)
-
-    # 逆拓扑编号：id 越小越靠输出，参考产物的算子区就是这个方向（实测它 331
-    # 条边里 190 条 source > target）。这里发的 id 只是中间值，收尾由
-    # `_renumber_from_one` 压到 1..N，所以不要按具体编号去产物里找节点。
-    ordered = [node for node in gm.graph.nodes if node in emittable]
-    node_ids = {node: len(ordered) - index + 2
-                for index, node in enumerate(ordered)}
-
-    consumers: dict[FxNode, list[FxNode]] = {node: [] for node in ordered}
-    for node in ordered:
-        for source in _tensor_inputs(node, emittable):
-            consumers[source].append(node)
-
-    # RoPE 与它前面那个转置**可交换**：旋转只作用在末维（head_dim），把
-    # heads 轴与 seq 轴对调的转置移到 RoPE 前面还是后面都是同一个数。
-    # 参考产物把转置放在 RoPE **之后**（RoPE 直接吃主算子的输出），所以这里
-    # 把两者的入边、出边对调，节点本身与编号都不动。
+def _rope_transpose_pairs(ordered: list[FxNode], emittable: set[FxNode],
+                          ) -> tuple[dict[FxNode, FxNode], dict[FxNode, FxNode]]:
+    """找 RoPE 与它前面那个转置的对：两者可交换（旋转只作用末维）。"""
     rope_transpose_of: dict[FxNode, FxNode] = {}
     transpose_rope_of: dict[FxNode, FxNode] = {}
     for node in ordered:
@@ -1057,10 +986,20 @@ def convert(
             continue
         rope_transpose_of[node] = source
         transpose_rope_of[source] = node
+    return rope_transpose_of, transpose_rope_of
 
-    # 发射口径的入边与出边表：先把 RoPE 与转置对调，再逐处引用。
-    # 入边：RoPE 吃转置的输入，转置吃 RoPE。
-    # 出边：转置原来的上游改由 RoPE 承接，RoPE 原来的消费者改由转置承接。
+
+def _swap_rope_emit_edges(ordered: list[FxNode],
+                          consumers: dict[FxNode, list[FxNode]],
+                          rope_transpose_of: dict[FxNode, FxNode],
+                          emittable: set[FxNode],
+                          ) -> tuple[dict[FxNode, list[FxNode]],
+                                     dict[FxNode, list[FxNode]]]:
+    """RoPE 与转置可交换：入边、出边对调，节点本身与编号都不动。
+
+    参考产物把转置放在 RoPE **之后**（RoPE 直接吃主算子的输出），所以发射
+    口径按参考来：RoPE 吃转置的输入，转置吃 RoPE。
+    """
     emitted_in: dict[FxNode, list[FxNode]] = {node: None for node in ordered}
     for node in ordered:
         emitted_in[node] = _tensor_inputs(node, emittable)
@@ -1084,52 +1023,15 @@ def convert(
             ]
         emitted_out[rope_node] = [trans_node]
         emitted_out[trans_node] = list(consumers[rope_node])
+    return emitted_in, emitted_out
 
-    gml_nodes: list[Node] = []
-    edges: list[Edge] = []
-    # K 路 RoPE 那个节点也要走 DQ 的写盘路径。收在这里而不是写回
-    # `node.meta`，序列化才是纯函数（见下面赋值处的说明）。
-    extra_dq_specs: dict[int, object] = {}
-    # node_id -> FX 参数名。写盘阶段按它从图里取 f32 权重去量化。
-    weight_params: dict[int, str] = {}
 
-    # 图的入口与出口要有缓冲区节点：两份参考产物都是这样（ResNet50 两个，
-    # llama2 的 decode block 十个），而且算子节点悬空会被结构校验判为违规。
-    # 入口是没有可映射上游的算子，出口是没有可映射下游的算子。
-    entry_targets = [node for node in ordered
-                     if not _tensor_inputs(node, emittable)]
-    # 作为图输出的 K/V 另建 key/value_cache_out，不进通用出口。
-    graph_kv = {n for n, _ in _graph_kv_outputs(gm, emittable)}
-    exit_sources = [node for node in ordered
-                    if not consumers[node] and node not in graph_kv]
-
-    # 残差旁路：第一条残差 add 的一路往上追到 embedding 就断了。参考把
-    # 这一路接到图入口缓冲（node 1 同时喂 RMSNorm 与第一条残差）。
-    # 入口缓冲的 output_buffer 仍按第一个消费者（RMSNorm）命名；残差自己
-    # 声明 input_buffer_0，规则 2 只要求生产者的名字被某个读者读到。
-    entry_bypass: dict[FxNode, int] = {}
-    for node in ordered:
-        if _op_type_of(node) != "EltwiseAdd":
-            continue
-        if _tensor_inputs(node, emittable):
-            # 只有一路可映射上游 → 另一路是 embedding 旁路。
-            if len(_tensor_inputs(node, emittable)) == 1:
-                entry_bypass[node] = 0
-            break
-    boundary_base = len(ordered) + 3
-    entry_ids = {node: boundary_base + index
-                 for index, node in enumerate(entry_targets)}
-    exit_ids = {node: boundary_base + len(entry_targets) + index
-                for index, node in enumerate(exit_sources)}
-
-    # 旁路挂到**第一个**入口缓冲上（参考的 node 1 就是那个）。
-    first_entry_id = min(entry_ids.values()) if entry_ids else None
-    for node in list(entry_bypass):
-        if first_entry_id is None:
-            entry_bypass.pop(node)
-        else:
-            entry_bypass[node] = first_entry_id
-
+def _emit_entry_buffers(gml_nodes: list[Node], edges: list[Edge],
+                        entry_ids: dict[FxNode, int],
+                        entry_bypass: dict[FxNode, int], first_entry_id,
+                        node_ids: dict[FxNode, int], slots, rewrite_dims: bool,
+                        export_seq: int) -> None:
+    """发射图入口缓冲节点，并连到各入口算子（含残差旁路的边）。"""
     for node, buffer_id in entry_ids.items():
         readers = [node_ids[node]]
         # 这个入口同时喂残差旁路时，多记一个消费者。
@@ -1166,6 +1068,10 @@ def convert(
                                   _boundary_dims(bypass_node, slots,
                                                  rewrite_dims, export_seq)))
 
+
+def _emit_exit_buffers(gml_nodes: list[Node], exit_ids: dict[FxNode, int],
+                       node_ids: dict[FxNode, int]) -> None:
+    """发射图出口缓冲节点（算子的输出落地处）。"""
     for node, buffer_id in exit_ids.items():
         gml_nodes.append(Node(buffer_id, {
             "label": f"out_{node.name}", "name": f"out_{node.name}",
@@ -1177,13 +1083,18 @@ def convert(
             "input_count": 1,
         }))
 
-    # RoPE 的 cos / sin 表：参考把它们建成 `is_buffer` 边界节点，并连边进
-    # **两条** RoPE（Q 与 K 共用同一份表）。我方原先把表折进节点字段，于是
-    # RoPE 的 `input_count` 记 1 而参考记 3，下游 DQ 的
-    # `Residual input buffer 0/1/2` 也就无从生成。
-    #
-    # 表本身是编译期常量（`get_attr` 或广播产出），不在 `emittable` 里，所以
-    # 这里单独建节点，不影响算子节点的逆拓扑编号。
+
+def _emit_rope_tables(gml_nodes: list[Node], edges: list[Edge],
+                      ordered: list[FxNode], boundary_base: int,
+                      entry_targets: list[FxNode], exit_sources: list[FxNode],
+                      node_ids: dict[FxNode, int], slots, rewrite_dims: bool,
+                      export_seq: int,
+                      ) -> tuple[dict[FxNode, int], dict[FxNode, str]]:
+    """发射 RoPE 的 cos/sin 常量表边界节点，返回表 id 与共享文件名两表。
+
+    表本身是编译期常量（`get_attr` 或广播产出），不在 `emittable` 里，所以
+    单独建节点，不影响算子节点的逆拓扑编号。
+    """
     rope_nodes = [n for n in ordered if ROPE_META_KEY in n.meta]
     rope_tables: dict[FxNode, int] = {}
     # tensor -> 表节点最终声明的共享文件名（K 路锚点）。下面每个 RoPE
@@ -1246,25 +1157,22 @@ def convert(
                 edges.append(Edge(buffer_id, node_ids[reader],
                                   _boundary_dims(tensor, slots,
                                                  rewrite_dims, export_seq)))
+    return rope_tables, rope_table_names
 
-    # Mask 的第二路输入（causal mask）：图里是一个 `placeholder`
-    # （`runtime/compile.py::PositionalLlama.forward` 的第二个入参），经过一个
-    # `alias`（fx 的恒等操作）喂给全部 32 个 Mask 节点，共享同一份 placeholder。
-    # `_is_emittable`/`_tensor_inputs` 只认 `call_function`，两者都不满足，
-    # 这条边原来直接被丢弃——Mask 的 `input_count` 因此少算 1，被误判成单槎
-    # 算子，图里也再没有节点声明这个 buffer，写盘阶段自然不会落它（实测参考
-    # 产物 32 个头的 `Datain file 1` 都真实存在于 parser_output，不是虚引用）。
-    #
-    # 处理方式与 RoPE cos/sin 表同构：单独建一个 `is_buffer` 边界节点，不进
-    # `_tensor_inputs` 的返回值，不影响算子节点的逆拓扑编号。实测参考产物
-    # 32 个头的 `Datain file 1` 全部指向同一个文件名，所以只建**一个**边界
-    # 节点，全部 Mask 节点共享（同 RoPE 表「一份表喂两条 RoPE」的处理）。
-    #
-    # `mask_boundary_of` 只登记**真的**接上这条边的 Mask 节点（找不到
-    # placeholder 的退化场景——比如 seq_len==1 没有 causal mask——不登记，
-    # 那些节点仍走原来的单槎路径），下面两处都要查它而不是笼统按 op_type 判：
-    # `_data_slot_count` 收不到"这个具体节点是否有边界边"这个信息，只能在
-    # 这里、在消费者具体节点上做判断。
+
+def _emit_mask_boundary(gml_nodes: list[Node], edges: list[Edge],
+                        ordered: list[FxNode], boundary_base: int,
+                        entry_targets: list[FxNode], exit_sources: list[FxNode],
+                        rope_tables: dict[FxNode, int],
+                        node_ids: dict[FxNode, int], slots, rewrite_dims: bool,
+                        export_seq: int,
+                        ) -> tuple[dict[FxNode, int], str | None]:
+    """发射 causal mask 的共享边界缓冲节点，返回登记表与共享文件名。
+
+    `mask_boundary_of` 只登记**真的**接上这条边的 Mask 节点（找不到
+    placeholder 的退化场景——比如 seq_len==1 没有 causal mask——不登记），
+    消费者侧要查它而不是笼统按 op_type 判。
+    """
     mask_nodes = [n for n in ordered
                  if n.meta.get(HEAD_ROLE_META_KEY) == ROLE_MASK]
     mask_boundary_of: dict[FxNode, int] = {}
@@ -1309,12 +1217,22 @@ def convert(
             for reader in connected:
                 edges.append(Edge(mask_buffer_id, node_ids[reader], mask_dims))
                 mask_boundary_of[reader] = mask_buffer_id
+    return mask_boundary_of, mask_buffer_name
 
-    # KV cache 初始平面 + 位置下标：参考 3 个 is_buffer（K 4MB、V 4MB、
-    # 位置 int16 共享一份）。图是 use_cache=False 导出的，这两个输入不在
-    # FX 里，必须按编译期槽位单独建（评审 4 §2.3）。
+
+def _emit_kv_cache_inputs(gml_nodes: list[Node], edges: list[Edge],
+                          kv_nodes: list[FxNode], boundary_base: int,
+                          entry_targets: list[FxNode],
+                          exit_sources: list[FxNode],
+                          rope_tables: dict[FxNode, int],
+                          mask_buffer_name: str | None,
+                          node_ids: dict[FxNode, int], slots,
+                          rewrite_dims: bool) -> dict[FxNode, tuple[int, int]]:
+    """发射 KV cache 初始平面与位置下标的边界节点，返回 (cache_id, pos_id) 表。
+
+    图是 use_cache=False 导出的，这两个输入不在 FX 里，按编译期槽位单独建。
+    """
     kv_cache_of: dict[FxNode, tuple[int, int]] = {}
-    kv_nodes = [n for n in ordered if KV_DMA_META_KEY in n.meta]
     if kv_nodes:
         kv_base = (boundary_base + len(entry_targets) + len(exit_sources)
                    + len(rope_tables) + (1 if mask_buffer_name else 0))
@@ -1357,9 +1275,22 @@ def convert(
                           if rewrite_dims else "1x1x1x1")
             edges.append(Edge(cache_id, reader_id, cache_dims))
             kv_cache_of[dma] = (cache_id, pos_id)
+    return kv_cache_of
 
-    # KV 写回出口：参考 key_cache_out / value_cache_out 两个 is_buffer。
-    # 有 DMA 时由 DMA 写出；没有 DMA 时，作为图输出的注意力 K/V 就是写回源。
+
+def _emit_kv_cache_out(gml_nodes: list[Node], edges: list[Edge],
+                       kv_nodes: list[FxNode], gm: GraphModule,
+                       emittable: set[FxNode], boundary_base: int,
+                       entry_targets: list[FxNode],
+                       exit_sources: list[FxNode],
+                       rope_tables: dict[FxNode, int],
+                       mask_buffer_name: str | None,
+                       node_ids: dict[FxNode, int], slots, rewrite_dims: bool,
+                       ) -> dict[FxNode, int]:
+    """发射 KV 写回出口缓冲，返回 写回源节点 -> 出口缓冲 id 的表。
+
+    有 DMA 时由 DMA 写出；没有 DMA 时，作为图输出的注意力 K/V 就是写回源。
+    """
     kv_out_of: dict[FxNode, int] = {}
     kv_writers: list[tuple[FxNode, bool]] = [
         (n, n.meta[KV_DMA_META_KEY].is_key) for n in kv_nodes]
@@ -1392,6 +1323,997 @@ def convert(
             cache_dims = (f"1x{slots.heads}x{slots.seq}x{slots.head_dim}"
                           if rewrite_dims else "1x1x1x1")
             edges.append(Edge(dma_id, out_id, cache_dims))
+    return kv_out_of
+
+
+def _emit_role_fields(fields: dict[str, object], node: FxNode, node_id: int,
+                      role, phase_source) -> None:
+    """按角色发 attention MatMul / Mask / Softmax 的硬件配置与相位字段。"""
+    # 两个 attention matmul 的硬件配置不同，实测 32/32 各自一致：
+    #   matmul1 (QKᵀ) 吃 K 的转置 -> weights_transpose，定标 1/√head_dim
+    #   matmul2 (PV)  直接吃 V    -> weight，定标 1.0
+    # 这是**数学决定的**（哪个是 QKᵀ 图编译器完全知道），不是排布优化。
+    if role in (ROLE_MATMUL_QK, ROLE_MATMUL_PV):
+        fields.update(hw_table.top_level_fields(
+            "MatMul", transposed=role == ROLE_MATMUL_QK,
+            spec=ACTIVATION_LAYOUT))
+        head = node.meta.get(HEAD_INDEX_META_KEY)
+        if role == ROLE_MATMUL_QK and head is not None:
+            fields["split_channel_number"] = head
+    elif role == ROLE_MASK:
+        fields.update(hw_table.top_level_fields("Mask"))
+    elif role == ROLE_SOFTMAX:
+        fields.update(hw_table.top_level_fields("Softmax"))
+        # 参考把 Softmax 写成 4 维 `[1,1,1,S]`，归约轴是最后一维。
+        fields["axis"] = 3
+        # Softmax 五相：字段族同 DynamicScaling 的处理（见下面 dq_spec
+        # 分支），只是这里没有 dq_spec 那样的图侧标记——role 本身就是
+        # 判据。写盘侧 `write_softmax_phases`（runtime_files.py）已经
+        # 按同一套 `names.phase_*` 函数把 bin 落盘，这里补上 GML 文本里
+        # 该有的引用字段，否则那些 bin 从 GML 的角度看永远是悬空的
+        # （之前就是这样：write_softmax_phases 写了但 GML 没声明任何
+        # `_phase_` 字段去引用它们，交叉校验判成「写了盘但没引用」）。
+        #
+        # **5 入 + 5 出对称结构**（复核 20260921 纠正：上一版这里写
+        # "phase1 没有 output_buffer_phase_1"，那是只看
+        # `prepare_out/txt_files` 层卡字段推出来的，没有去对参考 GML
+        # 文本本身——实测参考 `relay2gml_graph.gml` 的 node 18 逐相都
+        # 声明了 `input_buffer_phase_N` 与 `output_buffer_phase_N`
+        # （N=0..4），`parser_output` 也确实有全部 10 个文件。字段集合
+        # 必须跟 `write_softmax_phases` 逐一对上，那边现在是每相都写
+        # input + output，这里也每相都声明。LUT 只在 phase1（exp 表
+        # 占位）、phase3（倒数表）写。
+        for phase in range(_phase_count_for(phase_source, "Softmax",
+                                node.name)):
+            fields.update(hw_table.phase_fields(
+                "Softmax", phase, spec=ACTIVATION_LAYOUT))
+            _overlay_phase_source(
+                fields, phase_source, "Softmax", node.name, phase)
+            fields[f"input_buffer_phase_{phase}"] = (
+                names.phase_input_buffer(node_id, phase))
+            fields[f"output_buffer_phase_{phase}"] = (
+                names.phase_output_buffer(node_id, phase))
+            fields[f"Scaling_buffer_phase_{phase}"] = (
+                names.phase_fpsu_scale(node_id, phase))
+            fields[f"Scaling_PS_buffer_phase_{phase}"] = (
+                names.phase_fpsu_post_shift(node_id, phase))
+            fields[f"Bias_buffer_phase_{phase}"] = (
+                names.phase_fpsu_bias(node_id, phase))
+        fields["LUT_phase_1"] = names.phase_lut(node_id, 1)
+        fields["LUT_phase_3"] = names.phase_lut(node_id, 3)
+
+
+def _emit_input_slots(fields: dict[str, object], node: FxNode, node_id: int,
+                      inputs: list[FxNode], op_type: str,
+                      emitted_in: dict[FxNode, list[FxNode]],
+                      node_ids: dict[FxNode, int],
+                      rope_tables: dict[FxNode, int],
+                      rope_table_names: dict[FxNode, str],
+                      mask_boundary_of: dict[FxNode, int],
+                      mask_buffer_name: str | None,
+                      entry_bypass: dict[FxNode, int],
+                      entry_ids: dict[FxNode, int],
+                      decode_block_only: bool) -> list[int]:
+    """发输入缓冲/定标/端口字段，含旁路与 RoPE/Mask 边，返回上游 id 列表。"""
+    # 输入缓冲区按本节点编号——本节点是这些数据的消费者。多输入算子带槽位号。
+    # `residual_input_buffer` 在 GML 里是重复键（每个输入一条），所以用列表：
+    # writer 会把列表展开成多行同名字段。
+    # MatMul 的第二个 operand 走**权重通路**，不占数据输入槽——所以它只有
+    # 一个数据槽，键名不带槽号（实测 64/64 个 MatMul 都是 `input_buffer`）。
+    # 端口 `inputN_node_id` 仍然两个都要，因为边确实是两条。
+    data_slots = _data_slot_count(fields.get("op_type"), len(inputs))
+    multi = data_slots > 1
+    upstream_ids: list[int] = []
+    for slot, source in enumerate(inputs):
+        if slot < data_slots:
+            slot_index = slot if multi else None
+            # 上游是 phase 型节点（DQ）时，缓冲与 scale 都**引用生产者的
+            # 文件**，不由消费者另起名字：DQ 自命名 output_buffer_<self>，
+            # 而它 phase1 的输出就是这一路的 scale（p1 = p0/256）。
+            # 实测 MatMul 16 -> input_buffer "output_buffer_17.bin"、
+            # input_sf "output_buffer_phase_1_17.bin"（17 是上游 DQ）。
+            # zp 例外，始终由消费者命名（input_zp_16.bin）。
+            #
+            # 中间隔着布局算子（Split / Transpose 等）时同样要穿过去找那个
+            # DQ：缓冲装的是**整张**量化张量，定标是它的逐组向量，两者必须
+            # 出自同一个节点。只认直接上游会让边宽（一个 head 的 128 个元素）
+            # 配上整条 32 组 scale，等于宣称 group_size = 4，与上游 DQ 实际
+            # 的 128 相矛盾（评审 r8 问题 1）。
+            origin = _quant_origin_of(source, emitted_in)
+            if origin is not None:
+                buffer_name = names.phase_output_buffer_self(
+                    node_ids[origin])
+                scale_name = names.phase_output_buffer(node_ids[origin], 1)
+            else:
+                buffer_name = names.data_buffer(node_id, slot_index)
+                scale_name = names.scale(node_id, slot_index)
+            fields[f"input_buffer_{slot}" if multi else "input_buffer"] = (
+                buffer_name)
+            if multi and op_type in _NO_TOP_IN_DTYPE:
+                # 这些算子顶层不写 input dtype，改按槽声明。吃 DQ 输出的
+                # 槽稍后会被 `upstream_int8` 的收集结果覆盖成 int8。
+                fields.setdefault(f"input_buffer_{slot}_dtype", "float16")
+            # 纯布局算子（换轴、改形状）不改数值的动态范围，既不带输入
+            # 定标也不带输出定标。Split / Concat 不在其列：参考给它们
+            # 声明了逐槽定标（Split 是那唯一一路），见各自分支。
+            layout = op_type in ("Transpose", "Reshape")
+            if not layout and op_type not in _NO_INPUT_SLOT_SCALE:
+                sf_key = f"input_{slot}_sf" if multi else "input_sf"
+                fields[sf_key] = scale_name
+                fields[f"input_{slot}_zp" if multi else "input_zp"] = (
+                    names.zero_point(node_id, slot_index))
+                # 参考的 EltwiseAdd 逐槽带 `_sf_dtype`（2/2）。decode 块那条
+                # 产物是与参考对齐的冻结基线、本次不改它（带入口旁路的那个
+                # 由旁路分支手写这两份）；全模型这条路的 add 走通用分支，
+                # 按参考补齐。
+                if (op_type not in _NO_INPUT_SF_DTYPE
+                        or (op_type == "EltwiseAdd"
+                            and not decode_block_only)):
+                    fields.setdefault(
+                        f"input_{slot}_sf_dtype" if multi
+                        else "input_sf_dtype", "float16")
+        fields[names.port_node_id_key("input", slot)] = node_ids[source]
+        upstream_ids.append(node_ids[source])
+    if inputs:
+        # 同样分两组写：端口 >= 10 的键名多一个下划线。
+        if upstream_ids[:10]:
+            fields[names.residual_buffer_key("input", 0)] = upstream_ids[:10]
+        if upstream_ids[10:]:
+            fields[names.residual_buffer_key("input", 10)] = upstream_ids[10:]
+
+        # MatMul 的第二个 operand 走**权重通路**、不占输入槽，所以
+        # `input_count` 比实际入边少记 1（实测参考产物 64 个 MatMul 全如此，
+        # 且 Σ input_count + MatMul 数 == 边数 这条恒等式依赖它）。
+        if fields["op_type"] == "MatMul":
+            fields["MatMul_input_as_weight"] = 1
+            fields["input_count"] = max(1, len(inputs) - 1)
+            # 第二个 operand 走权重通路：参考 64 个 MatMul 都声明
+            # weight_buffer / weight_sf / weight_zp（int8，尺寸 S×hd）。
+            # 这些不是 get_attr 二维权重，`_weight_param_of` 抓不到。
+            fields["weight_buffer"] = names.weight_buffer(node_id)
+            fields["weight_buffer_dtype"] = "int8"
+            fields["weight_sf"] = names.weight_scale(node_id)
+            fields["weight_sf_dtype"] = "float16"
+            fields["weight_zp"] = names.weight_zero_point(node_id)
+        else:
+            fields["input_count"] = len(inputs)
+
+        # 残差旁路：那一路上游是 embedding（不可发射），边接在图入口缓冲上。
+        # 参考的第一条残差 `input_count` 是 2，两个槽都声明 `input_buffer_N`。
+        if node in entry_bypass:
+            bypass_id = entry_bypass[node]
+            fields.pop("input_buffer", None)
+            fields.pop("input_sf", None)
+            fields.pop("input_zp", None)
+            # 旁路占槽 0（参考 input0_node_id 指入口缓冲），算子上游占槽 1。
+            fields["input_buffer_0"] = names.data_buffer(node_id, 0)
+            fields["input_buffer_0_dtype"] = "float16"
+            fields["input_0_sf"] = names.scale(node_id, 0)
+            fields.setdefault("input_0_sf_dtype", "float16")
+            fields["input_0_zp"] = names.zero_point(node_id, 0)
+            fields["input_buffer_1"] = names.data_buffer(node_id, 1)
+            fields["input_buffer_1_dtype"] = "float16"
+            fields["input_1_sf"] = names.scale(node_id, 1)
+            fields.setdefault("input_1_sf_dtype", "float16")
+            fields["input_1_zp"] = names.zero_point(node_id, 1)
+            fields[names.port_node_id_key("input", 0)] = bypass_id
+            fields[names.port_node_id_key("input", 1)] = upstream_ids[0]
+            fields[names.residual_buffer_key("input", 0)] = (
+                [bypass_id] + upstream_ids)
+            fields["input_count"] = len(inputs) + 1
+
+        # RoPE 还要把 cos / sin 两张表的边界节点记成输入边：参考的
+        # `input_count` 是 3（源 + sin + cos），下游 DQ 的
+        # `Residual input buffer 0/1/2` 就是这三条。表节点在上面已建好。
+        match = node.meta.get(ROPE_META_KEY)
+        if match is not None and match.cos.op == "get_attr":
+            # 内部键：写盘按它从图里取常量表（槽 1 sin、槽 2 cos）。
+            fields["pim_rope_const"] = (str(match.sin.target), str(match.cos.target),
+                                        match.sin_encoding)
+            # cos/sin 是常量：三槽都声明，入边只有源。
+            fields.pop("input_buffer", None)
+            fields.pop("input_sf", None)
+            fields.pop("input_zp", None)
+            for slot in range(3):
+                fields[f"input_buffer_{slot}"] = names.data_buffer(node_id, slot)
+                fields[f"input_buffer_{slot}_dtype"] = "float16"
+        if ROPE_META_KEY in node.meta and rope_tables:
+            match = node.meta[ROPE_META_KEY]
+            table_tensors = [t for t in (match.sin, match.cos)
+                             if t in rope_tables]
+            table_ids = [rope_tables[t] for t in table_tensors]
+            if table_ids:
+                # 变成多槎：源占槎 0，sin/cos 占槎 1/2。三个槎都要声明
+                # `input_buffer_N`（参考如此），写盘侧按这些字段落 bin ——
+                # 只在表节点写 output_buffer 会让那两个 bin 没人写。
+                fields.pop("input_buffer", None)
+                fields.pop("input_sf", None)
+                fields.pop("input_zp", None)
+                fields["input_buffer_0"] = names.data_buffer(node_id, 0)
+                fields["input_buffer_0_dtype"] = "float16"
+                slot = len(inputs)
+                for tensor, table_id in zip(table_tensors, table_ids):
+                    fields[names.port_node_id_key("input", slot)] = table_id
+                    # 读表节点已经声明的共享名（`rope_table_names`），
+                    # 不能各自按 `names.data_buffer(node_id, slot)`
+                    # 重新拼——K 锚点落地后，Q 消费者自己拼出来的名字
+                    # 和边界节点实际声明的 `output_buffer` 不再是同一个
+                    # 字符串，读者与生产者就此失去同步（复核 20260921
+                    # 发现的回归，`test_output_buffer_points_at_
+                    # the_consumer` 会挂）。
+                    fields[f"input_buffer_{slot}"] = rope_table_names.get(
+                        tensor, names.data_buffer(node_id, slot))
+                    fields[f"input_buffer_{slot}_dtype"] = "float16"
+                    slot += 1
+                fields[names.residual_buffer_key("input", 0)] = (
+                    upstream_ids + table_ids)
+                fields["input_count"] = len(inputs) + len(table_ids)
+
+        # Mask 还要把 causal mask 边界节点记成第二路输入：参考的
+        # `input_count` 是 2（bmm1 输出 + causal mask），`Datain file 1`/
+        # `Residual input buffer 1` 就是这条边。边界节点在上面已建好。
+        # 槎 1 的缓冲名**不**按本节点编号——全部头共享同一个文件名
+        # （`mask_buffer_name`，按第一个消费者编号，规则同 RoPE 表）。
+        if node in mask_boundary_of and mask_buffer_name is not None:
+            table_id = mask_boundary_of[node]
+            fields.pop("input_buffer", None)
+            fields.pop("input_sf", None)
+            fields.pop("input_zp", None)
+            fields["input_buffer_0"] = names.data_buffer(node_id, 0)
+            fields["input_buffer_0_dtype"] = "float16"
+            fields["input_buffer_1"] = mask_buffer_name
+            fields["input_buffer_1_dtype"] = "float16"
+            fields[names.port_node_id_key("input", 1)] = table_id
+            fields[names.residual_buffer_key("input", 0)] = (
+                upstream_ids + [table_id])
+            fields["input_count"] = len(inputs) + 1
+
+    elif node in entry_ids:
+        # 入口算子的上游是入口缓冲节点，字段照常写——否则那个缓冲节点的
+        # output_buffer 找不到读者，规则 2 会判为悬空引用。
+        fields["input_buffer"] = names.data_buffer(node_id)
+        fields["input_sf"] = names.scale(node_id)
+        fields.setdefault("input_sf_dtype", "float16")
+        fields[names.residual_buffer_key("input", 0)] = [entry_ids[node]]
+        fields[names.port_node_id_key("input", 0)] = entry_ids[node]
+        fields["input_count"] = 1
+    return upstream_ids
+
+
+def _emit_output_side(fields: dict[str, object], node: FxNode, node_id: int,
+                      op_type: str, dq_spec, node_ids: dict[FxNode, int],
+                      emitted_in: dict[FxNode, list[FxNode]],
+                      emitted_out: dict[FxNode, list[FxNode]],
+                      exit_ids: dict[FxNode, int], graph_kv: set,
+                      mask_boundary_of: dict[FxNode, int],
+                      entry_bypass: dict[FxNode, int],
+                      kv_out_of: dict[FxNode, int], edges: list[Edge],
+                      slots, rewrite_dims: bool, export_seq: int) -> None:
+    """发输出缓冲命名与三份连接信息，末端算子另接出口缓冲边。"""
+    # 输出缓冲区按**消费者**编号。多个消费者时记第一个，其余靠
+    # residual_output_buffer 列出——参考产物就是这样。
+    downstream = emitted_out[node]
+    if not downstream and node in exit_ids and node not in graph_kv:
+        # 末端算子的输出流向出口缓冲节点，按消费者（即该缓冲节点）编号。
+        fields["output_buffer"] = names.data_buffer(exit_ids[node])
+        fields[names.residual_buffer_key("output", 0)] = [exit_ids[node]]
+        fields[names.port_node_id_key("output", 0)] = exit_ids[node]
+        # 出口边与算子边同一套槽位口径：它就是这个末端算子的输出，
+        # 写导出图的 seq_len 会让出口缓冲按 16 个 token 分配。
+        edges.append(Edge(node_id, exit_ids[node],
+                          _boundary_dims(node, slots, rewrite_dims,
+                                         export_seq)))
+    if downstream:
+        first = downstream[0]
+        first_inputs = emitted_in[first]
+        # 槽号按**消费者**的数据槽规则算，不是它的入边数 ——
+        # 见 _data_slot_count 的说明。
+        first_slots = _data_slot_count(
+            _op_type_of(first), len(first_inputs))
+        # 消费者是接了 causal mask 边界节点的 Mask：它是双槎算子，但
+        # `_data_slot_count` 判不出来（只有具体节点知道自己是否接了那条
+        # 边，见 `mask_boundary_of` 的说明），这里按消费者节点本身查。
+        if first in mask_boundary_of:
+            first_slots = 2
+        index = first_inputs.index(node)
+        slot = index if first_slots > 1 else None
+        # 消费者是 KV_Cache_DMA：三个槽是 (cache, 索引, 新值)，
+        # 真正的数据生产者只占槽 2。不顺移的话生产者写无槽名 /
+        # 槽 0，而消费者声明 `input_buffer_2`，两边悬空。
+        if _op_type_of(first) == "KV_Cache_DMA":
+            slot = 2
+            first_slots = 3
+        # 消费者是带残差旁路的 eltwise：它有两个数据槽，算子上游占槽 1
+        # （槽 0 留给来自图入口缓冲的旁路）。不顺移的话生产者写无槽名、
+        # 消费者只声明 `input_buffer_1`，两边悬空。
+        if first in entry_bypass:
+            slot = index + 1
+            first_slots = max(first_slots, 2)
+        # phase 型节点（带 rtl_version 的 DQ）**自命名** output_buffer，
+        # 其余按消费者编号。实测 37 个自命名节点与 37 个 rtl_version 完全重合：
+        #   DynamicScaling 36 + Llama2ActivationDQ 1 -> output_buffer_<self>
+        #   其余 152 个算子节点 -> input_buffer_<消费者>
+        # 判据就是「有没有 rtl_version」，不需要额外规则。
+        if dq_spec is not None or op_type in _DQ_OPS:
+            # phase 型节点自命名（见 phase_output_buffer_self）。
+            # 不能只看 dq_spec：Llama2ActivationDQ 的标记是在字段
+            # 发射时才打上的，那时 output_buffer 已经写过了。
+            fields["output_buffer"] = (
+                names.phase_output_buffer_self(node_id))
+        elif index >= first_slots:
+            # 这一路流进消费者的**权重通路**（MatMul 的第二个
+            # operand），不占数据槽，所以按 `weight_buffer_<消费者>`
+            # 命名而不是 `input_buffer_<消费者>`。
+            # 实测 Split 32 -> MatMul 16：Split 的 output_buffer
+            # 是 weight_buffer_187.bin。写成 input_buffer 会悬空 ——
+            # 消费者那侧根本没声明这个槽。
+            fields["output_buffer"] = names.weight_buffer(
+                node_ids[first])
+        else:
+            # 布局算子把上游 DQ 的定点数据原样传下去时，出口缓冲仍是那个 DQ
+            # 自命名的文件——消费者那侧按同一条规则声明 input_buffer，两边
+            # 必须拼出同一个名字，否则一边悬空一边多余。
+            origin = _quant_origin_of(node, emitted_in)
+            if origin is not None and origin is not node:
+                fields["output_buffer"] = (
+                    names.phase_output_buffer_self(node_ids[origin]))
+            else:
+                fields["output_buffer"] = names.data_buffer(
+                    node_ids[first], slot)
+
+        # `residual_output_buffer` 与端口字段必须成对出现——三份连接信息
+        # （edge / outputN / residual_*）要同步。原实现只写了 outputN，
+        # 漏了 residual 这一份，对方按它推依赖时会缺边。
+        #
+        # 端口号 >= 10 时键名多一个下划线，所以分两组写（见 gml_names）。
+        plain = [node_ids[c] for c in downstream[:10]]
+        suffixed = [node_ids[c] for c in downstream[10:]]
+        if plain:
+            fields[names.residual_buffer_key("output", 0)] = plain
+        if suffixed:
+            fields[names.residual_buffer_key("output", 10)] = suffixed
+        for index, consumer in enumerate(downstream):
+            fields[names.port_node_id_key("output", index)] = \
+                node_ids[consumer]
+
+    if node in kv_out_of:
+        out_id = kv_out_of[node]
+        outs = fields.get(names.residual_buffer_key("output", 0)) or []
+        if not isinstance(outs, list):
+            outs = [outs]
+        if out_id not in outs:
+            outs = list(outs) + [out_id]
+            fields[names.residual_buffer_key("output", 0)] = outs
+            fields[names.port_node_id_key("output", len(outs) - 1)] = out_id
+
+
+def _emit_scale_fpsu(fields: dict[str, object], node: FxNode, node_id: int,
+                     op_type: str, gm: GraphModule, dq_spec,
+                     rms_norm) -> str | None:
+    """发输出定标、FPSU 三族文件与权重通路字段，返回权重参数名。"""
+    # 权重按**本节点**编号——它属于节点自己，不属于某条边（规则 2）。
+    # 名字记在 `weight_param` 里（不是 GML 字段，只给写盘用），让写盘阶段
+    # 能从 FX 图取到对应的 f32 张量。
+    # output_sf / output_zp：做计算的算子带，纯布局的不带（见 _OUTPUT_SCALE_OPS）。
+    # DQ 与 RMSNorm 在各自分支里已经写过，这里跳过避免覆盖它们的 dtype。
+    if (op_type in _OUTPUT_SCALE_OPS
+            and dq_spec is None and rms_norm is None):
+        fields["output_sf"] = names.output_scale(node_id)
+        if op_type not in _NO_OUTPUT_SF_DTYPE:
+            fields["output_sf_dtype"] = "float16"
+        fields["output_zp"] = names.output_zero_point(node_id)
+
+    # FPSU 定标三族。实测哪些算子带它：
+    #   Gemm 7、MatMul 64、KV_Cache_DMA 2（各 1 组）
+    #   EltwiseAdd 2、EltwiseMul 1（各 2 组，逐槽）
+    # 三个文件的宽度各不相同（fp16 / u8 / fp32），对应硬件 FPSU 的三个操作数。
+    if op_type in _FPSU_OPS:
+        # attention 定标（1/√head_dim）由 fuse_pim / split_heads 记在 meta 上。
+        # 用一个**非 GML 字段**把它传给写盘阶段：名字以 pim_ 开头，
+        # `_referenced_buffers` 与序列化器都只认 .bin 结尾的值，所以
+        # 它既不会被当成文件名、也不会写进 GML 文本。
+        scale = node.meta.get(ATTENTION_SCALE_META_KEY)
+        if scale is not None:
+            fields["pim_attention_scale"] = float(scale)
+
+        n_fpsu = _FPSU_SLOTS.get(op_type, 1)
+        for index in range(n_fpsu):
+            suffix = index if n_fpsu > 1 else None
+            fields[f"Scaling_buffer_file_{index}" if suffix is not None
+                   else "Scaling_buffer_file"] = names.fpsu_scale(
+                       node_id, suffix)
+            fields[f"Bias_buffer_file_{index}" if suffix is not None
+                   else "Bias_buffer_file"] = names.fpsu_bias(
+                       node_id, suffix)
+            fields[f"Scaling_PS_buffer_file_{index}" if suffix is not None
+                   else "Scaling_PS_buffer_file"] = names.fpsu_post_shift(
+                       node_id, suffix)
+
+    weight_param = _weight_param_of(node)
+    if weight_param:
+        fields["weight_buffer"] = names.weight_buffer(node_id)
+        fields["weight_sf"] = names.weight_scale(node_id)
+        fields["weight_zp"] = names.weight_zero_point(node_id)
+        # 内部键，不进 GML 文本。编排器用它区分 q/k/v/o/gate/up/down。
+        fields["pim_weight_param"] = weight_param
+        # 次正规保护按权重数值定（厂商 `save_scale` 规则）：只有动态量化的 int4
+        # 投影检查，倍数与写盘那次量化同一口径。
+        if fields.get("use_dynamic_quantization"):
+            multiplier = _subnormal_multiplier_of(gm, weight_param)
+            if multiplier > 1:
+                fields["weight_sf_multiplier"] = multiplier
+    return weight_param
+
+
+def _emit_dynamic_scaling(fields: dict[str, object], node: FxNode,
+                          node_id: int, dq_spec, slots, rewrite_dims: bool,
+                          rtl_version: str, phase_source) -> str | None:
+    """发 DynamicScaling 四相字段族，返回 DQ 输出边的形状字面量。"""
+    # DynamicScaling：4 相字段族 + 每相的缓冲与定标系数。
+    # phase 在 GML 里**不是独立节点**，而是同一节点内的 *_phase_<k> 字段。
+    # DynamicScaling 节点的输出宽 = 落盘的那一行，按这个口径给出边形状。
+    dq_out_shape: str | None = None
+    if dq_spec is not None:
+        fields.update(hw_table.top_level_fields("DynamicScaling"))
+        # 节点级字段（不带 _phase_ 后缀）。dtype 说的是**整个节点**的
+        # 输入输出：吃 fp16、吐 int8，与 p3 那一相一致。
+        fields["input_buffer_dtype"] = "float16"
+        fields["input_data_extensions"] = hw_table.data_extension("float16")
+        fields["output_buffer_dtype"] = "int8"
+        fields["output_data_extension"] = hw_table.data_extension("int8")
+        fields["rtl_version"] = rtl_version
+        fields["transpose"] = 1
+        # 两个形状字段。`original_shape` 是被量化张量的形状，
+        # `output_shape_by_group` 把最后一维按 group_size 拆成
+        # `[..., groups, group_size]` —— 硬件按这个分组求 absmax。
+        #
+        # 两者按**落盘口径**写：DQ 落盘的是**一行**（一个 token），
+        # `output_buffer_<self>.bin` 装 numel 个 int8、`output_sf_<self>.bin`
+        # 装 numel/group_size 个 fp16。拿导出图的 [1,16,4096] 去写会声明出
+        # 512 组，而盘上只有 32 组（16 倍错位）。参考 node 12 就是
+        # `[1, 1, 1, 4096]` + `[1, 1, 1, 32, 128]`、output_sf 64 字节；
+        # 注意力分数的组宽也要换成整行的 1024（参考 node 17 是
+        # `[1, 1, 1, 1, 1024]`，不是导出图那一行的 256）。
+        # 小图（hidden != 4096）不改写，两个字段与落盘都用导出形状。
+        dq_group = dq_spec.group_size
+        if rewrite_dims:
+            shape = _shape_tuple_of(node.args[0]) if node.args else None
+            if not shape:
+                raise ValueError(
+                    f"DQ 节点 {node.name} 取不到被量化张量的形状，"
+                    f"dq_layout 不能拿 0 去猜 hidden")
+            last = int(shape[-1])
+            dq_numel, dq_group = slots.dq_layout(
+                last, is_attention_scores=dq_spec.is_attention_scores,
+                group_size=dq_spec.group_size)
+            T = slots.tokens
+            fields["original_shape"] = _shape_literal((1, 1, T, dq_numel))
+            fields["output_shape_by_group"] = _shape_literal(
+                (1, 1, T, dq_numel // dq_group, dq_group))
+            dq_out_shape = f"1x1x{T}x{dq_numel}"
+        else:
+            shape = _shape_tuple_of(node.args[0]) if node.args else None
+            if shape is not None:
+                fields["original_shape"] = _shape_literal(shape)
+                # 注意力分数按行分组：每行 1 组。
+                groups = (int(shape[-1]) // dq_spec.group_size
+                          if dq_spec.is_attention_scores else dq_spec.groups)
+                fields["output_shape_by_group"] = _shape_literal(
+                    tuple(shape[:-1]) + (groups, dq_spec.group_size))
+        # 这一路的量化规格：沿最后一维分组，组宽随张量变（attention scores
+        # 整条一组）。三族 spc/spg 由它派生，与组宽同源。
+        dq_layout = QuantLayout("per_group", group_size=dq_group, axis=-1)
+        # 相位数由算子编译器给出（没接上时退回静态表）。
+        for phase in range(_phase_count_for(phase_source, "DynamicScaling",
+                                    node.name)):
+            fields.update(hw_table.phase_fields(
+                "DynamicScaling", phase, spec=dq_layout))
+            _overlay_phase_source(
+                fields, phase_source, "DynamicScaling", node.name, phase)
+            fields[f"input_buffer_phase_{phase}"] = (
+                names.phase_input_buffer(node_id, phase))
+            fields[f"output_buffer_phase_{phase}"] = (
+                names.phase_output_buffer(node_id, phase))
+            fields[f"Scaling_buffer_phase_{phase}"] = (
+                names.phase_fpsu_scale(node_id, phase))
+            fields[f"Scaling_PS_buffer_phase_{phase}"] = (
+                names.phase_fpsu_post_shift(node_id, phase))
+            fields[f"Bias_buffer_phase_{phase}"] = (
+                names.phase_fpsu_bias(node_id, phase))
+        # p1 走恒等表、p2 走倒数表（PWLA 拟合，见 contracts/pwla）。
+        fields["LUT_phase_1"] = names.phase_lut(node_id, 1)
+        fields["LUT_phase_2"] = names.phase_lut(node_id, 2)
+        # p3 由 Kantor 做浮点转定点，这是量化真正落定的一相。
+        fields["kantor_A_scale_buffer_file_phase_3"] = (
+            names.phase_kantor_scale(node_id, 3))
+        fields["kantor_A_bias_buffer_file_phase_3"] = (
+            names.phase_kantor_bias(node_id, 3))
+        fields["kantor_A_Shift_buffer_file_phase_3"] = (
+            names.phase_kantor_shift(node_id, 3))
+        # 输出的 requant scale 逐字节等于 phase1 的输出。
+        fields["output_sf"] = names.output_scale(node_id)
+        fields["output_sf_dtype"] = "float16"
+        fields["output_zp"] = names.output_zero_point(node_id)
+    return dq_out_shape
+
+
+def _emit_kv_dma(fields: dict[str, object], node: FxNode, node_id: int,
+                 upstream_ids: list[int],
+                 kv_cache_of: dict[FxNode, tuple[int, int]]) -> None:
+    """发 KV_Cache_DMA 的定点通路字段与三槽端口。"""
+    # KV_Cache_DMA：定点通路 + updates 那一路的量化参数。
+    kv_dma = node.meta.get(KV_DMA_META_KEY)
+    if kv_dma is not None:
+        fields.update(hw_table.top_level_fields(
+            "KV_Cache_DMA", spec=ACTIVATION_LAYOUT))
+        fields["updates_sf"] = names.kv_updates_scale(node_id)
+        fields["updates_sf_dtype"] = "float16"
+        fields["updates_zp"] = names.kv_updates_zero_point(node_id)
+        # 三个输入槽：0=cache 平面、1=位置下标（int16，L2A 忽略）、2=新值。
+        # 参考 node 28：`input_buffer_0/1/2` 全声明，txt 的
+        # `Original cache file` 取槽 0。单数 `input_buffer` 是错的。
+        fields.pop("input_buffer", None)
+        fields.pop("input_sf", None)
+        fields.pop("input_zp", None)
+        fields["input_buffer_0"] = names.data_buffer(node_id, 0)
+        fields["input_buffer_0_dtype"] = "int8"
+        fields["input_buffer_1"] = names.data_buffer(node_id, 1)
+        fields["input_buffer_1_dtype"] = "int16"
+        fields["use_input_buffer_1"] = "L2A_ignore"
+        fields["input_buffer_2"] = names.data_buffer(node_id, 2)
+        fields["input_buffer_2_dtype"] = "int8"
+        fields["pim_kv_is_key"] = 1 if kv_dma.is_key else 0
+        # 三槽真实入边：cache 平面、位置下标、新值（评审 4 §2.3）。
+        if node in kv_cache_of:
+            cache_id, pos_id = kv_cache_of[node]
+            new_id = upstream_ids[0] if upstream_ids else node_id
+            fields[names.port_node_id_key("input", 0)] = cache_id
+            fields[names.port_node_id_key("input", 1)] = pos_id
+            fields[names.port_node_id_key("input", 2)] = new_id
+            fields[names.residual_buffer_key("input", 0)] = [
+                cache_id, pos_id, new_id]
+            fields["input_count"] = 3
+
+
+def _emit_layout_op(fields: dict[str, object], node: FxNode, node_id: int,
+                    op_type: str, inputs: list[FxNode]) -> None:
+    """发 Concat / Transpose / Split 等布局与切分算子的配置字段。"""
+    if op_type == "Concat":
+        # 32 头沿 heads 维拼接，参考写 axis 1。
+        fields["axis"] = 1
+    if op_type == "Transpose":
+        # llama2 的 K/V 排布交换是 [0, 2, 1, 3]。
+        perm = _transpose_axes_of(node)
+        if perm is not None:
+            # 参考写成带引号的字面量，不是数组字段；序列化器会加引号。
+            fields["axes"] = "[" + ", ".join(str(i) for i in perm) + "]"
+
+    # 布局类算子也带 `kantor_mode`（参考恒为 "off"）：它们落到 Kantor
+    # 单元上直通，字段说的是「这一路不做定点转换」。Split 在下面自己有
+    # 一份，`setdefault` 不覆盖它。
+    if op_type in _LAYOUT_KANTOR_OPS:
+        fields.setdefault("kantor_mode", "off")
+
+    # Split：一进多出，`num_heads` 记输出个数。
+    split = node.meta.get(SPLIT_META_KEY)
+    if split is not None:
+        fields["num_heads"] = str(split.heads)
+        fields["axis"] = 1
+        fields["kantor_mode"] = "off"
+        # 三个 Split 里只有**输入被 DQ 量化过**的那个带这个字段
+        # （参考实测 1 处：吃 Q 路 RoPE-DQ 输出的那个）。判据看直接上游
+        # 的 op_type，与 phase 型节点自命名的判据同源。
+        if any(_op_type_of(source) in _DQ_OPS for source in inputs):
+            fields["use_dynamic_quantization"] = 1
+            # 参考只留 `input_sf` 这一份，`input_zp` 不带。
+            fields.pop("input_zp", None)
+        else:
+            # 参考实测：只有吃 DQ 输出的那一个 Split 带 `input_sf`
+            # （沿用上游的 scale，槽字段之外的一份）；另外两个不带输入
+            # 定标，改为自己发 `output_sf` / `output_zp`。
+            fields.pop("input_sf", None)
+            fields.pop("input_sf_dtype", None)
+            fields.pop("input_zp", None)
+            fields["output_sf"] = names.output_scale(node_id)
+            fields["output_zp"] = names.output_zero_point(node_id)
+
+
+def _emit_rope(fields: dict[str, object], node: FxNode, node_id: int,
+               op_type: str, slots, rewrite_dims: bool, rtl_version: str,
+               phase_source, extra_dq_specs: dict) -> None:
+    """发 RoPE 折叠节点的子块配置；K 路 DQ 的写盘规格记入 extra_dq_specs。"""
+    # RoPE 折叠节点：一整套子块配置 + 每个子块的定标/零点/Kantor 文件。
+    rope = node.meta.get(ROPE_META_KEY)
+    if rope is not None:
+        is_dq = op_type == "Llama2ActivationDQ"
+        fields.update(hw_table.rope_fields(dq=is_dq))
+        fields["num_heads"] = str(_head_count_of(node))
+        if is_dq:
+            fields["rtl_version"] = rtl_version
+            fields["dq_contraction"] = 1
+            fields["transpose"] = 1
+            # 同样由算子编译器给相位数（查 dq：`*_phase_N` 只对应后 4 相）。
+            for phase in range(_phase_count_for(phase_source,
+                                                    "Llama2ActivationDQ",
+                                                    node.name)):
+                fields.update(hw_table.phase_fields(
+                    "Llama2ActivationDQ", phase, spec=ACTIVATION_LAYOUT))
+                _overlay_phase_source(
+                    fields, phase_source, "Llama2ActivationDQ", node.name, phase)
+                fields[f"input_buffer_phase_{phase}"] = (
+                    names.phase_input_buffer(node_id, phase))
+                fields[f"output_buffer_phase_{phase}"] = (
+                    names.phase_output_buffer(node_id, phase))
+                fields[f"Scaling_buffer_phase_{phase}"] = (
+                    names.phase_fpsu_scale(node_id, phase))
+                fields[f"Scaling_PS_buffer_phase_{phase}"] = (
+                    names.phase_fpsu_post_shift(node_id, phase))
+                fields[f"Bias_buffer_phase_{phase}"] = (
+                    names.phase_fpsu_bias(node_id, phase))
+            fields["LUT_phase_1"] = names.phase_lut(node_id, 1)
+            fields["LUT_phase_2"] = names.phase_lut(node_id, 2)
+            fields["kantor_A_scale_buffer_file_phase_3"] = (
+                names.phase_kantor_scale(node_id, 3))
+            fields["kantor_A_bias_buffer_file_phase_3"] = (
+                names.phase_kantor_bias(node_id, 3))
+            fields["kantor_A_Shift_buffer_file_phase_3"] = (
+                names.phase_kantor_shift(node_id, 3))
+            # 复用已有的 DQ 写盘路径：这个节点也要 write_dq_phases。
+            #
+            # **不写 `node.meta`**：那会让 `convert()` 改图，同一份图序列化
+            # 两次结果就不同（`_dq_specs` 第二次会多认出这个节点，RoPE 的
+            # `output_sf` 等字段跟着变）。收集到局部 dict 里返回，序列化就是
+            # 纯函数。
+            from graph.quant_pass import DynamicScalingSpec
+            numel = (slots.hidden * slots.tokens if rewrite_dims
+                     else (_numel_of_fx(node) or 128))
+            extra_dq_specs[node_id] = DynamicScalingSpec(
+                group_size=128, numel=numel,
+                is_attention_scores=False)
+        for unit, block in hw_table.ROPE_UNITS:
+            fields[f"Scaling_buffer_file_{unit}_{block}"] = (
+                names.rope_scale(node_id, unit, block))
+            fields[f"Scaling_PS_buffer_file_{unit}_{block}"] = (
+                names.rope_post_shift(node_id, unit, block))
+        # 每个子块的输出量化参数（含广播那一路）。
+        for block in hw_table.ROPE_SCALE_BLOCKS:
+            fields[f"{block}_sf"] = names.rope_quant_scale(node_id, block)
+            fields[f"{block}_zp"] = (
+                names.rope_quant_zero_point(node_id, block))
+        # Kantor：cos/sin 各有 A/B 两侧，末段加法只有 A 侧。
+        for block in hw_table.ROPE_KANTOR_BLOCKS:
+            for side in ("A", "B"):
+                fields[f"Kantor_{side}_{block}_bias_buffer_file"] = (
+                    names.rope_kantor_bias(node_id, block, side))
+                fields[f"Kantor_{side}_Shift_{block}"] = (
+                    names.rope_kantor_shift(node_id, block, side))
+            # A 侧的 scale 由 B 侧那份承担，实测只有 B 有 scale_buffer。
+            fields[f"Kantor_B_{block}_scale_buffer_file"] = (
+                names.rope_kantor_scale(node_id, block, "B"))
+        # 末段加法的 Kantor 配置只挂在 K 路那个 `Llama2Activation` 上。
+        # 参考实测：node 30（K 路）带这三项，node 22（Q 路的 DQ）不带，
+        # 只留下 `kantor_mode_Llama2Activation_add`。照抄参考。
+        if not is_dq:
+            for key, fn in (("bias_buffer_file", names.rope_kantor_bias),
+                            ("scale_buffer_file", names.rope_kantor_scale)):
+                fields[f"Kantor_A_Llama2Activation_add_{key}"] = fn(
+                    node_id, "Llama2Activation_add", "A")
+            fields["Kantor_A_Shift_Llama2Activation_add"] = (
+                names.rope_kantor_shift(node_id, "Llama2Activation_add",
+                                        "A"))
+        # 两个中间态：x*cos 与 rotate_half(x)*sin。
+        fields["cos_mul_output"] = names.rope_intermediate(node_id, "cos")
+        fields["sin_mul_output"] = names.rope_intermediate(node_id, "sin")
+
+
+def _emit_rms_norm(fields: dict[str, object], node: FxNode, node_id: int,
+                   rms_norm, consumers: dict[FxNode, list[FxNode]],
+                   phase_source, weight_params: dict[int, str],
+                   ) -> dict[str, dict[str, object]]:
+    """发 RMSNorm 的权重通路与 fp32 定标，返回 vpu_params 子块。"""
+    # RMSNorm 绑在向量单元上，配置走 vpu_params 子块，还带 eps 常量。
+    # 三处 sf 都是 **fp32**（实测 2 个 RMSNorm 节点全是 float32，
+    # 其余算子是 float16）——这是唯一的 dtype 例外。
+    nested: dict[str, dict[str, object]] = {}
+    if rms_norm is not None:
+        # 用 `target`（带点的参数路径）而不是 `name`（下划线化的节点名）——
+        # 写盘时要靠它逐段 getattr 取出真实张量。
+        weight_name = (
+            str(rms_norm.weight_node.target) if rms_norm.weight_node else None)
+        if weight_name:
+            # 一维缩放张量走 weight_buffer，per-tensor 量化。
+            fields["weight_buffer_dtype"] = "int8"
+            fields["weight_buffer"] = names.weight_buffer(node_id)
+            fields["weight_sf"] = names.weight_scale(node_id)
+            fields["weight_zp"] = names.weight_zero_point(node_id)
+            weight_params[node_id] = weight_name
+
+        fields["input_sf_dtype"] = "float32"
+        fields["weight_sf_dtype"] = "float32"
+        # `output_sf` 与下面的 `output_scale_factor_buffer` 是同一个文件：
+        # 参考两个 RMSNorm_vpu 节点都写了顶层这一份，漏了会让下游按
+        # 自己的命名习惯去找一个没人声明的名字。
+        fields["output_sf"] = names.output_scale(node_id)
+        fields["output_sf_dtype"] = "float32"
+        fields["output_zp"] = names.output_zero_point(node_id)
+        fields["RMSNorm_Add_Const"] = names.rms_norm_epsilon(node_id)
+        # 下游是静态量化矩阵乘时，norm 直接量化成 int8 喂它。
+        if any(c.meta.get(STATIC_QUANT_META_KEY) for c in consumers[node]):
+            fields["output_buffer_dtype"] = "int8"
+            fields["output_data_extension"] = hw_table.data_extension("int8")
+            # 内部键：写盘按它取这条 int8 边的标定 scale（norm 输出与矩阵乘输入共用）。
+            fields["pim_static_quant_input"] = node.name
+        # 向量单元参数以算子编译器读回的为准，没接上时退回实测常量。
+        vpu_axis = -1
+        use_scaling = 0
+        if phase_source is not None:
+            if (got := phase_source.op_value(
+                    node.name, "normalize", "vpu-axis")) is not None:
+                vpu_axis = got
+            if (got := phase_source.op_value(
+                    node.name, "normalize", "use-scaling")) is not None:
+                use_scaling = got
+        fields["Use_Scaling"] = use_scaling
+        nested["vpu_params"] = {
+            # -1 表示沿最后一维归约，实测如此。
+            "Vpu_Axis": vpu_axis,
+            "input_scale_factor_buffer": names.scale(node_id),
+            "output_scale_factor_buffer": names.output_scale(node_id),
+            "Weights_buffer_file": names.weight_buffer(node_id),
+            "weights_scaling_buffer_file": names.weight_scale(node_id),
+            "bias_buffer_file": names.rms_norm_epsilon(node_id),
+        }
+    return nested
+
+
+def _emit_matmul_family(fields: dict[str, object], node: FxNode, node_id: int,
+                        op_type: str, is_static: bool,
+                        kv_writers: list[tuple[FxNode, bool]],
+                        phase_source) -> None:
+    """发 Gemm / EltwiseMul / EltwiseAdd 的硬件配置与 Kantor 文件。"""
+    if op_type == "Gemm":
+        is_v = _feeds_value_cache(node, kv_writers)
+        fields.update(hw_table.top_level_fields(
+            "Gemm", output_dtype="int8" if is_v else "float16",
+            spec=ACTIVATION_LAYOUT))
+        if is_static:
+            # 静态量化：上游给 int8，权重 int8，定点累加后由 FPSU 转回 fp16。
+            # FPSU 模式以算子编译器读回的为准；只有没接算子编译器时用实测值。
+            fpsu = "fixed2float"
+            if phase_source is not None:
+                plan = phase_source.plan(node.name, "static_matmul")
+                if plan is None or not plan.fpsu_mode_name:
+                    raise ValueError(f"{node.name}: 算子编译器没有给出 "
+                                     "static_matmul 的 FPSU 模式")
+                fpsu = plan.fpsu_mode_name
+            fields.update(nmu_mode="fixed_point", fpsu_mode=fpsu,
+                          weight_buffer_dtype="int8")
+            source = next(a for a in node.all_input_nodes if a.op != "get_attr")
+            fields["pim_static_quant_input"] = source.name
+        if is_v:
+            fields["kantor_A_spc"] = 1
+            fields["kantor_A_scale_axis"] = 1
+            fields["kantor_A_spg"] = 0
+            fields["kantor_A_scale_buffer_file"] = names.kantor_scale(node_id)
+            fields["kantor_A_bias_buffer_file"] = names.kantor_bias(node_id)
+            fields["kantor_A_Shift"] = names.kantor_shift(node_id)
+        if any(c[-1].get("activation_op_type") == "Silu"
+               for c in _contraction_of(node) if isinstance(c[-1], dict)):
+            fields["activation_lut_file"] = names.activation_lut(node_id)
+            fields["activation_mode"] = 0
+            fields["activation_special_operators"] = 0
+            fields["flp_min_exp"] = 10
+            fields["flp_max_exp"] = 17
+            fields["flp_mantisa"] = 3
+    if op_type == "EltwiseMul":
+        fields.update(hw_table.top_level_fields(
+            "EltwiseMul", spec=ACTIVATION_LAYOUT))
+        fields["kantor_A_bias_buffer_file"] = names.kantor_bias(node_id, "A")
+        fields["kantor_A_Shift"] = names.kantor_shift(node_id, "A")
+        fields["kantor_B_scale_buffer_file"] = names.kantor_scale(node_id, "B")
+        fields["kantor_B_bias_buffer_file"] = names.kantor_bias(node_id, "B")
+        fields["kantor_B_Shift"] = names.kantor_shift(node_id, "B")
+    if op_type == "EltwiseAdd":
+        fields.update(hw_table.top_level_fields(
+            "EltwiseAdd", spec=ACTIVATION_LAYOUT))
+
+
+def _finalize_and_edges(node: FxNode, node_id: int, op_type: str, role,
+                        weight_param: str | None,
+                        fields: dict[str, object], upstream_int8: dict,
+                        nested: dict[str, dict[str, object]],
+                        gml_nodes: list[Node], weight_params: dict[int, str],
+                        emitted_out: dict[FxNode, list[FxNode]],
+                        dq_out_shape: str | None, slots, rewrite_dims: bool,
+                        export_seq: int, emittable: set,
+                        node_ids: dict[FxNode, int],
+                        edges: list[Edge]) -> None:
+    """构造 Node 挂进 gml_nodes，并按消费者发带形状的出边。"""
+    contraction = _contraction_of(node, node_id)
+    semantic = _semantic_gml_name(op_type, node, node_id, weight_param, role)
+    if semantic:
+        fields["label"] = semantic
+        fields["name"] = semantic
+    gml_node = Node(node_id, fields, contraction, nested)
+    if weight_param:
+        weight_params[node_id] = weight_param
+    # 上游是 DQ 的输入槽，dtype 覆盖成 int8（放最后，压过默认的 fp16）。
+    if upstream_int8:
+        gml_node.fields.update(upstream_int8)
+        gml_node.fields['input_data_extensions'] = (
+            hw_table.data_extension('int8'))
+    gml_nodes.append(gml_node)
+
+    # 边带形状，节点不带。dims 按编译期槽位，不按导出图 seq_len。
+    # DQ 的输出是它自己那一行（与 output_buffer_<self>.bin 同源），
+    # 不按导出图的 seq_len 摊开。
+    out_node = node
+    # RoPE 吸收了其后的换轴时，出边按换轴后的形状写。
+    if ROPE_META_KEY in node.meta:
+        out_node = next((u for u in node.users
+                         if u.meta.get(ABSORBED_META_KEY)
+                         and u.target is torch.ops.aten.transpose.int), node)
+    shape = dq_out_shape or _slot_dims(
+        op_type, role, slots, _shape_of(out_node), rewrite=rewrite_dims,
+        export_seq=export_seq)
+    downstream = emitted_out[node]
+    for consumer in downstream:
+        dims = shape
+        # KV 写回的**新值槽**（槽 2）落盘的是 1 个 token 的 nh×hd
+        # （参考 `input_buffer_2` 边是 `1x32x1x128`、文件 4096 字节）。
+        if rewrite_dims and KV_DMA_META_KEY in consumer.meta:
+            dims = f"1x{slots.heads}x1x{slots.head_dim}"
+        # K 路：参考在 KV DMA 与 Split 之间有一个 Transpose，把
+        # `1x32x1024x128` 转成 `1x32x128x1024` 再切。我方把转置折进了
+        # Split，入边仍是未转置的缓存平面。元素数相同，尺寸检查看不见。
+        # 把这条边改成参考的 Kᵀ 平面，让 Split 的输入与出边同一套布局。
+        elif (rewrite_dims and op_type == "KV_Cache_DMA"
+              and consumer.meta.get(SPLIT_META_KEY) is not None
+              and node.meta.get(KV_DMA_META_KEY) is not None
+              and node.meta[KV_DMA_META_KEY].is_key):
+            dims = f"1x{slots.heads}x{slots.head_dim}x{slots.seq}"
+        # Split 的 32 路出边按消费者角色分三份：Q / Kᵀ / V。
+        # 三个 Split 共用一个 op_type，按生产者形状改写会把 96 条边
+        # 全写成 KV cache 全量（`1x32x1024x128`），参考是
+        # `1x1x1x128`×32 + `1x1x128x1024`×32 + `1x1x1024x128`×32。
+        elif rewrite_dims and op_type == "Split":
+            dims = _split_out_dims(node, consumer, emittable, slots)
+        if not dims:
+            raise ValueError(
+                f"{node.name} -> {consumer.name} 这条边的 dims 算不出来。"
+                f"形状可知，写 unknown 只会让缓冲按 1 个元素分配")
+        edges.append(Edge(node_id, node_ids[consumer], dims))
+
+
+def _prepare_graph(gm: GraphModule, phase_source,
+                   decode_block_only: bool):
+    """convert 的前置准备：发射集、槽位口径、逆拓扑编号。"""
+    _assert_no_standalone_activation(gm)
+    rewrite_dims = any(
+        4096 in tuple(int(x) for x in getattr(n.meta.get("val"), "shape", ()) or ())
+        for n in gm.graph.nodes)
+    export_seq = _export_seq_len(gm)
+    emittable = {node for node in gm.graph.nodes if _is_emittable(node)}
+    if decode_block_only:
+        # decode 块以隐藏态为图入口、词嵌入在块外，那条导出不发 `Gather`
+        # ——参考产物里没有这个节点。**必须在这里裁**，不能留到收尾：
+        # 节点编号按 `len(ordered)` 逆拓扑算，少一个节点全图编号都会平移。
+        emittable = {
+            node for node in emittable
+            if node.target is not torch.ops.aten.embedding.default}
+    if not emittable:
+        raise ValueError("图里没有可映射到 GML 的算子")
+
+    # 版本号定版一次：接了算子编译器就以 IR 的模块属性为真源。
+    rtl_version = _resolve_rtl_version(
+        getattr(phase_source, "rtl_version", None))
+
+    # 逆拓扑编号：id 越小越靠输出，参考产物的算子区就是这个方向（实测它 331
+    # 条边里 190 条 source > target）。这里发的 id 只是中间值，收尾由
+    # `_renumber_from_one` 压到 1..N，所以不要按具体编号去产物里找节点。
+    ordered = [node for node in gm.graph.nodes if node in emittable]
+    node_ids = {node: len(ordered) - index + 2
+                for index, node in enumerate(ordered)}
+    return emittable, ordered, rewrite_dims, export_seq, rtl_version, node_ids
+
+
+def _emit_boundary(gm: GraphModule, emittable: set, ordered: list[FxNode],
+                   consumers: dict[FxNode, list[FxNode]],
+                   node_ids: dict[FxNode, int], slots, rewrite_dims: bool,
+                   export_seq: int, gml_nodes: list[Node],
+                   edges: list[Edge]):
+    """建入口/出口/RoPE 表/Mask/KV 全部边界缓冲，返回逐节点发射要查的表。"""
+    # 图的入口与出口要有缓冲区节点：两份参考产物都是这样（ResNet50 两个，
+    # llama2 的 decode block 十个），而且算子节点悬空会被结构校验判为违规。
+    # 入口是没有可映射上游的算子，出口是没有可映射下游的算子。
+    entry_targets = [node for node in ordered
+                     if not _tensor_inputs(node, emittable)]
+    # 作为图输出的 K/V 另建 key/value_cache_out，不进通用出口。
+    graph_kv = {n for n, _ in _graph_kv_outputs(gm, emittable)}
+    exit_sources = [node for node in ordered
+                    if not consumers[node] and node not in graph_kv]
+
+    # 残差旁路：第一条残差 add 的一路往上追到 embedding 就断了。参考把
+    # 这一路接到图入口缓冲（node 1 同时喂 RMSNorm 与第一条残差）。
+    # 入口缓冲的 output_buffer 仍按第一个消费者（RMSNorm）命名；残差自己
+    # 声明 input_buffer_0，规则 2 只要求生产者的名字被某个读者读到。
+    entry_bypass: dict[FxNode, int] = {}
+    for node in ordered:
+        if _op_type_of(node) != "EltwiseAdd":
+            continue
+        if _tensor_inputs(node, emittable):
+            # 只有一路可映射上游 → 另一路是 embedding 旁路。
+            if len(_tensor_inputs(node, emittable)) == 1:
+                entry_bypass[node] = 0
+            break
+    boundary_base = len(ordered) + 3
+    entry_ids = {node: boundary_base + index
+                 for index, node in enumerate(entry_targets)}
+    exit_ids = {node: boundary_base + len(entry_targets) + index
+                for index, node in enumerate(exit_sources)}
+
+    # 旁路挂到**第一个**入口缓冲上（参考的 node 1 就是那个）。
+    first_entry_id = min(entry_ids.values()) if entry_ids else None
+    for node in list(entry_bypass):
+        if first_entry_id is None:
+            entry_bypass.pop(node)
+        else:
+            entry_bypass[node] = first_entry_id
+
+    _emit_entry_buffers(gml_nodes, edges, entry_ids, entry_bypass,
+                        first_entry_id, node_ids, slots, rewrite_dims,
+                        export_seq)
+    _emit_exit_buffers(gml_nodes, exit_ids, node_ids)
+
+    rope_tables, rope_table_names = _emit_rope_tables(
+        gml_nodes, edges, ordered, boundary_base, entry_targets, exit_sources,
+        node_ids, slots, rewrite_dims, export_seq)
+
+    mask_boundary_of, mask_buffer_name = _emit_mask_boundary(
+        gml_nodes, edges, ordered, boundary_base, entry_targets, exit_sources,
+        rope_tables, node_ids, slots, rewrite_dims, export_seq)
+
+    # KV cache 初始平面 + 位置下标 + 写回出口：图是 use_cache=False 导出的，
+    # 这些输入/输出不在 FX 里，按编译期槽位单独建。
+    kv_nodes = [n for n in ordered if KV_DMA_META_KEY in n.meta]
+    kv_cache_of = _emit_kv_cache_inputs(
+        gml_nodes, edges, kv_nodes, boundary_base, entry_targets, exit_sources,
+        rope_tables, mask_buffer_name, node_ids, slots, rewrite_dims)
+    kv_out_of = _emit_kv_cache_out(
+        gml_nodes, edges, kv_nodes, gm, emittable, boundary_base, entry_targets,
+        exit_sources, rope_tables, mask_buffer_name, node_ids, slots,
+        rewrite_dims)
+    # 逐节点发射里判注意力输出是不是 V cache 写回源，还要用这份写回源列表。
+    kv_writers: list[tuple[FxNode, bool]] = [
+        (n, n.meta[KV_DMA_META_KEY].is_key) for n in kv_nodes]
+    if not kv_nodes:
+        kv_writers = _graph_kv_outputs(gm, emittable)
+    return (entry_ids, entry_bypass, exit_ids, graph_kv, rope_tables,
+            rope_table_names, mask_boundary_of, mask_buffer_name, kv_cache_of,
+            kv_out_of, kv_writers)
+
+
+def _emit_operator_nodes(gm: GraphModule, ordered: list[FxNode],
+                         emittable: set, consumers: dict,
+                         node_ids: dict[FxNode, int], slots,
+                         rewrite_dims: bool, export_seq: int,
+                         decode_block_only: bool, phase_source,
+                         rtl_version: str, entry_ids: dict,
+                         entry_bypass: dict, rope_tables: dict,
+                         rope_table_names: dict, mask_boundary_of: dict,
+                         mask_buffer_name, kv_cache_of: dict, kv_out_of: dict,
+                         exit_ids: dict, graph_kv: set, kv_writers: list,
+                         gml_nodes: list[Node], edges: list[Edge]):
+    """逐节点发射算子：按分支调 _emit_* 填 fields，构造 Node 与出边。"""
+    rope_transpose_of, transpose_rope_of = _rope_transpose_pairs(
+        ordered, emittable)
+    emitted_in, emitted_out = _swap_rope_emit_edges(
+        ordered, consumers, rope_transpose_of, emittable)
+    # K 路 RoPE 那个节点也要走 DQ 的写盘路径。收在这里而不是写回
+    # `node.meta`，序列化才是纯函数（见下面赋值处的说明）。
+    extra_dq_specs: dict[int, object] = {}
+    # node_id -> FX 参数名。写盘阶段按它从图里取 f32 权重去量化。
+    weight_params: dict[int, str] = {}
 
     for node in ordered:
         node_id = node_ids[node]
@@ -1440,242 +2362,13 @@ def convert(
         if op_type in _IN_INT8_OPS and not is_static:
             fields["use_dynamic_quantization"] = 1
 
-        # 两个 attention matmul 的硬件配置不同，实测 32/32 各自一致：
-        #   matmul1 (QKᵀ) 吃 K 的转置 -> weights_transpose，定标 1/√head_dim
-        #   matmul2 (PV)  直接吃 V    -> weight，定标 1.0
-        # 这是**数学决定的**（哪个是 QKᵀ 图编译器完全知道），不是排布优化。
-        if role in (ROLE_MATMUL_QK, ROLE_MATMUL_PV):
-            fields.update(hw_table.top_level_fields(
-                "MatMul", transposed=role == ROLE_MATMUL_QK,
-                spec=ACTIVATION_LAYOUT))
-            head = node.meta.get(HEAD_INDEX_META_KEY)
-            if role == ROLE_MATMUL_QK and head is not None:
-                fields["split_channel_number"] = head
-        elif role == ROLE_MASK:
-            fields.update(hw_table.top_level_fields("Mask"))
-        elif role == ROLE_SOFTMAX:
-            fields.update(hw_table.top_level_fields("Softmax"))
-            # 参考把 Softmax 写成 4 维 `[1,1,1,S]`，归约轴是最后一维。
-            fields["axis"] = 3
-            # Softmax 五相：字段族同 DynamicScaling 的处理（见下面 dq_spec
-            # 分支），只是这里没有 dq_spec 那样的图侧标记——role 本身就是
-            # 判据。写盘侧 `write_softmax_phases`（runtime_files.py）已经
-            # 按同一套 `names.phase_*` 函数把 bin 落盘，这里补上 GML 文本里
-            # 该有的引用字段，否则那些 bin 从 GML 的角度看永远是悬空的
-            # （之前就是这样：write_softmax_phases 写了但 GML 没声明任何
-            # `_phase_` 字段去引用它们，交叉校验判成「写了盘但没引用」）。
-            #
-            # **5 入 + 5 出对称结构**（复核 20260921 纠正：上一版这里写
-            # "phase1 没有 output_buffer_phase_1"，那是只看
-            # `prepare_out/txt_files` 层卡字段推出来的，没有去对参考 GML
-            # 文本本身——实测参考 `relay2gml_graph.gml` 的 node 18 逐相都
-            # 声明了 `input_buffer_phase_N` 与 `output_buffer_phase_N`
-            # （N=0..4），`parser_output` 也确实有全部 10 个文件。字段集合
-            # 必须跟 `write_softmax_phases` 逐一对上，那边现在是每相都写
-            # input + output，这里也每相都声明。LUT 只在 phase1（exp 表
-            # 占位）、phase3（倒数表）写。
-            for phase in range(phase_count("Softmax", node.name)):
-                fields.update(hw_table.phase_fields(
-                    "Softmax", phase, spec=ACTIVATION_LAYOUT))
-                _overlay_phase_source(
-                    fields, phase_source, "Softmax", node.name, phase)
-                fields[f"input_buffer_phase_{phase}"] = (
-                    names.phase_input_buffer(node_id, phase))
-                fields[f"output_buffer_phase_{phase}"] = (
-                    names.phase_output_buffer(node_id, phase))
-                fields[f"Scaling_buffer_phase_{phase}"] = (
-                    names.phase_fpsu_scale(node_id, phase))
-                fields[f"Scaling_PS_buffer_phase_{phase}"] = (
-                    names.phase_fpsu_post_shift(node_id, phase))
-                fields[f"Bias_buffer_phase_{phase}"] = (
-                    names.phase_fpsu_bias(node_id, phase))
-            fields["LUT_phase_1"] = names.phase_lut(node_id, 1)
-            fields["LUT_phase_3"] = names.phase_lut(node_id, 3)
+        _emit_role_fields(fields, node, node_id, role, phase_source)
 
 
-        # 输入缓冲区按本节点编号——本节点是这些数据的消费者。多输入算子带槽位号。
-        # `residual_input_buffer` 在 GML 里是重复键（每个输入一条），所以用列表：
-        # writer 会把列表展开成多行同名字段。
-        # MatMul 的第二个 operand 走**权重通路**，不占数据输入槽——所以它只有
-        # 一个数据槽，键名不带槽号（实测 64/64 个 MatMul 都是 `input_buffer`）。
-        # 端口 `inputN_node_id` 仍然两个都要，因为边确实是两条。
-        data_slots = _data_slot_count(fields.get("op_type"), len(inputs))
-        multi = data_slots > 1
-        upstream_ids: list[int] = []
-        for slot, source in enumerate(inputs):
-            if slot < data_slots:
-                slot_index = slot if multi else None
-                # 上游是 phase 型节点（DQ）时，缓冲与 scale 都**引用生产者的
-                # 文件**，不由消费者另起名字：DQ 自命名 output_buffer_<self>，
-                # 而它 phase1 的输出就是这一路的 scale（p1 = p0/256）。
-                # 实测 MatMul 16 -> input_buffer "output_buffer_17.bin"、
-                # input_sf "output_buffer_phase_1_17.bin"（17 是上游 DQ）。
-                # zp 例外，始终由消费者命名（input_zp_16.bin）。
-                #
-                # 中间隔着布局算子（Split / Transpose 等）时同样要穿过去找那个
-                # DQ：缓冲装的是**整张**量化张量，定标是它的逐组向量，两者必须
-                # 出自同一个节点。只认直接上游会让边宽（一个 head 的 128 个元素）
-                # 配上整条 32 组 scale，等于宣称 group_size = 4，与上游 DQ 实际
-                # 的 128 相矛盾（评审 r8 问题 1）。
-                origin = _quant_origin_of(source, emitted_in)
-                if origin is not None:
-                    buffer_name = names.phase_output_buffer_self(
-                        node_ids[origin])
-                    scale_name = names.phase_output_buffer(node_ids[origin], 1)
-                else:
-                    buffer_name = names.data_buffer(node_id, slot_index)
-                    scale_name = names.scale(node_id, slot_index)
-                fields[f"input_buffer_{slot}" if multi else "input_buffer"] = (
-                    buffer_name)
-                if multi and op_type in _NO_TOP_IN_DTYPE:
-                    # 这些算子顶层不写 input dtype，改按槽声明。吃 DQ 输出的
-                    # 槽稍后会被 `upstream_int8` 的收集结果覆盖成 int8。
-                    fields.setdefault(f"input_buffer_{slot}_dtype", "float16")
-                # 纯布局算子（换轴、改形状）不改数值的动态范围，既不带输入
-                # 定标也不带输出定标。Split / Concat 不在其列：参考给它们
-                # 声明了逐槽定标（Split 是那唯一一路），见各自分支。
-                layout = op_type in ("Transpose", "Reshape")
-                if not layout and op_type not in _NO_INPUT_SLOT_SCALE:
-                    sf_key = f"input_{slot}_sf" if multi else "input_sf"
-                    fields[sf_key] = scale_name
-                    fields[f"input_{slot}_zp" if multi else "input_zp"] = (
-                        names.zero_point(node_id, slot_index))
-                    # 参考的 EltwiseAdd 逐槽带 `_sf_dtype`（2/2）。decode 块那条
-                    # 产物是与参考对齐的冻结基线、本次不改它（带入口旁路的那个
-                    # 由旁路分支手写这两份）；全模型这条路的 add 走通用分支，
-                    # 按参考补齐。
-                    if (op_type not in _NO_INPUT_SF_DTYPE
-                            or (op_type == "EltwiseAdd"
-                                and not decode_block_only)):
-                        fields.setdefault(
-                            f"input_{slot}_sf_dtype" if multi
-                            else "input_sf_dtype", "float16")
-            fields[names.port_node_id_key("input", slot)] = node_ids[source]
-            upstream_ids.append(node_ids[source])
-        if inputs:
-            # 同样分两组写：端口 >= 10 的键名多一个下划线。
-            if upstream_ids[:10]:
-                fields[names.residual_buffer_key("input", 0)] = upstream_ids[:10]
-            if upstream_ids[10:]:
-                fields[names.residual_buffer_key("input", 10)] = upstream_ids[10:]
-
-            # MatMul 的第二个 operand 走**权重通路**、不占输入槽，所以
-            # `input_count` 比实际入边少记 1（实测参考产物 64 个 MatMul 全如此，
-            # 且 Σ input_count + MatMul 数 == 边数 这条恒等式依赖它）。
-            if fields["op_type"] == "MatMul":
-                fields["MatMul_input_as_weight"] = 1
-                fields["input_count"] = max(1, len(inputs) - 1)
-                # 第二个 operand 走权重通路：参考 64 个 MatMul 都声明
-                # weight_buffer / weight_sf / weight_zp（int8，尺寸 S×hd）。
-                # 这些不是 get_attr 二维权重，`_weight_param_of` 抓不到。
-                fields["weight_buffer"] = names.weight_buffer(node_id)
-                fields["weight_buffer_dtype"] = "int8"
-                fields["weight_sf"] = names.weight_scale(node_id)
-                fields["weight_sf_dtype"] = "float16"
-                fields["weight_zp"] = names.weight_zero_point(node_id)
-            else:
-                fields["input_count"] = len(inputs)
-
-            # 残差旁路：那一路上游是 embedding（不可发射），边接在图入口缓冲上。
-            # 参考的第一条残差 `input_count` 是 2，两个槽都声明 `input_buffer_N`。
-            if node in entry_bypass:
-                bypass_id = entry_bypass[node]
-                fields.pop("input_buffer", None)
-                fields.pop("input_sf", None)
-                fields.pop("input_zp", None)
-                # 旁路占槽 0（参考 input0_node_id 指入口缓冲），算子上游占槽 1。
-                fields["input_buffer_0"] = names.data_buffer(node_id, 0)
-                fields["input_buffer_0_dtype"] = "float16"
-                fields["input_0_sf"] = names.scale(node_id, 0)
-                fields.setdefault("input_0_sf_dtype", "float16")
-                fields["input_0_zp"] = names.zero_point(node_id, 0)
-                fields["input_buffer_1"] = names.data_buffer(node_id, 1)
-                fields["input_buffer_1_dtype"] = "float16"
-                fields["input_1_sf"] = names.scale(node_id, 1)
-                fields.setdefault("input_1_sf_dtype", "float16")
-                fields["input_1_zp"] = names.zero_point(node_id, 1)
-                fields[names.port_node_id_key("input", 0)] = bypass_id
-                fields[names.port_node_id_key("input", 1)] = upstream_ids[0]
-                fields[names.residual_buffer_key("input", 0)] = (
-                    [bypass_id] + upstream_ids)
-                fields["input_count"] = len(inputs) + 1
-
-            # RoPE 还要把 cos / sin 两张表的边界节点记成输入边：参考的
-            # `input_count` 是 3（源 + sin + cos），下游 DQ 的
-            # `Residual input buffer 0/1/2` 就是这三条。表节点在上面已建好。
-            match = node.meta.get(ROPE_META_KEY)
-            if match is not None and match.cos.op == "get_attr":
-                # 内部键：写盘按它从图里取常量表（槽 1 sin、槽 2 cos）。
-                fields["pim_rope_const"] = (str(match.sin.target), str(match.cos.target),
-                                            match.sin_encoding)
-                # cos/sin 是常量：三槽都声明，入边只有源。
-                fields.pop("input_buffer", None)
-                fields.pop("input_sf", None)
-                fields.pop("input_zp", None)
-                for slot in range(3):
-                    fields[f"input_buffer_{slot}"] = names.data_buffer(node_id, slot)
-                    fields[f"input_buffer_{slot}_dtype"] = "float16"
-            if ROPE_META_KEY in node.meta and rope_tables:
-                match = node.meta[ROPE_META_KEY]
-                table_tensors = [t for t in (match.sin, match.cos)
-                                 if t in rope_tables]
-                table_ids = [rope_tables[t] for t in table_tensors]
-                if table_ids:
-                    # 变成多槎：源占槎 0，sin/cos 占槎 1/2。三个槎都要声明
-                    # `input_buffer_N`（参考如此），写盘侧按这些字段落 bin ——
-                    # 只在表节点写 output_buffer 会让那两个 bin 没人写。
-                    fields.pop("input_buffer", None)
-                    fields.pop("input_sf", None)
-                    fields.pop("input_zp", None)
-                    fields["input_buffer_0"] = names.data_buffer(node_id, 0)
-                    fields["input_buffer_0_dtype"] = "float16"
-                    slot = len(inputs)
-                    for tensor, table_id in zip(table_tensors, table_ids):
-                        fields[names.port_node_id_key("input", slot)] = table_id
-                        # 读表节点已经声明的共享名（`rope_table_names`），
-                        # 不能各自按 `names.data_buffer(node_id, slot)`
-                        # 重新拼——K 锚点落地后，Q 消费者自己拼出来的名字
-                        # 和边界节点实际声明的 `output_buffer` 不再是同一个
-                        # 字符串，读者与生产者就此失去同步（复核 20260921
-                        # 发现的回归，`test_output_buffer_points_at_
-                        # the_consumer` 会挂）。
-                        fields[f"input_buffer_{slot}"] = rope_table_names.get(
-                            tensor, names.data_buffer(node_id, slot))
-                        fields[f"input_buffer_{slot}_dtype"] = "float16"
-                        slot += 1
-                    fields[names.residual_buffer_key("input", 0)] = (
-                        upstream_ids + table_ids)
-                    fields["input_count"] = len(inputs) + len(table_ids)
-
-
-            # Mask 还要把 causal mask 边界节点记成第二路输入：参考的
-            # `input_count` 是 2（bmm1 输出 + causal mask），`Datain file 1`/
-            # `Residual input buffer 1` 就是这条边。边界节点在上面已建好。
-            # 槎 1 的缓冲名**不**按本节点编号——全部头共享同一个文件名
-            # （`mask_buffer_name`，按第一个消费者编号，规则同 RoPE 表）。
-            if node in mask_boundary_of and mask_buffer_name is not None:
-                table_id = mask_boundary_of[node]
-                fields.pop("input_buffer", None)
-                fields.pop("input_sf", None)
-                fields.pop("input_zp", None)
-                fields["input_buffer_0"] = names.data_buffer(node_id, 0)
-                fields["input_buffer_0_dtype"] = "float16"
-                fields["input_buffer_1"] = mask_buffer_name
-                fields["input_buffer_1_dtype"] = "float16"
-                fields[names.port_node_id_key("input", 1)] = table_id
-                fields[names.residual_buffer_key("input", 0)] = (
-                    upstream_ids + [table_id])
-                fields["input_count"] = len(inputs) + 1
-
-        elif node in entry_ids:
-            # 入口算子的上游是入口缓冲节点，字段照常写——否则那个缓冲节点的
-            # output_buffer 找不到读者，规则 2 会判为悬空引用。
-            fields["input_buffer"] = names.data_buffer(node_id)
-            fields["input_sf"] = names.scale(node_id)
-            fields.setdefault("input_sf_dtype", "float16")
-            fields[names.residual_buffer_key("input", 0)] = [entry_ids[node]]
-            fields[names.port_node_id_key("input", 0)] = entry_ids[node]
-            fields["input_count"] = 1
+        upstream_ids = _emit_input_slots(
+            fields, node, node_id, inputs, op_type, emitted_in, node_ids,
+            rope_tables, rope_table_names, mask_boundary_of, mask_buffer_name,
+            entry_bypass, entry_ids, decode_block_only)
 
         # 词嵌入查表。**参考产物无此节点，字段名待求证**——这里按方言
         # （`pim.gather`）的两个操作数名发，缓冲名沿用参考的命名规则：表是
@@ -1702,443 +2395,25 @@ def convert(
                 if dt_name in hw_table.DATA_EXTENSION:
                     fields[ext_key] = hw_table.data_extension(dt_name)
 
-        # 输出缓冲区按**消费者**编号。多个消费者时记第一个，其余靠
-        # residual_output_buffer 列出——参考产物就是这样。
-        downstream = emitted_out[node]
-        if not downstream and node in exit_ids and node not in graph_kv:
-            # 末端算子的输出流向出口缓冲节点，按消费者（即该缓冲节点）编号。
-            fields["output_buffer"] = names.data_buffer(exit_ids[node])
-            fields[names.residual_buffer_key("output", 0)] = [exit_ids[node]]
-            fields[names.port_node_id_key("output", 0)] = exit_ids[node]
-            # 出口边与算子边同一套槽位口径：它就是这个末端算子的输出，
-            # 写导出图的 seq_len 会让出口缓冲按 16 个 token 分配。
-            edges.append(Edge(node_id, exit_ids[node],
-                              _boundary_dims(node, slots, rewrite_dims,
-                                             export_seq)))
-        if downstream:
-            first = downstream[0]
-            first_inputs = emitted_in[first]
-            # 槽号按**消费者**的数据槽规则算，不是它的入边数 ——
-            # 见 _data_slot_count 的说明。
-            first_slots = _data_slot_count(
-                _op_type_of(first), len(first_inputs))
-            # 消费者是接了 causal mask 边界节点的 Mask：它是双槎算子，但
-            # `_data_slot_count` 判不出来（只有具体节点知道自己是否接了那条
-            # 边，见 `mask_boundary_of` 的说明），这里按消费者节点本身查。
-            if first in mask_boundary_of:
-                first_slots = 2
-            index = first_inputs.index(node)
-            slot = index if first_slots > 1 else None
-            # 消费者是 KV_Cache_DMA：三个槽是 (cache, 索引, 新值)，
-            # 真正的数据生产者只占槽 2。不顺移的话生产者写无槽名 /
-            # 槽 0，而消费者声明 `input_buffer_2`，两边悬空。
-            if _op_type_of(first) == "KV_Cache_DMA":
-                slot = 2
-                first_slots = 3
-            # 消费者是带残差旁路的 eltwise：它有两个数据槽，算子上游占槽 1
-            # （槽 0 留给来自图入口缓冲的旁路）。不顺移的话生产者写无槽名、
-            # 消费者只声明 `input_buffer_1`，两边悬空。
-            if first in entry_bypass:
-                slot = index + 1
-                first_slots = max(first_slots, 2)
-            # phase 型节点（带 rtl_version 的 DQ）**自命名** output_buffer，
-            # 其余按消费者编号。实测 37 个自命名节点与 37 个 rtl_version 完全重合：
-            #   DynamicScaling 36 + Llama2ActivationDQ 1 -> output_buffer_<self>
-            #   其余 152 个算子节点 -> input_buffer_<消费者>
-            # 判据就是「有没有 rtl_version」，不需要额外规则。
-            if dq_spec is not None or op_type in _DQ_OPS:
-                # phase 型节点自命名（见 phase_output_buffer_self）。
-                # 不能只看 dq_spec：Llama2ActivationDQ 的标记是在字段
-                # 发射时才打上的，那时 output_buffer 已经写过了。
-                fields["output_buffer"] = (
-                    names.phase_output_buffer_self(node_id))
-            elif index >= first_slots:
-                # 这一路流进消费者的**权重通路**（MatMul 的第二个
-                # operand），不占数据槽，所以按 `weight_buffer_<消费者>`
-                # 命名而不是 `input_buffer_<消费者>`。
-                # 实测 Split 32 -> MatMul 16：Split 的 output_buffer
-                # 是 weight_buffer_187.bin。写成 input_buffer 会悬空 ——
-                # 消费者那侧根本没声明这个槽。
-                fields["output_buffer"] = names.weight_buffer(
-                    node_ids[first])
-            else:
-                # 布局算子把上游 DQ 的定点数据原样传下去时，出口缓冲仍是那个 DQ
-                # 自命名的文件——消费者那侧按同一条规则声明 input_buffer，两边
-                # 必须拼出同一个名字，否则一边悬空一边多余。
-                origin = _quant_origin_of(node, emitted_in)
-                if origin is not None and origin is not node:
-                    fields["output_buffer"] = (
-                        names.phase_output_buffer_self(node_ids[origin]))
-                else:
-                    fields["output_buffer"] = names.data_buffer(
-                        node_ids[first], slot)
+        _emit_output_side(
+            fields, node, node_id, op_type, dq_spec, node_ids, emitted_in,
+            emitted_out, exit_ids, graph_kv, mask_boundary_of, entry_bypass,
+            kv_out_of, edges, slots, rewrite_dims, export_seq)
 
-            # `residual_output_buffer` 与端口字段必须成对出现——三份连接信息
-            # （edge / outputN / residual_*）要同步。原实现只写了 outputN，
-            # 漏了 residual 这一份，对方按它推依赖时会缺边。
-            #
-            # 端口号 >= 10 时键名多一个下划线，所以分两组写（见 gml_names）。
-            plain = [node_ids[c] for c in downstream[:10]]
-            suffixed = [node_ids[c] for c in downstream[10:]]
-            if plain:
-                fields[names.residual_buffer_key("output", 0)] = plain
-            if suffixed:
-                fields[names.residual_buffer_key("output", 10)] = suffixed
-            for index, consumer in enumerate(downstream):
-                fields[names.port_node_id_key("output", index)] = \
-                    node_ids[consumer]
+        weight_param = _emit_scale_fpsu(
+            fields, node, node_id, op_type, gm, dq_spec, rms_norm)
+        dq_out_shape = _emit_dynamic_scaling(
+            fields, node, node_id, dq_spec, slots, rewrite_dims, rtl_version,
+            phase_source)
 
-        if node in kv_out_of:
-            out_id = kv_out_of[node]
-            outs = fields.get(names.residual_buffer_key("output", 0)) or []
-            if not isinstance(outs, list):
-                outs = [outs]
-            if out_id not in outs:
-                outs = list(outs) + [out_id]
-                fields[names.residual_buffer_key("output", 0)] = outs
-                fields[names.port_node_id_key("output", len(outs) - 1)] = out_id
+        _emit_kv_dma(fields, node, node_id, upstream_ids, kv_cache_of)
+        _emit_layout_op(fields, node, node_id, op_type, inputs)
 
-        # 权重按**本节点**编号——它属于节点自己，不属于某条边（规则 2）。
-        # 名字记在 `weight_param` 里（不是 GML 字段，只给写盘用），让写盘阶段
-        # 能从 FX 图取到对应的 f32 张量。
-        # output_sf / output_zp：做计算的算子带，纯布局的不带（见 _OUTPUT_SCALE_OPS）。
-        # DQ 与 RMSNorm 在各自分支里已经写过，这里跳过避免覆盖它们的 dtype。
-        if (op_type in _OUTPUT_SCALE_OPS
-                and dq_spec is None and rms_norm is None):
-            fields["output_sf"] = names.output_scale(node_id)
-            if op_type not in _NO_OUTPUT_SF_DTYPE:
-                fields["output_sf_dtype"] = "float16"
-            fields["output_zp"] = names.output_zero_point(node_id)
+        _emit_rope(fields, node, node_id, op_type, slots, rewrite_dims,
+                   rtl_version, phase_source, extra_dq_specs)
 
-        # FPSU 定标三族。实测哪些算子带它：
-        #   Gemm 7、MatMul 64、KV_Cache_DMA 2（各 1 组）
-        #   EltwiseAdd 2、EltwiseMul 1（各 2 组，逐槽）
-        # 三个文件的宽度各不相同（fp16 / u8 / fp32），对应硬件 FPSU 的三个操作数。
-        if op_type in _FPSU_OPS:
-            # attention 定标（1/√head_dim）由 fuse_pim / split_heads 记在 meta 上。
-            # 用一个**非 GML 字段**把它传给写盘阶段：名字以 pim_ 开头，
-            # `_referenced_buffers` 与序列化器都只认 .bin 结尾的值，所以
-            # 它既不会被当成文件名、也不会写进 GML 文本。
-            scale = node.meta.get(ATTENTION_SCALE_META_KEY)
-            if scale is not None:
-                fields["pim_attention_scale"] = float(scale)
-
-            n_fpsu = _FPSU_SLOTS.get(op_type, 1)
-            for index in range(n_fpsu):
-                suffix = index if n_fpsu > 1 else None
-                fields[f"Scaling_buffer_file_{index}" if suffix is not None
-                       else "Scaling_buffer_file"] = names.fpsu_scale(
-                           node_id, suffix)
-                fields[f"Bias_buffer_file_{index}" if suffix is not None
-                       else "Bias_buffer_file"] = names.fpsu_bias(
-                           node_id, suffix)
-                fields[f"Scaling_PS_buffer_file_{index}" if suffix is not None
-                       else "Scaling_PS_buffer_file"] = names.fpsu_post_shift(
-                           node_id, suffix)
-
-        weight_param = _weight_param_of(node)
-        if weight_param:
-            fields["weight_buffer"] = names.weight_buffer(node_id)
-            fields["weight_sf"] = names.weight_scale(node_id)
-            fields["weight_zp"] = names.weight_zero_point(node_id)
-            # 内部键，不进 GML 文本。编排器用它区分 q/k/v/o/gate/up/down。
-            fields["pim_weight_param"] = weight_param
-            # 次正规保护按权重数值定（厂商 `save_scale` 规则）：只有动态量化的 int4
-            # 投影检查，倍数与写盘那次量化同一口径。
-            if fields.get("use_dynamic_quantization"):
-                multiplier = _subnormal_multiplier_of(gm, weight_param)
-                if multiplier > 1:
-                    fields["weight_sf_multiplier"] = multiplier
-        # DynamicScaling：4 相字段族 + 每相的缓冲与定标系数。
-        # phase 在 GML 里**不是独立节点**，而是同一节点内的 *_phase_<k> 字段。
-        # DynamicScaling 节点的输出宽 = 落盘的那一行，按这个口径给出边形状。
-        dq_out_shape: str | None = None
-        if dq_spec is not None:
-            fields.update(hw_table.top_level_fields("DynamicScaling"))
-            # 节点级字段（不带 _phase_ 后缀）。dtype 说的是**整个节点**的
-            # 输入输出：吃 fp16、吐 int8，与 p3 那一相一致。
-            fields["input_buffer_dtype"] = "float16"
-            fields["input_data_extensions"] = hw_table.data_extension("float16")
-            fields["output_buffer_dtype"] = "int8"
-            fields["output_data_extension"] = hw_table.data_extension("int8")
-            fields["rtl_version"] = rtl_version
-            fields["transpose"] = 1
-            # 两个形状字段。`original_shape` 是被量化张量的形状，
-            # `output_shape_by_group` 把最后一维按 group_size 拆成
-            # `[..., groups, group_size]` —— 硬件按这个分组求 absmax。
-            #
-            # 两者按**落盘口径**写：DQ 落盘的是**一行**（一个 token），
-            # `output_buffer_<self>.bin` 装 numel 个 int8、`output_sf_<self>.bin`
-            # 装 numel/group_size 个 fp16。拿导出图的 [1,16,4096] 去写会声明出
-            # 512 组，而盘上只有 32 组（16 倍错位）。参考 node 12 就是
-            # `[1, 1, 1, 4096]` + `[1, 1, 1, 32, 128]`、output_sf 64 字节；
-            # 注意力分数的组宽也要换成整行的 1024（参考 node 17 是
-            # `[1, 1, 1, 1, 1024]`，不是导出图那一行的 256）。
-            # 小图（hidden != 4096）不改写，两个字段与落盘都用导出形状。
-            dq_group = dq_spec.group_size
-            if rewrite_dims:
-                shape = _shape_tuple_of(node.args[0]) if node.args else None
-                if not shape:
-                    raise ValueError(
-                        f"DQ 节点 {node.name} 取不到被量化张量的形状，"
-                        f"dq_layout 不能拿 0 去猜 hidden")
-                last = int(shape[-1])
-                dq_numel, dq_group = slots.dq_layout(
-                    last, is_attention_scores=dq_spec.is_attention_scores,
-                    group_size=dq_spec.group_size)
-                T = slots.tokens
-                fields["original_shape"] = _shape_literal((1, 1, T, dq_numel))
-                fields["output_shape_by_group"] = _shape_literal(
-                    (1, 1, T, dq_numel // dq_group, dq_group))
-                dq_out_shape = f"1x1x{T}x{dq_numel}"
-            else:
-                shape = _shape_tuple_of(node.args[0]) if node.args else None
-                if shape is not None:
-                    fields["original_shape"] = _shape_literal(shape)
-                    # 注意力分数按行分组：每行 1 组。
-                    groups = (int(shape[-1]) // dq_spec.group_size
-                              if dq_spec.is_attention_scores else dq_spec.groups)
-                    fields["output_shape_by_group"] = _shape_literal(
-                        tuple(shape[:-1]) + (groups, dq_spec.group_size))
-            # 这一路的量化规格：沿最后一维分组，组宽随张量变（attention scores
-            # 整条一组）。三族 spc/spg 由它派生，与组宽同源。
-            dq_layout = QuantLayout("per_group", group_size=dq_group, axis=-1)
-            # 相位数由算子编译器给出（没接上时退回静态表）。
-            for phase in range(phase_count("DynamicScaling", node.name)):
-                fields.update(hw_table.phase_fields(
-                    "DynamicScaling", phase, spec=dq_layout))
-                _overlay_phase_source(
-                    fields, phase_source, "DynamicScaling", node.name, phase)
-                fields[f"input_buffer_phase_{phase}"] = (
-                    names.phase_input_buffer(node_id, phase))
-                fields[f"output_buffer_phase_{phase}"] = (
-                    names.phase_output_buffer(node_id, phase))
-                fields[f"Scaling_buffer_phase_{phase}"] = (
-                    names.phase_fpsu_scale(node_id, phase))
-                fields[f"Scaling_PS_buffer_phase_{phase}"] = (
-                    names.phase_fpsu_post_shift(node_id, phase))
-                fields[f"Bias_buffer_phase_{phase}"] = (
-                    names.phase_fpsu_bias(node_id, phase))
-            # p1 走恒等表、p2 走倒数表（PWLA 拟合，见 contracts/pwla）。
-            fields["LUT_phase_1"] = names.phase_lut(node_id, 1)
-            fields["LUT_phase_2"] = names.phase_lut(node_id, 2)
-            # p3 由 Kantor 做浮点转定点，这是量化真正落定的一相。
-            fields["kantor_A_scale_buffer_file_phase_3"] = (
-                names.phase_kantor_scale(node_id, 3))
-            fields["kantor_A_bias_buffer_file_phase_3"] = (
-                names.phase_kantor_bias(node_id, 3))
-            fields["kantor_A_Shift_buffer_file_phase_3"] = (
-                names.phase_kantor_shift(node_id, 3))
-            # 输出的 requant scale 逐字节等于 phase1 的输出。
-            fields["output_sf"] = names.output_scale(node_id)
-            fields["output_sf_dtype"] = "float16"
-            fields["output_zp"] = names.output_zero_point(node_id)
-
-        # KV_Cache_DMA：定点通路 + updates 那一路的量化参数。
-        kv_dma = node.meta.get(KV_DMA_META_KEY)
-        if kv_dma is not None:
-            fields.update(hw_table.top_level_fields(
-                "KV_Cache_DMA", spec=ACTIVATION_LAYOUT))
-            fields["updates_sf"] = names.kv_updates_scale(node_id)
-            fields["updates_sf_dtype"] = "float16"
-            fields["updates_zp"] = names.kv_updates_zero_point(node_id)
-            # 三个输入槽：0=cache 平面、1=位置下标（int16，L2A 忽略）、2=新值。
-            # 参考 node 28：`input_buffer_0/1/2` 全声明，txt 的
-            # `Original cache file` 取槽 0。单数 `input_buffer` 是错的。
-            fields.pop("input_buffer", None)
-            fields.pop("input_sf", None)
-            fields.pop("input_zp", None)
-            fields["input_buffer_0"] = names.data_buffer(node_id, 0)
-            fields["input_buffer_0_dtype"] = "int8"
-            fields["input_buffer_1"] = names.data_buffer(node_id, 1)
-            fields["input_buffer_1_dtype"] = "int16"
-            fields["use_input_buffer_1"] = "L2A_ignore"
-            fields["input_buffer_2"] = names.data_buffer(node_id, 2)
-            fields["input_buffer_2_dtype"] = "int8"
-            fields["pim_kv_is_key"] = 1 if kv_dma.is_key else 0
-            # 三槽真实入边：cache 平面、位置下标、新值（评审 4 §2.3）。
-            if node in kv_cache_of:
-                cache_id, pos_id = kv_cache_of[node]
-                new_id = upstream_ids[0] if upstream_ids else node_id
-                fields[names.port_node_id_key("input", 0)] = cache_id
-                fields[names.port_node_id_key("input", 1)] = pos_id
-                fields[names.port_node_id_key("input", 2)] = new_id
-                fields[names.residual_buffer_key("input", 0)] = [
-                    cache_id, pos_id, new_id]
-                fields["input_count"] = 3
-
-        if op_type == "Concat":
-            # 32 头沿 heads 维拼接，参考写 axis 1。
-            fields["axis"] = 1
-        if op_type == "Transpose":
-            # llama2 的 K/V 排布交换是 [0, 2, 1, 3]。
-            perm = _transpose_axes_of(node)
-            if perm is not None:
-                # 参考写成带引号的字面量，不是数组字段；序列化器会加引号。
-                fields["axes"] = "[" + ", ".join(str(i) for i in perm) + "]"
-
-        # 布局类算子也带 `kantor_mode`（参考恒为 "off"）：它们落到 Kantor
-        # 单元上直通，字段说的是「这一路不做定点转换」。Split 在下面自己有
-        # 一份，`setdefault` 不覆盖它。
-        if op_type in _LAYOUT_KANTOR_OPS:
-            fields.setdefault("kantor_mode", "off")
-
-        # Split：一进多出，`num_heads` 记输出个数。
-        split = node.meta.get(SPLIT_META_KEY)
-        if split is not None:
-            fields["num_heads"] = str(split.heads)
-            fields["axis"] = 1
-            fields["kantor_mode"] = "off"
-            # 三个 Split 里只有**输入被 DQ 量化过**的那个带这个字段
-            # （参考实测 1 处：吃 Q 路 RoPE-DQ 输出的那个）。判据看直接上游
-            # 的 op_type，与 phase 型节点自命名的判据同源。
-            if any(_op_type_of(source) in _DQ_OPS for source in inputs):
-                fields["use_dynamic_quantization"] = 1
-                # 参考只留 `input_sf` 这一份，`input_zp` 不带。
-                fields.pop("input_zp", None)
-            else:
-                # 参考实测：只有吃 DQ 输出的那一个 Split 带 `input_sf`
-                # （沿用上游的 scale，槽字段之外的一份）；另外两个不带输入
-                # 定标，改为自己发 `output_sf` / `output_zp`。
-                fields.pop("input_sf", None)
-                fields.pop("input_sf_dtype", None)
-                fields.pop("input_zp", None)
-                fields["output_sf"] = names.output_scale(node_id)
-                fields["output_zp"] = names.output_zero_point(node_id)
-
-        # RoPE 折叠节点：一整套子块配置 + 每个子块的定标/零点/Kantor 文件。
-        rope = node.meta.get(ROPE_META_KEY)
-        if rope is not None:
-            is_dq = op_type == "Llama2ActivationDQ"
-            fields.update(hw_table.rope_fields(dq=is_dq))
-            fields["num_heads"] = str(_head_count_of(node))
-            if is_dq:
-                fields["rtl_version"] = rtl_version
-                fields["dq_contraction"] = 1
-                fields["transpose"] = 1
-                # 同样由算子编译器给相位数（查 dq：`*_phase_N` 只对应后 4 相）。
-                for phase in range(phase_count("Llama2ActivationDQ", node.name)):
-                    fields.update(hw_table.phase_fields(
-                        "Llama2ActivationDQ", phase, spec=ACTIVATION_LAYOUT))
-                    _overlay_phase_source(
-                        fields, phase_source, "Llama2ActivationDQ", node.name, phase)
-                    fields[f"input_buffer_phase_{phase}"] = (
-                        names.phase_input_buffer(node_id, phase))
-                    fields[f"output_buffer_phase_{phase}"] = (
-                        names.phase_output_buffer(node_id, phase))
-                    fields[f"Scaling_buffer_phase_{phase}"] = (
-                        names.phase_fpsu_scale(node_id, phase))
-                    fields[f"Scaling_PS_buffer_phase_{phase}"] = (
-                        names.phase_fpsu_post_shift(node_id, phase))
-                    fields[f"Bias_buffer_phase_{phase}"] = (
-                        names.phase_fpsu_bias(node_id, phase))
-                fields["LUT_phase_1"] = names.phase_lut(node_id, 1)
-                fields["LUT_phase_2"] = names.phase_lut(node_id, 2)
-                fields["kantor_A_scale_buffer_file_phase_3"] = (
-                    names.phase_kantor_scale(node_id, 3))
-                fields["kantor_A_bias_buffer_file_phase_3"] = (
-                    names.phase_kantor_bias(node_id, 3))
-                fields["kantor_A_Shift_buffer_file_phase_3"] = (
-                    names.phase_kantor_shift(node_id, 3))
-                # 复用已有的 DQ 写盘路径：这个节点也要 write_dq_phases。
-                #
-                # **不写 `node.meta`**：那会让 `convert()` 改图，同一份图序列化
-                # 两次结果就不同（`_dq_specs` 第二次会多认出这个节点，RoPE 的
-                # `output_sf` 等字段跟着变）。收集到局部 dict 里返回，序列化就是
-                # 纯函数。
-                from graph.quant_pass import DynamicScalingSpec
-                numel = (slots.hidden * slots.tokens if rewrite_dims
-                         else (_numel_of_fx(node) or 128))
-                extra_dq_specs[node_id] = DynamicScalingSpec(
-                    group_size=128, numel=numel,
-                    is_attention_scores=False)
-            for unit, block in hw_table.ROPE_UNITS:
-                fields[f"Scaling_buffer_file_{unit}_{block}"] = (
-                    names.rope_scale(node_id, unit, block))
-                fields[f"Scaling_PS_buffer_file_{unit}_{block}"] = (
-                    names.rope_post_shift(node_id, unit, block))
-            # 每个子块的输出量化参数（含广播那一路）。
-            for block in hw_table.ROPE_SCALE_BLOCKS:
-                fields[f"{block}_sf"] = names.rope_quant_scale(node_id, block)
-                fields[f"{block}_zp"] = (
-                    names.rope_quant_zero_point(node_id, block))
-            # Kantor：cos/sin 各有 A/B 两侧，末段加法只有 A 侧。
-            for block in hw_table.ROPE_KANTOR_BLOCKS:
-                for side in ("A", "B"):
-                    fields[f"Kantor_{side}_{block}_bias_buffer_file"] = (
-                        names.rope_kantor_bias(node_id, block, side))
-                    fields[f"Kantor_{side}_Shift_{block}"] = (
-                        names.rope_kantor_shift(node_id, block, side))
-                # A 侧的 scale 由 B 侧那份承担，实测只有 B 有 scale_buffer。
-                fields[f"Kantor_B_{block}_scale_buffer_file"] = (
-                    names.rope_kantor_scale(node_id, block, "B"))
-            # 末段加法的 Kantor 配置只挂在 K 路那个 `Llama2Activation` 上。
-            # 参考实测：node 30（K 路）带这三项，node 22（Q 路的 DQ）不带，
-            # 只留下 `kantor_mode_Llama2Activation_add`。照抄参考。
-            if not is_dq:
-                for key, fn in (("bias_buffer_file", names.rope_kantor_bias),
-                                ("scale_buffer_file", names.rope_kantor_scale)):
-                    fields[f"Kantor_A_Llama2Activation_add_{key}"] = fn(
-                        node_id, "Llama2Activation_add", "A")
-                fields["Kantor_A_Shift_Llama2Activation_add"] = (
-                    names.rope_kantor_shift(node_id, "Llama2Activation_add",
-                                            "A"))
-            # 两个中间态：x*cos 与 rotate_half(x)*sin。
-            fields["cos_mul_output"] = names.rope_intermediate(node_id, "cos")
-            fields["sin_mul_output"] = names.rope_intermediate(node_id, "sin")
-
-        # RMSNorm 绑在向量单元上，配置走 vpu_params 子块，还带 eps 常量。
-        # 三处 sf 都是 **fp32**（实测 2 个 RMSNorm 节点全是 float32，
-        # 其余算子是 float16）——这是唯一的 dtype 例外。
-        nested: dict[str, dict[str, object]] = {}
-        if rms_norm is not None:
-            # 用 `target`（带点的参数路径）而不是 `name`（下划线化的节点名）——
-            # 写盘时要靠它逐段 getattr 取出真实张量。
-            weight_name = (
-                str(rms_norm.weight_node.target) if rms_norm.weight_node else None)
-            if weight_name:
-                # 一维缩放张量走 weight_buffer，per-tensor 量化。
-                fields["weight_buffer_dtype"] = "int8"
-                fields["weight_buffer"] = names.weight_buffer(node_id)
-                fields["weight_sf"] = names.weight_scale(node_id)
-                fields["weight_zp"] = names.weight_zero_point(node_id)
-                weight_params[node_id] = weight_name
-
-            fields["input_sf_dtype"] = "float32"
-            fields["weight_sf_dtype"] = "float32"
-            # `output_sf` 与下面的 `output_scale_factor_buffer` 是同一个文件：
-            # 参考两个 RMSNorm_vpu 节点都写了顶层这一份，漏了会让下游按
-            # 自己的命名习惯去找一个没人声明的名字。
-            fields["output_sf"] = names.output_scale(node_id)
-            fields["output_sf_dtype"] = "float32"
-            fields["output_zp"] = names.output_zero_point(node_id)
-            fields["RMSNorm_Add_Const"] = names.rms_norm_epsilon(node_id)
-            # 下游是静态量化矩阵乘时，norm 直接量化成 int8 喂它。
-            if any(c.meta.get(STATIC_QUANT_META_KEY) for c in consumers[node]):
-                fields["output_buffer_dtype"] = "int8"
-                fields["output_data_extension"] = hw_table.data_extension("int8")
-                # 内部键：写盘按它取这条 int8 边的标定 scale（norm 输出与矩阵乘输入共用）。
-                fields["pim_static_quant_input"] = node.name
-            # 向量单元参数以算子编译器读回的为准，没接上时退回实测常量。
-            vpu_axis = -1
-            use_scaling = 0
-            if phase_source is not None:
-                if (got := phase_source.op_value(
-                        node.name, "normalize", "vpu-axis")) is not None:
-                    vpu_axis = got
-                if (got := phase_source.op_value(
-                        node.name, "normalize", "use-scaling")) is not None:
-                    use_scaling = got
-            fields["Use_Scaling"] = use_scaling
-            nested["vpu_params"] = {
-                # -1 表示沿最后一维归约，实测如此。
-                "Vpu_Axis": vpu_axis,
-                "input_scale_factor_buffer": names.scale(node_id),
-                "output_scale_factor_buffer": names.output_scale(node_id),
-                "Weights_buffer_file": names.weight_buffer(node_id),
-                "weights_scaling_buffer_file": names.weight_scale(node_id),
-                "bias_buffer_file": names.rms_norm_epsilon(node_id),
-            }
+        nested = _emit_rms_norm(fields, node, node_id, rms_norm, consumers,
+                                phase_source, weight_params)
 
         # 参考给矩阵单元的两类算子多写一个 `A`，值逐节点等于 `input0_node_id`
         # （实测 71/71 相等）：同一个操作数，矩阵单元那边按 A 侧称呼。
@@ -2148,105 +2423,63 @@ def convert(
         if op_type in ("MatMul", "Gemm") and "input0_node_id" in fields:
             fields["A"] = fields["input0_node_id"]
 
-        if op_type == "Gemm":
-            is_v = _feeds_value_cache(node, kv_writers)
-            fields.update(hw_table.top_level_fields(
-                "Gemm", output_dtype="int8" if is_v else "float16",
-                spec=ACTIVATION_LAYOUT))
-            if is_static:
-                # 静态量化：上游给 int8，权重 int8，定点累加后由 FPSU 转回 fp16。
-                # FPSU 模式以算子编译器读回的为准；只有没接算子编译器时用实测值。
-                fpsu = "fixed2float"
-                if phase_source is not None:
-                    plan = phase_source.plan(node.name, "static_matmul")
-                    if plan is None or not plan.fpsu_mode_name:
-                        raise ValueError(f"{node.name}: 算子编译器没有给出 "
-                                         "static_matmul 的 FPSU 模式")
-                    fpsu = plan.fpsu_mode_name
-                fields.update(nmu_mode="fixed_point", fpsu_mode=fpsu,
-                              weight_buffer_dtype="int8")
-                source = next(a for a in node.all_input_nodes if a.op != "get_attr")
-                fields["pim_static_quant_input"] = source.name
-            if is_v:
-                fields["kantor_A_spc"] = 1
-                fields["kantor_A_scale_axis"] = 1
-                fields["kantor_A_spg"] = 0
-                fields["kantor_A_scale_buffer_file"] = names.kantor_scale(node_id)
-                fields["kantor_A_bias_buffer_file"] = names.kantor_bias(node_id)
-                fields["kantor_A_Shift"] = names.kantor_shift(node_id)
-            if any(c[-1].get("activation_op_type") == "Silu"
-                   for c in _contraction_of(node) if isinstance(c[-1], dict)):
-                fields["activation_lut_file"] = names.activation_lut(node_id)
-                fields["activation_mode"] = 0
-                fields["activation_special_operators"] = 0
-                fields["flp_min_exp"] = 10
-                fields["flp_max_exp"] = 17
-                fields["flp_mantisa"] = 3
-        if op_type == "EltwiseMul":
-            fields.update(hw_table.top_level_fields(
-                "EltwiseMul", spec=ACTIVATION_LAYOUT))
-            fields["kantor_A_bias_buffer_file"] = names.kantor_bias(node_id, "A")
-            fields["kantor_A_Shift"] = names.kantor_shift(node_id, "A")
-            fields["kantor_B_scale_buffer_file"] = names.kantor_scale(node_id, "B")
-            fields["kantor_B_bias_buffer_file"] = names.kantor_bias(node_id, "B")
-            fields["kantor_B_Shift"] = names.kantor_shift(node_id, "B")
-        if op_type == "EltwiseAdd":
-            fields.update(hw_table.top_level_fields(
-                "EltwiseAdd", spec=ACTIVATION_LAYOUT))
+        _emit_matmul_family(fields, node, node_id, op_type, is_static,
+                            kv_writers, phase_source)
 
-        contraction = _contraction_of(node, node_id)
-        semantic = _semantic_gml_name(op_type, node, node_id, weight_param, role)
-        if semantic:
-            fields["label"] = semantic
-            fields["name"] = semantic
-        gml_node = Node(node_id, fields, contraction, nested)
-        if weight_param:
-            weight_params[node_id] = weight_param
-        # 上游是 DQ 的输入槽，dtype 覆盖成 int8（放最后，压过默认的 fp16）。
-        if upstream_int8:
-            gml_node.fields.update(upstream_int8)
-            gml_node.fields['input_data_extensions'] = (
-                hw_table.data_extension('int8'))
-        gml_nodes.append(gml_node)
+        _finalize_and_edges(
+            node, node_id, op_type, role, weight_param, fields, upstream_int8,
+            nested, gml_nodes, weight_params, emitted_out, dq_out_shape, slots,
+            rewrite_dims, export_seq, emittable, node_ids, edges)
 
-        # 边带形状，节点不带。dims 按编译期槽位，不按导出图 seq_len。
-        # DQ 的输出是它自己那一行（与 output_buffer_<self>.bin 同源），
-        # 不按导出图的 seq_len 摊开。
-        out_node = node
-        # RoPE 吸收了其后的换轴时，出边按换轴后的形状写。
-        if ROPE_META_KEY in node.meta:
-            out_node = next((u for u in node.users
-                             if u.meta.get(ABSORBED_META_KEY)
-                             and u.target is torch.ops.aten.transpose.int), node)
-        shape = dq_out_shape or _slot_dims(
-            op_type, role, slots, _shape_of(out_node), rewrite=rewrite_dims,
-            export_seq=export_seq)
-        for consumer in downstream:
-            dims = shape
-            # KV 写回的**新值槽**（槽 2）落盘的是 1 个 token 的 nh×hd
-            # （参考 `input_buffer_2` 边是 `1x32x1x128`、文件 4096 字节）。
-            if rewrite_dims and KV_DMA_META_KEY in consumer.meta:
-                dims = f"1x{slots.heads}x1x{slots.head_dim}"
-            # K 路：参考在 KV DMA 与 Split 之间有一个 Transpose，把
-            # `1x32x1024x128` 转成 `1x32x128x1024` 再切。我方把转置折进了
-            # Split，入边仍是未转置的缓存平面。元素数相同，尺寸检查看不见。
-            # 把这条边改成参考的 Kᵀ 平面，让 Split 的输入与出边同一套布局。
-            elif (rewrite_dims and op_type == "KV_Cache_DMA"
-                  and consumer.meta.get(SPLIT_META_KEY) is not None
-                  and node.meta.get(KV_DMA_META_KEY) is not None
-                  and node.meta[KV_DMA_META_KEY].is_key):
-                dims = f"1x{slots.heads}x{slots.head_dim}x{slots.seq}"
-            # Split 的 32 路出边按消费者角色分三份：Q / Kᵀ / V。
-            # 三个 Split 共用一个 op_type，按生产者形状改写会把 96 条边
-            # 全写成 KV cache 全量（`1x32x1024x128`），参考是
-            # `1x1x1x128`×32 + `1x1x128x1024`×32 + `1x1x1024x128`×32。
-            elif rewrite_dims and op_type == "Split":
-                dims = _split_out_dims(node, consumer, emittable, slots)
-            if not dims:
-                raise ValueError(
-                    f"{node.name} -> {consumer.name} 这条边的 dims 算不出来。"
-                    f"形状可知，写 unknown 只会让缓冲按 1 个元素分配")
-            edges.append(Edge(node_id, node_ids[consumer], dims))
+    return weight_params, extra_dq_specs
+
+
+def convert(
+    gm: GraphModule, *, version: str = GML_VERSION, phase_source=None,
+    decode_block_only: bool = False,
+    slots: CompileSlots | None = None,
+    placed_elem_bytes=None,
+) -> tuple[list[Node], list[Edge], dict[int, str], dict[int, object]]:
+    """把融合后的图转成 GML 节点与边。
+
+    要求 `gm` 已经跑过 `graph.fuse.fuse_graph`：图里若还有独立激活节点，
+    GML 无法表达，这里会直接抛。
+
+    `phase_source` 是 `opcompiler_bridge.phase_source.PhaseSource`：**相位数的
+    真源**。给了它，每个多相算子发几套 `*_phase_N` 字段就由算子编译器
+    （FlagTree 的 `-pim-expand-phases`）决定；没给则退回
+    `contracts.gml_quant.PHASE_COUNTS` 静态表。
+
+    两条路径当前产出**相同**的 GML，因为算子编译器算出的相位数与静态表一致
+    ——这正是 `phase_source.cross_check()` 在保证的。但依赖是真的：pass 若改了
+    相位结构，GML 的字段套数会跟着变。
+
+    `slots` 是编译期槽位。边的 dims、KV cache 边界节点按它写，不按导出图的
+    seq_len（prepare_out 的尺寸真源，见 contracts.compile_slots）。
+    """
+    slots = slots or DEFAULT_SLOTS
+    emittable, ordered, rewrite_dims, export_seq, rtl_version, node_ids = (
+        _prepare_graph(gm, phase_source, decode_block_only))
+
+    consumers: dict[FxNode, list[FxNode]] = {node: [] for node in ordered}
+    for node in ordered:
+        for source in _tensor_inputs(node, emittable):
+            consumers[source].append(node)
+
+    gml_nodes: list[Node] = []
+    edges: list[Edge] = []
+    (entry_ids, entry_bypass, exit_ids, graph_kv, rope_tables, rope_table_names,
+     mask_boundary_of, mask_buffer_name, kv_cache_of, kv_out_of,
+     kv_writers) = _emit_boundary(
+        gm, emittable, ordered, consumers, node_ids, slots, rewrite_dims,
+        export_seq, gml_nodes, edges)
+
+    weight_params, extra_dq_specs = _emit_operator_nodes(
+        gm, ordered, emittable, consumers, node_ids, slots, rewrite_dims,
+        export_seq, decode_block_only, phase_source, rtl_version, entry_ids,
+        entry_bypass, rope_tables, rope_table_names, mask_boundary_of,
+        mask_buffer_name, kv_cache_of, kv_out_of, exit_ids, graph_kv,
+        kv_writers, gml_nodes, edges)
 
     # dtype 收尾：布局算子要沿边传播，所以必须等全部节点发射完再统一盖章。
     _stamp_dtypes(gml_nodes, placed_elem_bytes)

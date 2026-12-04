@@ -70,7 +70,7 @@ def test_preempted_mid_prefill_restarts_from_zero() -> None:
     slot.valid_len = 4
 
     worker._sync_cached(_cached(0, [[5, 6, 7]], PROMPT, resumed=True))
-    assert slot.blocks.slots == [5, 6, 7]
+    assert slot.blocks.block_ids == [5, 6, 7]
     assert slot.valid_len == 0 and not slot.is_prefill_done
     assert slot.prompt_ids == PROMPT
 
@@ -84,7 +84,7 @@ def test_resumed_with_cached_prefix_keeps_computed_length() -> None:
     slot.valid_len = len(PROMPT)
 
     worker._sync_cached(_cached(8, [[5, 6, 7]], PROMPT, resumed=True))
-    assert slot.blocks.slots == [5, 6, 7]
+    assert slot.blocks.block_ids == [5, 6, 7]
     assert slot.valid_len == 8 and not slot.is_prefill_done
 
 
@@ -319,7 +319,7 @@ def _retain_worker(shadow_free: list, copies: list) -> PIMWorker:
 def test_shadow_restore_full_block_table_copies_every_block() -> None:
     """完整新块表恢复：每个影子块逐一拷进对应新块号，全部落位才回池。
 
-    review round04 问题 1 的复现：旧实现把 len(slot.blocks.slots) 当已排空
+    review round04 问题 1 的复现：旧实现把 len(slot.blocks.block_ids) 当已排空
     前缀，完整块表时零拷贝就释放全部影子块——KV 数据从未落进新块号。
     """
     copies: list = []
@@ -546,7 +546,7 @@ def test_replay_preempted_without_shadow_invalidates_replay() -> None:
     # 恢复（无快照）：按 computed=0 整体复位，与普通重算路径同一出口。
     worker._sync_cached(_cached(0, [[20, 21, 22]], PROMPT + [7], resumed=True))
     assert slot.valid_len == 0 and not slot.is_prefill_done
-    assert slot.blocks.slots == [20, 21, 22]
+    assert slot.blocks.block_ids == [20, 21, 22]
     assert worker.recomputed_tokens == 12
 
 
@@ -569,7 +569,7 @@ def test_full_drained_replay_keeps_state_without_new_preemption() -> None:
 
     worker._sync_cached(_cached(4, [(13,)], PROMPT + [7], resumed=False))
     assert slot.replay_remaining == 8 and slot.valid_len == 12
-    assert slot.blocks.slots == [10, 11, 12, 13]
+    assert slot.blocks.block_ids == [10, 11, 12, 13]
 
 
 def test_replay_preempted_shadow_exhausted_recovers_by_recompute(

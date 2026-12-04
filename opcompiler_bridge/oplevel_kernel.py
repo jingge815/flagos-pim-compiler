@@ -346,7 +346,7 @@ def lut_kernel(func: str, shape: tuple[int, ...], kind: str,
   }}"""
 
 
-def eltwise_kernel(func: str, shape: tuple[int, ...], kind: str,
+def eltwise_kernel(func: str, shape: tuple[int, ...], variant: str,
                    dtype: str = _F16, trailing_activation: str | None = None) -> str:
     """逐元素二元运算。两槽形态打印与旧糖一致，成本抽取按 mnemonic 计数。
 
@@ -361,7 +361,7 @@ def eltwise_kernel(func: str, shape: tuple[int, ...], kind: str,
         act = str(trailing_activation).lower()
         return f"""  tt.func @{func}(%a: {ty}, %b: {ty}) {{
     %y = pim.eltwise %a, %b
-       {{kind = #pim.eltwise<{kind}>,
+       {{kind = #pim.eltwise<{variant}>,
          datapath = #pim.datapath<nmuMode = floating_point, scaleMode = floating_point>}}
        : {ty}, {ty} -> {ty}
     %z = pim.lut %y {{kind = #pim.activation<{act}>}} : {ty} -> {ty}
@@ -369,7 +369,7 @@ def eltwise_kernel(func: str, shape: tuple[int, ...], kind: str,
   }}"""
     return f"""  tt.func @{func}(%a: {ty}, %b: {ty}) {{
     %y = pim.eltwise %a, %b
-       {{kind = #pim.eltwise<{kind}>,
+       {{kind = #pim.eltwise<{variant}>,
          datapath = #pim.datapath<nmuMode = floating_point, scaleMode = floating_point>}}
        : {ty}, {ty} -> {ty}
     tt.return

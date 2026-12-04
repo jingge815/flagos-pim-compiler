@@ -26,7 +26,8 @@ from contracts.gml_hw_table import DATA_EXTENSION
 from contracts.graph_meta import SPEC_META_KEY
 from contracts.pim_tensor_spec import PIMTensorSpec, Placement
 from graph.partition import partition_graph
-from graph.spec_prop import llama_shard_config, propagate_specs
+from graph.spec_prop import propagate_specs
+from graph.strategy import llama_strategy
 from tests.test_partition import _export_random_llama
 from tests.test_spec_prop import REPLICATE
 
@@ -41,12 +42,14 @@ def _partitioned() -> tuple:
     """导出一个小 llama、切分并传播规格 —— dtype 要在这一步之后可查。"""
     gm = _export_random_llama()
     partition_graph(gm)
-    strategy = llama_shard_config(
+    strategy = llama_strategy(
         2,
+        num_stages=1,
         num_heads=_NUM_HEADS,
         num_kv_heads=_NUM_HEADS,
         intermediate_size=_INTERMEDIATE_SIZE,
         vocab_size=_VOCAB_SIZE,
+        num_layers=1,
     )
     edges = propagate_specs(gm, strategy)
     return gm, strategy, edges
@@ -196,7 +199,7 @@ def _spec(*, dtype: str, quant: QuantLayout | None) -> PIMTensorSpec:
 
     单维校验不覆盖 host / DPU 的 shard 约束，这里用 host 形态避免干扰。
     """
-    return PIMTensorSpec("host", REPLICATE, "transient", None, {}, None,
+    return PIMTensorSpec("host", REPLICATE, "transient", {}, None,
                          dtype=dtype, quant=quant)
 
 
@@ -247,8 +250,8 @@ def test_a_shard_dim_beyond_the_local_rank_is_rejected() -> None:
 
     detail = TensorShardDetail(dpu_id=0, shard_dim=2, start_idx=0, end_idx=4,
                                local_shape=(4, 8))   # 秩 2，切分维 2 越界
-    spec = PIMTensorSpec(device="dpu", placement=Placement("Shard", dim=2),
-                         residency="transient", pinned_dpu_id=None,
+    spec = PIMTensorSpec(device="dpu", placement=Placement("shard", dim=2),
+                         residency="transient",
                          shard_map={0: detail}, reduce_type=None,
                          dtype="float16")
     node = _Node({SPEC_META_KEY: spec})

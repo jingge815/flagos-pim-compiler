@@ -30,7 +30,7 @@ class EventScheduler:
     保留的价值是逐命令形状绑定与统一的动态入口。
     """
 
-    def __init__(self, plan: ExecutionPlan, hal, ctx=None) -> None:
+    def __init__(self, plan: ExecutionPlan, hal, ctx) -> None:
         self.plan = plan
         self.hal = hal
         self.ctx = ctx
@@ -78,15 +78,9 @@ class EventScheduler:
     def _shape_env(self) -> dict[str, int]:
         """本次执行的符号维取值；包络执行时不绑定。
 
-        提交线程没有安装 ExecutionContext（只有 worker 线程装），ctx 路径
-        要直接读调度器自己持有的 ctx，不能走 hal 的线程局部回退。
+        提交线程没有安装 ExecutionContext（只有 worker 线程装），所以要
+        直接读调度器自己持有的 ctx。
         """
-        if self.ctx is None:
-            env = getattr(self.hal, "bound_shape_env", None)
-            if env is not None:
-                return dict(env)
-            tokens = self.hal.bound_shape_tokens
-            return {"T": int(tokens)} if tokens else {}
         if self.ctx.envelope_shapes:
             return {}
         env = {}

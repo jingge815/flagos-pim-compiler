@@ -104,8 +104,8 @@ def _torch_dtypes() -> dict:
     return _TORCH_DTYPES
 
 
-def _triton_opt() -> Path:
-    """返回带有 PIM 降级 pass 的 ``triton-opt`` 路径。"""
+def triton_opt_path() -> Path:
+    """返回带有 PIM 降级 pass 的 ``triton-opt`` 路径；OPCOMPILER_TRITON_OPT 覆盖。"""
     override = os.environ.get("OPCOMPILER_TRITON_OPT")
     if override:
         return Path(override)
@@ -132,7 +132,7 @@ def _compiler_fingerprint() -> str:
     # 降级 pass 编进两份产物：`triton-opt` 给离线编译用，`libtriton.so` 是
     # 进程内实际加载的那份。只盯其中一个，另一个被单独重编时缓存不会失效，
     # 运行时就会拿旧内核的产物去对拍。
-    for tool in (_triton_opt(), _loaded_libtriton()):
+    for tool in (triton_opt_path(), _loaded_libtriton()):
         if tool is not None and tool.is_file():
             stat = tool.stat()
             digest.update(f"{tool}:{stat.st_size}:{stat.st_mtime_ns}".encode())
@@ -156,7 +156,7 @@ def _cache_key(request: OpCompileRequest) -> str:
     payload = (
         f"{request.op}:{request.arg_shapes}:{request.dtype}:"
         f"{request.num_tasklets}:{request.group_size}:{request.activation}:"
-        f"{request.kind}:{request.tail_card_value}:{request.sf_multiplier}:"
+        f"{request.variant}:{request.tail_card_value}:{request.sf_multiplier}:"
         f"{request.out_dtype}:"
         f"{request.hardware.to_payload()}:"
         # `shard` 必须在内：它改变下发文本（多 DPU 时加硬件属性与
@@ -307,7 +307,7 @@ def _run_triton_opt(ttir: str, hardware: PIMHardwareConfig,
                                  mram_offset=mram_offset,
                                  align_bytes=align_bytes)
     opts = pim_options()
-    triton_opt = _triton_opt()
+    triton_opt = triton_opt_path()
     if not triton_opt.is_file():
         raise ToolchainUnavailable(
             f"找不到带 pim-lower-to-emitc 的 triton-opt: {triton_opt}\n"
@@ -542,6 +542,305 @@ def _attach_layout(body: str, *, shard, num_tasklets: int) -> str:
     return body
 
 
+def _mlir_matmul(request: OpCompileRequest) -> str:
+    """matmul：int8+group_size 走 w4a8 投影，float16 走注意力矩阵乘。"""
+    # 两个操作数都是 i8，所以不走下面那条 fp16 检查：int4 按 1 字节/元素
+    # 存、符号扩展到 [-8, 7]，相位缓冲那一套与它无关。
+    if len(request.arg_shapes) != 2:
+        raise ValueError(
+            f"matmul 契约要求 arg_shapes=[(M, K), (K, N)]，收到 "
+            f"{request.arg_shapes!r}"
+        )
+    (m, k), (k2, n) = request.arg_shapes
+    if k != k2:
+        raise ValueError(
+            f"matmul 两个操作数的收缩维对不上：{k} != {k2}")
+    if request.group_size and k % request.group_size:
+        raise ValueError(
+            f"收缩维 {k} 不是 group_size {request.group_size} 的整数倍，"
+            f"最后一组会短一截"
+        )
+    # 元素类型由 `dtype` 定：`int8` 是 w4a8 投影（两个操作数都是 i8，
+    # int4 按 1 字节/元素存、符号扩展到 [-8, 7]），`float16` 是注意力
+    # 那两个矩阵乘（两个操作数都是 fp16 激活，没有权值侧）。
+    fp16 = request.dtype in ("float16", "bfloat16")
+    if fp16 and request.group_size:
+        raise ValueError("fp16 的矩阵乘没有权值侧，不能带 group_size")
+    body = matmul_kernel("kernel", m, k, n, request.group_size,
+                         activation=request.activation,
+                         sf_multiplier=request.sf_multiplier,
+                         fp16=fp16)
+    return _module_text(body, request)
+
+
+def _mlir_reduce(request: OpCompileRequest) -> str:
+    """reduce：group_size 给归约轴，缺省沿最后一维。"""
+    if len(request.arg_shapes) != 1:
+        raise ValueError(
+            f"reduce 契约要求 arg_shapes=[输入形状]，收到 {request.arg_shapes!r}")
+    shape = tuple(request.arg_shapes[0])
+    axis = request.group_size if request.group_size is not None else -1
+    if axis < 0:
+        axis += len(shape)
+    if not 0 <= axis < len(shape):
+        raise ValueError(f"reduce 的轴 {axis} 超出形状 {shape}")
+    body = reduce_kernel("kernel", shape, axis,
+                         _CONTRACT_DTYPES[request.dtype])
+    return _module_text(body, request)
+
+
+def _mlir_lut(request: OpCompileRequest) -> str:
+    """lut：activation 给查表种类，缺省 silu。"""
+    if len(request.arg_shapes) != 1:
+        raise ValueError(
+            f"lut 契约要求 arg_shapes=[输入形状]，收到 {request.arg_shapes!r}")
+    kind = request.activation or "silu"
+    body = lut_kernel("kernel", tuple(request.arg_shapes[0]), kind,
+                      _CONTRACT_DTYPES[request.dtype])
+    return _module_text(body, request)
+
+
+def _mlir_eltwise(request: OpCompileRequest) -> str:
+    """eltwise：kind 给运算种类（add/mul/sub），两槽必须同形。"""
+    if len(request.arg_shapes) != 2:
+        raise ValueError(
+            f"eltwise 契约要求 arg_shapes=[左, 右]，收到 {request.arg_shapes!r}")
+    if tuple(request.arg_shapes[0]) != tuple(request.arg_shapes[1]):
+        raise ValueError(
+            f"eltwise 两槽同形；收到 {request.arg_shapes!r}。广播形态没有"
+            f"编译内核——广播索引要按两个形状算，不是一层循环能覆盖的")
+    # 运算变体由请求给。缺省是 `add`（残差加那条路径的既有行为），
+    # 但 `mul` 必须能表达——门控乘与 RoPE 乘都在图上。
+    variant = request.variant or "add"
+    if variant not in ("add", "mul", "sub"):
+        raise ValueError(
+            f"eltwise 只覆盖 add / mul / sub，收到 variant={variant!r}")
+    body = eltwise_kernel("kernel", tuple(request.arg_shapes[0]), variant,
+                          _CONTRACT_DTYPES[request.dtype])
+    return _module_text(body, request)
+
+
+def _mlir_kv_cache(request: OpCompileRequest) -> str:
+    """kv_cache：新值散写进缓存槽；group_size 非 0 表示散写。"""
+    # arg_shapes=[新值形状, (缓存元素数,)]；group_size 非 0 表示散写。
+    if len(request.arg_shapes) != 2:
+        raise ValueError(
+            f"kv_cache 契约要求 arg_shapes=[新值形状, (缓存元素数,)]，收到 "
+            f"{request.arg_shapes!r}")
+    value_shape = tuple(request.arg_shapes[0])
+    cache_shape = request.arg_shapes[1]
+    if len(cache_shape) != 1:
+        raise ValueError(
+            f"kv_cache 第二个形状只放缓存元素数，收到 {cache_shape!r}")
+    cache_elems = int(cache_shape[0])
+    if cache_elems < _prod(value_shape):
+        raise ValueError(
+            f"缓存 {cache_elems} 个元素装不下一次写的 {_prod(value_shape)} 个")
+    # 元素类型跟着请求的 dtype 走：量化后的 KV 是 i8，运行时那条
+    # 浮点 KV 路径是 f16。写死 i8 会让后者的元素数差一倍。
+    elem = {"float16": "f16", "float32": "f32"}.get(request.dtype, "i8")
+    body = kv_cache_kernel("kernel", value_shape, cache_elems,
+                           indexed=bool(request.group_size), elem=elem)
+    return _module_text(body, request)
+
+
+def _mlir_paged_attn(request: OpCompileRequest) -> str:
+    """paged_attn：一个头的分页注意力；槽几何三字段必须齐且整除。"""
+    # arg_shapes=[q 形状, (缓存元素数,), (块表表项数,)]。q 是一个头的
+    # `(tokens, head_dim)`：每个头单独调一次，内核缓存才能在头之间共用。
+    if len(request.arg_shapes) != 3:
+        raise ValueError(
+            f"paged_attn 契约要求 arg_shapes=[(tokens, head_dim), "
+            f"(缓存元素数,), (块表表项数,)]，收到 {request.arg_shapes!r}")
+    q_shape = tuple(request.arg_shapes[0])
+    if len(q_shape) != 2:
+        raise ValueError(f"paged_attn 的 q 必须是二维，收到 {q_shape!r}")
+    cache_elems = int(tuple(request.arg_shapes[1])[0])
+    max_blocks = int(tuple(request.arg_shapes[2])[0])
+    kv_slot_tokens = request.kv_slot_tokens
+    slot_elems = request.slot_elems
+    if kv_slot_tokens is None or slot_elems is None or request.scale is None:
+        raise ValueError(
+            "paged_attn 需要 kv_slot_tokens / slot_elems / scale 三个字段")
+    if kv_slot_tokens <= 0 or slot_elems <= 0:
+        raise ValueError(
+            f"槽几何必须是正数，收到 kv_slot_tokens={kv_slot_tokens}, "
+            f"slot_elems={slot_elems}")
+    if slot_elems % kv_slot_tokens:
+        raise ValueError(
+            f"槽元素数 {slot_elems} 不是槽 token 数 {kv_slot_tokens} 的整数倍")
+    row_elems = slot_elems // kv_slot_tokens
+    if row_elems % q_shape[1]:
+        raise ValueError(
+            f"一槽一行 {row_elems} 个元素装不下 head_dim {q_shape[1]} 的整头")
+    if cache_elems % slot_elems:
+        raise ValueError(
+            f"缓存 {cache_elems} 个元素不是槽长 {slot_elems} 的整数倍")
+    # 内核里的地址是 i32 元素偏移：槽号乘槽长再加平面偏移，最坏接近两倍。
+    # 超出就编不下来——静默回绕会把读写落到池子之外。
+    if cache_elems > 2**30:
+        raise ValueError(
+            f"槽池 {cache_elems} 个元素超出 paged_attn 的 i32 寻址范围")
+    body = paged_attn_kernel("kernel", q_shape, cache_elems, max_blocks,
+                             kv_slot_tokens, slot_elems, request.scale)
+    return _module_text(body, request)
+
+
+def _mlir_split_heads(request: OpCompileRequest) -> str:
+    """split_heads：group_size 给头数，沿轴 1（一维输入沿轴 0）。"""
+    if len(request.arg_shapes) != 1:
+        raise ValueError(
+            f"split_heads 契约要求 arg_shapes=[输入形状]，收到 "
+            f"{request.arg_shapes!r}")
+    shape = tuple(request.arg_shapes[0])
+    heads = request.group_size or 0
+    if heads <= 0:
+        raise ValueError(f"split_heads 需要 group_size 给头数，收到 {heads!r}")
+    axis = 1 if len(shape) > 1 else 0
+    if shape[axis] % heads:
+        raise ValueError(
+            f"轴 {axis} 长 {shape[axis]} 分不出 {heads} 个整头")
+    body = split_heads_kernel("kernel", shape, axis, heads)
+    return _module_text(body, request)
+
+
+def _mlir_transpose(request: OpCompileRequest) -> str:
+    """transpose：arg_shapes=[形状, 轴序]，轴序必须是排列。"""
+    if len(request.arg_shapes) != 2:
+        raise ValueError(
+            f"transpose 契约要求 arg_shapes=[形状, 轴序]，收到 "
+            f"{request.arg_shapes!r}"
+        )
+    shape, axes = request.arg_shapes
+    if sorted(axes) != list(range(len(shape))):
+        raise ValueError(f"轴序 {axes} 不是 {len(shape)} 维的排列")
+    body = transpose_kernel("kernel", tuple(shape), tuple(axes))
+    return _module_text(body, request)
+
+
+def _mlir_reshape(request: OpCompileRequest) -> str:
+    """reshape：arg_shapes=[原形状, 新形状]，两侧元素数相同。"""
+    if len(request.arg_shapes) != 2:
+        raise ValueError(
+            f"reshape 契约要求 arg_shapes=[原形状, 新形状]，收到 "
+            f"{request.arg_shapes!r}"
+        )
+    shape, out_shape = request.arg_shapes
+    if _prod(shape) != _prod(out_shape):
+        raise ValueError(
+            f"reshape 两侧元素数必须相同：{_prod(shape)} != {_prod(out_shape)}")
+    body = reshape_kernel("kernel", tuple(shape), tuple(out_shape))
+    return _module_text(body, request)
+
+
+def _mlir_concat(request: OpCompileRequest) -> str:
+    """concat：group_size 给拼接轴，其余维必须一致。"""
+    # 最后一维是轴号；前面若干维是各输入的形状。
+    if len(request.arg_shapes) < 2:
+        raise ValueError(
+            f"concat 契约要求 arg_shapes=[形状0, 形状1, ...] 且 axis 由 "
+            f"group_size 之外的字段给；收到 {request.arg_shapes!r}"
+        )
+    shapes = [tuple(s) for s in request.arg_shapes]
+    if request.group_size is None:
+        raise ValueError(
+            "concat 需要 group_size 给拼接轴，省略会静默沿轴 0 拼")
+    axis = request.group_size
+    if len({s[:axis] + s[axis + 1:] for s in shapes}) != 1:
+        raise ValueError(f"concat 除轴 {axis} 外的维度必须一致：{shapes}")
+    body = concat_kernel("kernel", shapes, axis)
+    return _module_text(body, request)
+
+
+def _mlir_convert(request: OpCompileRequest) -> str:
+    """convert：out_dtype 给目标元素类型。"""
+    if len(request.arg_shapes) != 1:
+        raise ValueError(
+            f"convert 契约要求 arg_shapes=[输入形状]，收到 "
+            f"{request.arg_shapes!r}")
+    if not request.out_dtype:
+        raise ValueError(
+            "convert 契约要求 out_dtype 给出目标元素类型；缺了它降级侧"
+            "只能猜一个，而猜错的后果是整块按另一种类型重解释")
+    body = convert_kernel("kernel", tuple(request.arg_shapes[0]),
+                          request.out_dtype, src_dtype=request.dtype)
+    return _module_text(body, request)
+
+
+def _mlir_mask(request: OpCompileRequest) -> str:
+    """mask：分数与掩码两形状。"""
+    if len(request.arg_shapes) != 2:
+        raise ValueError(
+            f"mask 契约要求 arg_shapes=[分数形状, 掩码形状]，收到 "
+            f"{request.arg_shapes!r}")
+    body = mask_kernel("kernel", tuple(request.arg_shapes[0]),
+                       tuple(request.arg_shapes[1]))
+    return _module_text(body, request)
+
+
+def _mlir_normalize(request: OpCompileRequest) -> str:
+    """normalize：arg_shapes=[(rows, cols)] 的行归一化。"""
+    if len(request.arg_shapes) != 1 or len(request.arg_shapes[0]) != 2:
+        raise ValueError(
+            f"normalize 契约要求 arg_shapes=[(rows, cols)]，收到 "
+            f"{request.arg_shapes!r}")
+    rows, cols = request.arg_shapes[0]
+    body = normalize_kernel("kernel", rows, cols, cols)
+    return _module_text(body, request)
+
+
+def _mlir_gather(request: OpCompileRequest) -> str:
+    """gather：arg_shapes=[表形状, 索引形状]；索引宽度跟 out_dtype。"""
+    # 两个输入：表与索引。其余算子只有一个，所以形状校验按算子分。
+    if len(request.arg_shapes) != 2:
+        raise ValueError(
+            f"gather 契约要求 arg_shapes=[表形状, 索引形状]，收到 "
+            f"{request.arg_shapes!r}"
+        )
+    (vocab, hidden), ids_shape = request.arg_shapes
+    # 索引宽度跟着请求走：图上的 token id 是 int64，按 int32 读会把
+    # 相邻两个 id 的字节拼成一个行号，整张表查错。
+    index_dtype = {"int32": "i32", "int64": "i64"}.get(request.out_dtype, "i32")
+    body = gather_kernel("kernel", vocab, hidden, _prod(ids_shape),
+                         index_dtype=index_dtype)
+    return _module_text(body, request)
+
+
+def _mlir_rope(request: OpCompileRequest) -> str:
+    """rope：保留 rank-4，广播沿 head 轴发生。"""
+    # 保留 rank-4：广播沿 head 轴发生，压平会把那个轴抹掉。
+    if len(request.arg_shapes) != 1 or len(request.arg_shapes[0]) != 4:
+        raise ValueError(
+            f"rope 契约要求 arg_shapes=[(1, heads, seq, head_dim)]，收到 "
+            f"{request.arg_shapes!r}"
+        )
+    _, heads, seq, head_dim = request.arg_shapes[0]
+    body = rope_kernel("kernel", heads, seq, head_dim,
+                       tail_card_value=request.tail_card_value)
+    return _module_text(body, request)
+
+
+def _mlir_softmax(request: OpCompileRequest) -> str:
+    """softmax：沿最后一维，前导维摊平成行。"""
+    *leading, cols = request.arg_shapes[0]
+    body = softmax_kernel("kernel", _prod(leading), cols)
+    return _module_text(body, request)
+
+
+def _mlir_dynamic_quant(request: OpCompileRequest) -> str:
+    """dynamic_quant：group_size 整分全量元素。"""
+    numel = _prod(request.arg_shapes[0])
+    group_size = request.group_size
+    if not group_size or group_size <= 0 or numel % group_size:
+        raise ValueError(
+            f"dynamic_quant 需要能整除 {numel} 个元素的 group_size，"
+            f"收到 {group_size!r}"
+        )
+    body = dynamic_quant_kernel("kernel", numel, numel // group_size,
+                                group_size)
+    return _module_text(body, request)
+
+
 def _make_oplevel_mlir(request: OpCompileRequest) -> str:
     """按请求拼一小段**算子级** PIM IR。
 
@@ -551,287 +850,58 @@ def _make_oplevel_mlir(request: OpCompileRequest) -> str:
     不会各说各话。
 
     形状约定（压平/不压平）的来由见 `oplevel_kernel` 的模块说明。
+
+    各算子的拼装在 `_mlir_<op>`；本函数只做分发与两段公共守卫，分支顺序即报错优先级。
     """
     if request.op == "matmul":
-        # 两个操作数都是 i8，所以不走下面那条 fp16 检查：int4 按 1 字节/元素
-        # 存、符号扩展到 [-8, 7]，相位缓冲那一套与它无关。
-        if len(request.arg_shapes) != 2:
-            raise ValueError(
-                f"matmul 契约要求 arg_shapes=[(M, K), (K, N)]，收到 "
-                f"{request.arg_shapes!r}"
-            )
-        (m, k), (k2, n) = request.arg_shapes
-        if k != k2:
-            raise ValueError(
-                f"matmul 两个操作数的收缩维对不上：{k} != {k2}")
-        if request.group_size and k % request.group_size:
-            raise ValueError(
-                f"收缩维 {k} 不是 group_size {request.group_size} 的整数倍，"
-                f"最后一组会短一截"
-            )
-        # 元素类型由 `dtype` 定：`int8` 是 w4a8 投影（两个操作数都是 i8，
-        # int4 按 1 字节/元素存、符号扩展到 [-8, 7]），`float16` 是注意力
-        # 那两个矩阵乘（两个操作数都是 fp16 激活，没有权值侧）。
-        fp16 = request.dtype in ("float16", "bfloat16")
-        if fp16 and request.group_size:
-            raise ValueError("fp16 的矩阵乘没有权值侧，不能带 group_size")
-        body = matmul_kernel("kernel", m, k, n, request.group_size,
-                             activation=request.activation,
-                             sf_multiplier=request.sf_multiplier,
-                             fp16=fp16)
-        return _module_text(body, request)
-
+        return _mlir_matmul(request)
     if request.op == "reduce":
-        if len(request.arg_shapes) != 1:
-            raise ValueError(
-                f"reduce 契约要求 arg_shapes=[输入形状]，收到 {request.arg_shapes!r}")
-        shape = tuple(request.arg_shapes[0])
-        axis = request.group_size if request.group_size is not None else -1
-        if axis < 0:
-            axis += len(shape)
-        if not 0 <= axis < len(shape):
-            raise ValueError(f"reduce 的轴 {axis} 超出形状 {shape}")
-        body = reduce_kernel("kernel", shape, axis,
-                             _CONTRACT_DTYPES[request.dtype])
-        return _module_text(body, request)
-
+        return _mlir_reduce(request)
     if request.op == "lut":
-        if len(request.arg_shapes) != 1:
-            raise ValueError(
-                f"lut 契约要求 arg_shapes=[输入形状]，收到 {request.arg_shapes!r}")
-        kind = request.activation or "silu"
-        body = lut_kernel("kernel", tuple(request.arg_shapes[0]), kind,
-                          _CONTRACT_DTYPES[request.dtype])
-        return _module_text(body, request)
-
+        return _mlir_lut(request)
     if request.op == "eltwise":
-        if len(request.arg_shapes) != 2:
-            raise ValueError(
-                f"eltwise 契约要求 arg_shapes=[左, 右]，收到 {request.arg_shapes!r}")
-        if tuple(request.arg_shapes[0]) != tuple(request.arg_shapes[1]):
-            raise ValueError(
-                f"eltwise 两槽同形；收到 {request.arg_shapes!r}。广播形态没有"
-                f"编译内核——广播索引要按两个形状算，不是一层循环能覆盖的")
-        # 运算种类由请求给。缺省是 `add`（残差加那条路径的既有行为），
-        # 但 `mul` 必须能表达——门控乘与 RoPE 乘都在图上。
-        kind = request.kind or "add"
-        if kind not in ("add", "mul", "sub"):
-            raise ValueError(
-                f"eltwise 只覆盖 add / mul / sub，收到 kind={kind!r}")
-        body = eltwise_kernel("kernel", tuple(request.arg_shapes[0]), kind,
-                              _CONTRACT_DTYPES[request.dtype])
-        return _module_text(body, request)
-
+        return _mlir_eltwise(request)
     if request.op == "kv_cache":
-        # arg_shapes=[新值形状, (缓存元素数,)]；group_size 非 0 表示散写。
-        if len(request.arg_shapes) != 2:
-            raise ValueError(
-                f"kv_cache 契约要求 arg_shapes=[新值形状, (缓存元素数,)]，收到 "
-                f"{request.arg_shapes!r}")
-        value_shape = tuple(request.arg_shapes[0])
-        cache_shape = request.arg_shapes[1]
-        if len(cache_shape) != 1:
-            raise ValueError(
-                f"kv_cache 第二个形状只放缓存元素数，收到 {cache_shape!r}")
-        cache_elems = int(cache_shape[0])
-        if cache_elems < _prod(value_shape):
-            raise ValueError(
-                f"缓存 {cache_elems} 个元素装不下一次写的 {_prod(value_shape)} 个")
-        # 元素类型跟着请求的 dtype 走：量化后的 KV 是 i8，运行时那条
-        # 浮点 KV 路径是 f16。写死 i8 会让后者的元素数差一倍。
-        elem = {"float16": "f16", "float32": "f32"}.get(request.dtype, "i8")
-        body = kv_cache_kernel("kernel", value_shape, cache_elems,
-                               indexed=bool(request.group_size), elem=elem)
-        return _module_text(body, request)
-
+        return _mlir_kv_cache(request)
     if request.op == "paged_attn":
-        # arg_shapes=[q 形状, (缓存元素数,), (块表表项数,)]。q 是一个头的
-        # `(tokens, head_dim)`：每个头单独调一次，内核缓存才能在头之间共用。
-        if len(request.arg_shapes) != 3:
-            raise ValueError(
-                f"paged_attn 契约要求 arg_shapes=[(tokens, head_dim), "
-                f"(缓存元素数,), (块表表项数,)]，收到 {request.arg_shapes!r}")
-        q_shape = tuple(request.arg_shapes[0])
-        if len(q_shape) != 2:
-            raise ValueError(f"paged_attn 的 q 必须是二维，收到 {q_shape!r}")
-        cache_elems = int(tuple(request.arg_shapes[1])[0])
-        max_blocks = int(tuple(request.arg_shapes[2])[0])
-        slot_tokens = request.slot_tokens
-        slot_elems = request.slot_elems
-        if slot_tokens is None or slot_elems is None or request.scale is None:
-            raise ValueError(
-                "paged_attn 需要 slot_tokens / slot_elems / scale 三个字段")
-        if slot_tokens <= 0 or slot_elems <= 0:
-            raise ValueError(
-                f"槽几何必须是正数，收到 slot_tokens={slot_tokens}, "
-                f"slot_elems={slot_elems}")
-        if slot_elems % slot_tokens:
-            raise ValueError(
-                f"槽元素数 {slot_elems} 不是槽 token 数 {slot_tokens} 的整数倍")
-        row_elems = slot_elems // slot_tokens
-        if row_elems % q_shape[1]:
-            raise ValueError(
-                f"一槽一行 {row_elems} 个元素装不下 head_dim {q_shape[1]} 的整头")
-        if cache_elems % slot_elems:
-            raise ValueError(
-                f"缓存 {cache_elems} 个元素不是槽长 {slot_elems} 的整数倍")
-        # 内核里的地址是 i32 元素偏移：槽号乘槽长再加平面偏移，最坏接近两倍。
-        # 超出就编不下来——静默回绕会把读写落到池子之外。
-        if cache_elems > 2**30:
-            raise ValueError(
-                f"槽池 {cache_elems} 个元素超出 paged_attn 的 i32 寻址范围")
-        body = paged_attn_kernel("kernel", q_shape, cache_elems, max_blocks,
-                                 slot_tokens, slot_elems, request.scale)
-        return _module_text(body, request)
-
+        return _mlir_paged_attn(request)
     if request.op == "split_heads":
-        if len(request.arg_shapes) != 1:
-            raise ValueError(
-                f"split_heads 契约要求 arg_shapes=[输入形状]，收到 "
-                f"{request.arg_shapes!r}")
-        shape = tuple(request.arg_shapes[0])
-        heads = request.group_size or 0
-        if heads <= 0:
-            raise ValueError(f"split_heads 需要 group_size 给头数，收到 {heads!r}")
-        axis = 1 if len(shape) > 1 else 0
-        if shape[axis] % heads:
-            raise ValueError(
-                f"轴 {axis} 长 {shape[axis]} 分不出 {heads} 个整头")
-        body = split_heads_kernel("kernel", shape, axis, heads)
-        return _module_text(body, request)
-
+        return _mlir_split_heads(request)
     if request.op == "transpose":
-        if len(request.arg_shapes) != 2:
-            raise ValueError(
-                f"transpose 契约要求 arg_shapes=[形状, 轴序]，收到 "
-                f"{request.arg_shapes!r}"
-            )
-        shape, axes = request.arg_shapes
-        if sorted(axes) != list(range(len(shape))):
-            raise ValueError(f"轴序 {axes} 不是 {len(shape)} 维的排列")
-        body = transpose_kernel("kernel", tuple(shape), tuple(axes))
-        return _module_text(body, request)
-
+        return _mlir_transpose(request)
     if request.op == "reshape":
-        if len(request.arg_shapes) != 2:
-            raise ValueError(
-                f"reshape 契约要求 arg_shapes=[原形状, 新形状]，收到 "
-                f"{request.arg_shapes!r}"
-            )
-        shape, out_shape = request.arg_shapes
-        if _prod(shape) != _prod(out_shape):
-            raise ValueError(
-                f"reshape 两侧元素数必须相同：{_prod(shape)} != {_prod(out_shape)}")
-        body = reshape_kernel("kernel", tuple(shape), tuple(out_shape))
-        return _module_text(body, request)
-
+        return _mlir_reshape(request)
     if request.op == "concat":
-        # 最后一维是轴号；前面若干维是各输入的形状。
-        if len(request.arg_shapes) < 2:
-            raise ValueError(
-                f"concat 契约要求 arg_shapes=[形状0, 形状1, ...] 且 axis 由 "
-                f"group_size 之外的字段给；收到 {request.arg_shapes!r}"
-            )
-        shapes = [tuple(s) for s in request.arg_shapes]
-        if request.group_size is None:
-            raise ValueError(
-                "concat 需要 group_size 给拼接轴，省略会静默沿轴 0 拼")
-        axis = request.group_size
-        if len({s[:axis] + s[axis + 1:] for s in shapes}) != 1:
-            raise ValueError(f"concat 除轴 {axis} 外的维度必须一致：{shapes}")
-        body = concat_kernel("kernel", shapes, axis)
-        return _module_text(body, request)
-
+        return _mlir_concat(request)
     if request.op == "convert":
-        if len(request.arg_shapes) != 1:
-            raise ValueError(
-                f"convert 契约要求 arg_shapes=[输入形状]，收到 "
-                f"{request.arg_shapes!r}")
-        if not request.out_dtype:
-            raise ValueError(
-                "convert 契约要求 out_dtype 给出目标元素类型；缺了它降级侧"
-                "只能猜一个，而猜错的后果是整块按另一种类型重解释")
-        body = convert_kernel("kernel", tuple(request.arg_shapes[0]),
-                              request.out_dtype, src_dtype=request.dtype)
-        return _module_text(body, request)
-
+        return _mlir_convert(request)
     if request.op == "mask":
-        if len(request.arg_shapes) != 2:
-            raise ValueError(
-                f"mask 契约要求 arg_shapes=[分数形状, 掩码形状]，收到 "
-                f"{request.arg_shapes!r}")
-        body = mask_kernel("kernel", tuple(request.arg_shapes[0]),
-                           tuple(request.arg_shapes[1]))
-        return _module_text(body, request)
-
+        return _mlir_mask(request)
+    # 尾部五个分支要求 float16 存储：dtype 错误优先于形状错误报告。
     if request.dtype != "float16":
         raise ValueError(
             f"算子级路径只支持 float16 存储（相位缓冲按 fp16 落盘），"
             f"收到 dtype={request.dtype!r}"
         )
     if request.op == "normalize":
-        if len(request.arg_shapes) != 1 or len(request.arg_shapes[0]) != 2:
-            raise ValueError(
-                f"normalize 契约要求 arg_shapes=[(rows, cols)]，收到 "
-                f"{request.arg_shapes!r}")
-        rows, cols = request.arg_shapes[0]
-        body = normalize_kernel("kernel", rows, cols, cols)
-        return _module_text(body, request)
-
+        return _mlir_normalize(request)
     if request.op == "gather":
-        # 两个输入：表与索引。其余算子只有一个，所以形状校验按算子分。
-        if len(request.arg_shapes) != 2:
-            raise ValueError(
-                f"gather 契约要求 arg_shapes=[表形状, 索引形状]，收到 "
-                f"{request.arg_shapes!r}"
-            )
-        (vocab, hidden), ids_shape = request.arg_shapes
-        # 索引宽度跟着请求走：图上的 token id 是 int64，按 int32 读会把
-        # 相邻两个 id 的字节拼成一个行号，整张表查错。
-        index_dtype = {"int32": "i32", "int64": "i64"}.get(request.out_dtype, "i32")
-        body = gather_kernel("kernel", vocab, hidden, _prod(ids_shape),
-                             index_dtype=index_dtype)
-        return _module_text(body, request)
-
+        return _mlir_gather(request)
     if request.op == "rope":
-        # 保留 rank-4：广播沿 head 轴发生，压平会把那个轴抹掉。
-        if len(request.arg_shapes) != 1 or len(request.arg_shapes[0]) != 4:
-            raise ValueError(
-                f"rope 契约要求 arg_shapes=[(1, heads, seq, head_dim)]，收到 "
-                f"{request.arg_shapes!r}"
-            )
-        _, heads, seq, head_dim = request.arg_shapes[0]
-        body = rope_kernel("kernel", heads, seq, head_dim,
-                           tail_card_value=request.tail_card_value)
-        return _module_text(body, request)
-
+        return _mlir_rope(request)
     if len(request.arg_shapes) != 1:
         raise ValueError(
             f"{request.op} 契约要求 arg_shapes=[输入形状]，收到 "
             f"{request.arg_shapes!r}"
         )
-
-    shape = request.arg_shapes[0]
     if request.op == "softmax":
-        *leading, cols = shape
-        body = softmax_kernel("kernel", _prod(leading), cols)
-    elif request.op == "dynamic_quant":
-        numel = _prod(shape)
-        group_size = request.group_size
-        if not group_size or group_size <= 0 or numel % group_size:
-            raise ValueError(
-                f"dynamic_quant 需要能整除 {numel} 个元素的 group_size，"
-                f"收到 {group_size!r}"
-            )
-        body = dynamic_quant_kernel("kernel", numel, numel // group_size,
-                                    group_size)
-    else:
-        raise NotImplementedError(
-            f"算子级路径还不覆盖 {request.op!r}；已覆盖："
-            f"{sorted(_OPLEVEL_OPS)}"
-        )
-
-    return _module_text(body, request)
+        return _mlir_softmax(request)
+    if request.op == "dynamic_quant":
+        return _mlir_dynamic_quant(request)
+    raise NotImplementedError(
+        f"算子级路径还不覆盖 {request.op!r}；已覆盖："
+        f"{sorted(_OPLEVEL_OPS)}"
+    )
 
 
 def _run_oplevel_triton_opt(
@@ -844,7 +914,7 @@ def _run_oplevel_triton_opt(
     属性的模块头由 `with_budget` 补上；只拿到文本时沿用模块头已写的预算，
     两者冲突仍由 `with_budget` 拒绝。
     """
-    triton_opt = _triton_opt()
+    triton_opt = triton_opt_path()
     if not triton_opt.is_file():
         raise ToolchainUnavailable(
             f"找不到带 pim-lower-to-emitc 的 triton-opt: {triton_opt}\n"

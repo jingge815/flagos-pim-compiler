@@ -369,7 +369,7 @@ def test_export_costs_validates_local_shapes_before_measuring(tmp_path):
         export_costs_to_genesim(
             ir_path=ir_path,
             out_ir_path=tmp_path / "out.ir",
-            sidecar_path=tmp_path / "sc.json",
+            cost_ext_path=tmp_path / "sc.json",
             seq_len=128,
             cross_validate=False,
             local_shapes={0: (64, 64)},
@@ -896,7 +896,7 @@ def test_oplevel_sidecar_records_mnemonics(tmp_path):
     sidecar = export_costs_to_genesim(
         ir_path=ir_path,
         out_ir_path=tmp_path / "out.ir",
-        sidecar_path=tmp_path / "sidecar.json",
+        cost_ext_path=tmp_path / "sidecar.json",
         seq_len=128,
         cross_validate=False,
         ir_level="oplevel",
@@ -950,9 +950,9 @@ def test_the_probe_attribute_is_one_triton_opt_accepts() -> None:
     from pathlib import Path
 
     from genesim_bridge import flagtree_driver as driver
-    from opcompiler_bridge.driver import _triton_opt
+    from opcompiler_bridge.driver import triton_opt_path
 
-    binary = _triton_opt()
+    binary = triton_opt_path()
     if not binary.is_file():
         pytest.skip("没有 triton-opt，无法验证探针本身合法")
 
@@ -999,7 +999,7 @@ def test_real_model_bridge_coverage_is_recorded() -> None:
     sidecar = export_costs_to_genesim(
         ir_path=model_ir,
         out_ir_path=Path(tempfile.mkdtemp()) / "out.ir",
-        sidecar_path=Path(tempfile.mkdtemp()) / "out.json",
+        cost_ext_path=Path(tempfile.mkdtemp()) / "out.json",
         seq_len=128,
         cross_validate=False,
         ir_level="oplevel",
@@ -1272,15 +1272,15 @@ def test_autotune_filter_agrees_with_tile_pass(tile, wram, dma) -> None:
     累加器宽度，每块各自按 DMA 对齐。过滤用另一套口径时，两边会对同一个候选
     给出不同结论。
     """
-    from opcompiler_bridge.driver import _run_passes, _triton_opt
+    from opcompiler_bridge.driver import _run_passes, triton_opt_path
 
-    if not _triton_opt().is_file():
+    if not triton_opt_path().is_file():
         pytest.skip("没有 triton-opt")
     from genesim_bridge.flagtree_driver import _tile_fits
 
     m, n, k = tile
     try:
-        out = _run_passes(_triton_opt(), _dot_kernel(m, n, k), [
+        out = _run_passes(triton_opt_path(), _dot_kernel(m, n, k), [
             f"-convert-triton-to-pim=target=pim:v1 num-dpus=1 num-tasklets=1 "
             f"wram-bytes={wram} mram-bytes=4294967296 dma-align={dma}",
             "-pim-tile-to-budget"], "分块")

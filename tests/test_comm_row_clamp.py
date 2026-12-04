@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from comm.lowering import DmaEngine, broadcast, clamped_entry, scatter
+from comm.lowering import DmaEngine, clamped_entry, scatter
 from comm.plan import CommPlanEntry, CommSegment
 
 
@@ -80,14 +80,6 @@ def test_scatter_rows_only_writes_actual_rows() -> None:
     assert len(engine2.calls) == 8
 
 
-def test_broadcast_rows_passes_through() -> None:
-    entry = _col_shard_entry()
-    host = np.ones(32, dtype=np.float16)
-    engine = _RecordingEngine()
-    broadcast(entry, engine, host, rows=1)
-    assert len(engine.calls) == 2  # 每行两段，rows=1 只留第 0 行
-
-
 def test_clamped_entry_truncates_segments_spanning_multiple_rows() -> None:
     """跨多行的整段必须截到 rows*R，尾行旧值不能进 host 缓冲。"""
     seg = CommSegment(
@@ -125,7 +117,7 @@ def test_scatter_accepts_short_actual_host_buffer() -> None:
 
 
 def test_clamped_rows_requires_binding_and_prefix_layout() -> None:
-    """行数门控：绑定 token 数 + 单 T 轴且在最外层，缺一不可。"""
+    """行数门控：绑定形状环境 + 单 T 轴且在最外层，缺一不可。"""
     from types import SimpleNamespace
 
     from contracts.runtime_graph import ShapeExpr
@@ -133,11 +125,11 @@ def test_clamped_rows_requires_binding_and_prefix_layout() -> None:
 
     entry = _col_shard_entry()               # (1,4,8)，t_axes=(1,) 前缀兼容
     exprs = (None, ShapeExpr.dim("T"), None)
-    hal = SimpleNamespace(bound_shape_tokens=2)
+    hal = SimpleNamespace(bound_shape_env={"T": 2})
     entry = CommPlanEntry(**{**entry.__dict__, "shape_exprs": exprs})
     assert _clamped_rows(hal, entry) == 2
     assert _clamped_rows(
-        SimpleNamespace(bound_shape_tokens=None), entry) is None
+        SimpleNamespace(bound_shape_env={}), entry) is None
     # 多 T 轴（(1,1,T,T) 掩码）与 T 在中间维：不能按行前缀收缩。
     mask = CommPlanEntry(**{**entry.__dict__, "shape": (1, 1, 4, 4),
                             "t_axes": (2, 3)})
@@ -164,7 +156,7 @@ def test_clamped_rows_evaluates_flat_batch_expression() -> None:
         "shape": (8, 8), "t_axes": (0,),
         "shape_exprs": (ShapeExpr.mul(ShapeExpr.const(2), ShapeExpr.dim("T")), None),
     })
-    hal = SimpleNamespace(bound_shape_tokens=4)
+    hal = SimpleNamespace(bound_shape_env={"T": 4})
     assert _clamped_rows(hal, flat) == 8
 
 

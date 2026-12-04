@@ -18,7 +18,7 @@ from graph.strategy import llama_strategies
 from memory.mem_planner import HwBudget
 from runtime.compile import causal_mask_of, compile_llama2, load_weights
 from runtime.executor import (
-    KVBlockTable, RequestSlot, RequestTable, available_windows,
+    KVBlockTable, RequestSlot, RequestTable,
     kv_blocks_needed, plan_wave, run_decode_loop, run_one_step,
 )
 from runtime.kernels import register_all
@@ -203,7 +203,7 @@ def test_freed_slot_can_be_reused(small_model, hw_and_hardware) -> None:
 
 
 def test_multi_block_decode_matches_single_block(small_model, hw_and_hardware) -> None:
-    """slot_tokens=2 的多块页表解码与单块（slot_tokens=max_seq）逐 token 一致。"""
+    """kv_slot_tokens=2 的多块页表解码与单块（kv_slot_tokens=max_seq）逐 token 一致。"""
     hw, hardware = hw_and_hardware
     generated = []
     for slot_tokens in (MAX_SEQ, 2):
@@ -273,21 +273,21 @@ def test_run_one_step_external_waves(small_model, hw_and_hardware) -> None:
     assert {s.request_id: list(s.generated) for s in table.active_slots()} == before
 
 
-def test_available_windows_backpressure(small_model, hw_and_hardware) -> None:
-    """接入前问容量：available_windows 归零就不再加请求，不会触发 RuntimeError。"""
+def test_parallel_window_backpressure(small_model, hw_and_hardware) -> None:
+    """接入前问容量：并行窗口归零就不再加请求，不会触发 RuntimeError。"""
     hw, hardware = hw_and_hardware
     compiled = _compile(small_model, hw, hardware, 2, kv_slot_tokens=2)
     backend = _backend_with_weights(compiled, hardware)
     table = RequestTable(2, compiled.kv_pool_slots)
-    assert available_windows(compiled, table) == 2
+    assert min(compiled.num_parallel_slots, table.num_free) == 2
 
     admitted = []
     for request_id in ("a", "b", "c"):
-        if available_windows(compiled, table) > 0:
+        if min(compiled.num_parallel_slots, table.num_free) > 0:
             admitted.append(
                 table.add_request(request_id, PROMPT_A, eos_id=-1).request_id)
     assert admitted == ["a", "b"]
-    assert available_windows(compiled, table) == 0
+    assert min(compiled.num_parallel_slots, table.num_free) == 0
 
     free_initial = table.kv_slots_free()
     run_one_step(compiled, backend, table, causal_mask_of, sample_fn=_greedy)
@@ -313,7 +313,7 @@ def test_batch8_full_pool_no_conflict(
     table = RequestTable(8, compiled.kv_pool_slots)
     for index, prompt in enumerate(prompts):
         table.add_request(f"r{index}", prompt, eos_id=-1)
-    assert available_windows(compiled, table) == 0
+    assert min(compiled.num_parallel_slots, table.num_free) == 0
 
     _run_steps(compiled, backend, table)
     _assert_match_individual(

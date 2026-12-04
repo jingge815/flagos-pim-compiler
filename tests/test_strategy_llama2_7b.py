@@ -189,5 +189,7 @@ def test_real_llama2_7b_memory_footprint_fits_and_scales(strategy, llama2_model)
     layers_per_stage = 32 // strategy.num_stages
     for dpu_id, plan in compiled.mem_plans.items():
         assert plan.total <= hw.mram_bytes, f"{strategy.name} dpu{dpu_id} 超预算"
-        assert compiled.kv_specs[dpu_id].layers == strategy.layers_of_dpu(dpu_id, 32)
+        stage = next(s for s in range(strategy.num_stages)
+                     if dpu_id in strategy.dpus_of_stage(s))
+        assert compiled.kv_specs[dpu_id].layers == strategy.layers_of_stage(stage, 32)
         assert len(compiled.kv_specs[dpu_id].layers) == layers_per_stage

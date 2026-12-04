@@ -99,7 +99,7 @@ def _slot_snapshot(compiled, backend, slots: list[int]) -> dict[int, np.ndarray]
 
 
 def _prefill(compiled, backend, prompt: list[int], pos: int = 0,
-             block_ids: list[int] | None = None, slot_index: int = 0):
+             block_ids: list[int] | None = None, window_index: int = 0):
     """建一个请求槽，从 pos 起把剩余 token 写进 KV，返回首个采样 token。"""
     table = (RequestTable(3) if block_ids is not None
              else RequestTable(3, compiled.kv_pool_slots))
@@ -107,7 +107,7 @@ def _prefill(compiled, backend, prompt: list[int], pos: int = 0,
     slot.valid_len = pos
     part = prompt[pos:]
     logits = prefill_chunk(
-        compiled, backend, slot, part, pos, causal_mask_of, slot_index=slot_index)
+        compiled, backend, slot, part, pos, causal_mask_of, window_index=window_index)
     return table, slot, int(np.argmax(logits[0, len(part) - 1]))
 
 
@@ -145,7 +145,7 @@ def test_shared_prefix_with_two_windows(compiled_and_backend) -> None:
     for index, (name, slot) in enumerate(zip(tails, slots)):
         logits = prefill_chunk(
             compiled, backend, slot, tails[name][PREFIX_LEN:], PREFIX_LEN,
-            causal_mask_of, slot_index=index % 2)
+            causal_mask_of, window_index=index % 2)
         got[name] = int(np.argmax(logits[0, len(tails[name]) - PREFIX_LEN - 1]))
     assert got == alone
 

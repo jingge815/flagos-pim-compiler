@@ -482,7 +482,7 @@ def test_capped_projection_is_tiled_by_a_path() -> None:
     spec = linear.meta[SPEC_META_KEY]
     w_spec = linear.args[1].meta[SPEC_META_KEY]
     # 激活是主机上的占位符，经重分布复制到各台，每台都是完整形状。
-    assert linear.args[0].meta[SPEC_META_KEY].placement.kind == "Replicate"
+    assert linear.args[0].meta[SPEC_META_KEY].placement.kind == "replicate"
     x_shape = tuple(x.meta["val"].shape)
     shapes = set()
     for dpu_id in spec.shard_map:
@@ -711,7 +711,7 @@ def test_compiler_fingerprint_covers_the_loaded_libtriton() -> None:
     digest = hashlib.sha256()
     for name in ("kernel_src.py", "oplevel_kernel.py", "oplevel_emitter.py"):
         digest.update(Path(driver.__file__).with_name(name).read_bytes())
-    tool = driver._triton_opt()
+    tool = driver.triton_opt_path()
     if tool.is_file():
         stat = tool.stat()
         digest.update(f"{tool}:{stat.st_size}:{stat.st_mtime_ns}".encode())
@@ -1207,7 +1207,7 @@ def test_a_path_does_not_fuse_silu_inside_the_k_loop() -> None:
     from opcompiler_bridge.cpu_host import make_ttir
     from opcompiler_bridge.driver import (_parse_signature, _run_passes,
                                           _run_triton_opt, _translate_to_c,
-                                          _triton_opt)
+                                          triton_opt_path)
     from opcompiler_bridge.pipeline import a_path_passes
 
     @triton.jit
@@ -1247,7 +1247,7 @@ def test_a_path_does_not_fuse_silu_inside_the_k_loop() -> None:
     hw = PIMHardwareConfig(num_dpus=1, num_tasklets=4,
                            mram_bytes_per_dpu=1 << 20,
                            wram_bytes_per_dpu=65536, dma_align=8)
-    pimir = _run_passes(_triton_opt(), ttir,
+    pimir = _run_passes(triton_opt_path(), ttir,
                         a_path_passes(hw, target="pim:v1"), "pim mlir")
     assert "#pim.act_spec" not in pimir, "循环内的激活被折进了 tt.dot"
     assert "math.exp" in pimir, "循环内的 silu 链被删掉了"
@@ -1341,7 +1341,7 @@ def test_a_path_pim_cse_triggers_on_real_linear(size) -> None:
     import re
 
     from contracts.op_contract import OpCompileRequest
-    from opcompiler_bridge.driver import _make_ttir, _run_passes, _triton_opt
+    from opcompiler_bridge.driver import _make_ttir, _run_passes, triton_opt_path
     from opcompiler_bridge.pipeline import a_path_passes
 
     M = K = N = size
@@ -1350,8 +1350,8 @@ def test_a_path_pim_cse_triggers_on_real_linear(size) -> None:
                            hardware=hardware, dtype="float32")
     passes = a_path_passes(hardware, target="pim:v1")
     cut = passes.index("-pim-cse")
-    before = _run_passes(_triton_opt(), _make_ttir(req), passes[:cut], "cse 前")
-    after = _run_passes(_triton_opt(), before, ["-pim-cse"], "cse 后")
+    before = _run_passes(triton_opt_path(), _make_ttir(req), passes[:cut], "cse 前")
+    after = _run_passes(triton_opt_path(), before, ["-pim-cse"], "cse 后")
 
     def ops(text):
         return collections.Counter(re.findall(r"= ([a-z_]+\.[a-z_]+)", text))

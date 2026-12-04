@@ -229,30 +229,30 @@ def test_plan_records_the_placement_decision_in_the_payload() -> None:
 
     def two_dpus(placement, shard_dim, reduce_type=None):
         return PIMTensorSpec(
-            "dpu", placement, "transient", None,
+            "dpu", placement, "transient",
             {0: TensorShardDetail(0, shard_dim, 0, 2048, (2048, 4096)),
              1: TensorShardDetail(1, shard_dim, 2048, 4096, (2048, 4096))},
             reduce_type)
 
-    sharded = two_dpus(Placement("Shard", 0), 0)
+    sharded = two_dpus(Placement("shard", 0), 0)
     assert _shard_decision_of(sharded, sharded.shard_map[0]) == \
         [0, 2, "shard", None]
 
     # 复制：每台持有完整形状，没有被切开的轴，但**要下发** —— 这是与单 DPU
     # 的区别所在。
-    repl = two_dpus(Placement("Replicate"), -1)
+    repl = two_dpus(Placement("replicate"), -1)
     assert _shard_decision_of(repl, repl.shard_map[0]) == \
         [-1, 2, "replicate", None]
 
     # 局部和：归约方式是它的全部内容，必须带出来。
-    part = two_dpus(Placement("Partial", reduce_type="sum"), -1,
+    part = two_dpus(Placement("partial", reduce_type="sum"), -1,
                     reduce_type="sum")
     assert _shard_decision_of(part, part.shard_map[0]) == \
         [-1, 2, "partial", "sum"]
 
     # 单 DPU：一个字不下发，文本与改动前逐字节相同。
     single = PIMTensorSpec(
-        "dpu", Placement("Replicate"), "transient", None,
+        "dpu", Placement("replicate"), "transient",
         {0: TensorShardDetail(0, -1, 0, 4096, (4096,))}, None)
     assert _shard_decision_of(single, single.shard_map[0]) is None, \
         "单 DPU 不给决策，下发的文本才与改动前一致"
@@ -337,7 +337,7 @@ def _run_triton_opt(text: str, *passes: str) -> str:
 _LIVE_CASES = [
     ("normalize", [(2048, 4096)], {}, 0),
     ("softmax", [(32, 1024)], {}, 1),
-    ("eltwise", [(1, 4096), (1, 4096)], {"kind": "add"}, 1),
+    ("eltwise", [(1, 4096), (1, 4096)], {"variant": "add"}, 1),
     ("lut", [(1, 4096)], {}, 1),
     ("matmul", [(1, 128), (128, 64)], {}, 1),
     ("reshape", [(1, 16, 4096), (1, 65536)], {}, 1),
@@ -481,14 +481,14 @@ def test_the_non_shard_kinds_do_not_leave_an_empty_encoding() -> None:
                   DpuShard(dim=-1, num_dpus=2, kind="partial", reduce="sum")):
         text = _make_oplevel_mlir(OpCompileRequest(
             op="eltwise", arg_shapes=[(1, 16, 32), (1, 16, 32)], hardware=_hw(),
-            dtype="float16", kind="mul", shard=shard))
+            dtype="float16", variant="mul", shard=shard))
         assert ", >" not in text, f"{shard.kind} 档拼出了空编码：\n{text}"
         assert "pim.placement" in text, f"{shard.kind} 档的模块属性丢了"
 
     # shard 档照旧贴编码 —— 上面那条不能靠「一概不贴」变绿。
     sharded = _make_oplevel_mlir(OpCompileRequest(
         op="eltwise", arg_shapes=[(1, 16, 32), (1, 16, 32)], hardware=_hw(),
-        dtype="float16", kind="mul", shard=DpuShard(dim=1, num_dpus=2)))
+        dtype="float16", variant="mul", shard=DpuShard(dim=1, num_dpus=2)))
     assert "dpusPerDevice" in sharded, sharded[:400]
 
 

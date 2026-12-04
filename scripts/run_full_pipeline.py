@@ -75,6 +75,7 @@ from genesim_bridge.ir_fingerprint import (
     assert_ir_fingerprint, fingerprint_ir, fusion_signature)
 from genesim_bridge.paths import (ceva_reference_dir, ceva_workspace, genesim_models_dir,
                                   genesim_root, llama2_7b_model_dir)
+from genesim_bridge.placement_export import file_sha256
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -123,11 +124,11 @@ def _resolve_moe_execution(model_dir: Path) -> str:
 
     from runtime.exec_plan_gen import resolve_moe_execution
 
-    config = json.loads((Path(model_dir) / "config.json").read_text())
+    hf_config = json.loads((Path(model_dir) / "config.json").read_text())
     # 传完整配置：MoE 身份由 model_type 与有效字段共同判定，只给专家数
     # 会让 model_type 丢失，单专家/非 qwen3_moe 的判定随之失真。
-    cfg = types.SimpleNamespace(**config)
-    return resolve_moe_execution(cfg)
+    model_cfg = types.SimpleNamespace(**hf_config)
+    return resolve_moe_execution(model_cfg)
 
 
 def _configured_moe_identity(config: Dict[str, Any]) -> Optional[Dict[str, int]]:
@@ -209,8 +210,8 @@ def step_a_model_ir(
     gemms = [op for op in ir["operators"] if op["op_type"] == "GEMM"]
     roles = {op.get("semantic_role", "") for op in gemms}
     # MoE 身份必须与源模型一致：128 专家不能被写成 dense 的七个投影。
-    config = json.loads((Path(model_dir) / "config.json").read_text())
-    tied = bool(config.get("tie_word_embeddings", False))
+    hf_config = json.loads((Path(model_dir) / "config.json").read_text())
+    tied = bool(hf_config.get("tie_word_embeddings", False))
     required_roles = set(arch.required_roles)
     if tied:
         # tied 模型的输出头与词嵌入共享权重，图里仍有一个 GEMM，但权重名
@@ -226,7 +227,7 @@ def step_a_model_ir(
     if unlabeled:
         raise StepFailed(f"{len(unlabeled)} 个 GEMM 没有 semantic_role，如 {unlabeled[:5]}")
     # 输出头必须真的通向词表维：形状写错时 role 齐了也照样漏算词表投影。
-    vocab_size = int(config.get("vocab_size", 0))
+    vocab_size = int(hf_config.get("vocab_size", 0))
     lm_heads = [op for op in gemms if op.get("semantic_role") == "lm_head"]
     if len(lm_heads) != 1:
         raise StepFailed(
@@ -256,9 +257,9 @@ def step_a_model_ir(
         "num_experts": ir.get("moe_num_experts", 0),
         "top_k": ir.get("moe_top_k", 0),
         "intermediate_size": ir.get("moe_intermediate_size", 0),
-    }, config, stage="图骨架")
+    }, hf_config, stage="图骨架")
     if int(ir.get("moe_num_experts", 0)) > 0:
-        expected_experts = int(config.get("num_experts", 0))
+        expected_experts = int(hf_config.get("num_experts", 0))
         if int(ir["moe_num_experts"]) != expected_experts:
             raise StepFailed(
                 f"IR 的 moe_num_experts={ir['moe_num_experts']} 与 config 的 "
@@ -1555,6 +1556,8 @@ def audit_sidecar_coverage(
                 unreadable.append(op_id)
                 continue
             cached = (
+                # data 还要喂 _pimir_unit_facts，就地在内存哈希避免双读；
+                # 只算哈希的位点统一走 file_sha256。
                 hashlib.sha256(data).hexdigest(),
                 _pimir_unit_facts(data.decode("utf-8", "ignore")),
             )
@@ -1853,12 +1856,71 @@ def _sidecar_of(genesim: Path, config_text: str) -> Optional[Path]:
     """从配置里取出 `compiler_placement_file`，没有就返回 None。"""
     import yaml
 
-    config = yaml.safe_load(config_text) or {}
-    relative = (config.get("scheduler") or {}).get("compiler_placement_file")
+    sim_yaml = yaml.safe_load(config_text) or {}
+    relative = (sim_yaml.get("scheduler") or {}).get("compiler_placement_file")
     if not relative:
         return None
     path = Path(relative)
     return path if path.is_absolute() else genesim / path
+
+
+# 供 bench_*.py / profile_execution.py / stress 复用的样板：微型模型构造、
+# vLLM 引擎参数、trace 生成命令。只收真正同款的三组。
+def tiny_llama_dir(root: Path, *, vocab: int = 256, max_seq: int = 64,
+                   hidden: int = 64, layers: int = 4) -> Path:
+    """存一个随机初始化的微型 Llama 到 root/tiny-llama，返回目录。
+
+    固定种子 0、half 精度；heads=max(4, hidden//16)，中间层取 hidden*2。
+    """
+    import torch
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    torch.manual_seed(0)
+    heads = max(4, hidden // 16)
+    model = LlamaForCausalLM(LlamaConfig(
+        hidden_size=hidden, intermediate_size=hidden * 2,
+        num_hidden_layers=layers, num_attention_heads=heads,
+        num_key_value_heads=heads, vocab_size=vocab,
+        max_position_embeddings=max_seq,
+    )).eval().half()
+    path = root / "tiny-llama"
+    model.save_pretrained(path)
+    return path
+
+
+def vllm_llm_kwargs(model_dir: Path | str, max_model_len: int,
+                    backend: type, **extra) -> dict:
+    """vLLM LLM 构造的公共参数；extra 里的键覆盖同名字段。
+
+    预算默认等于模型上下文（分块 prefill 预算不得超过 prefill 编译包络），
+    前缀缓存默认关。
+    """
+    kwargs = {
+        "model": str(model_dir), "skip_tokenizer_init": True,
+        "dtype": "float16", "max_model_len": max_model_len,
+        "max_num_batched_tokens": max_model_len,
+        "enable_prefix_caching": False,
+        "gpu_memory_utilization": 0.2,
+        "distributed_executor_backend": backend,
+    }
+    kwargs.update(extra)
+    return kwargs
+
+
+def synthetic_trace_command(
+    num_requests: int, output: Path, *, seed: int = 0,
+    avg_input_len: int = 8, avg_output_len: int = 4, dist: str = "uniform",
+    interval_ns: int = 10_000_000, decode_ratio: float = 0.0,
+) -> list[str]:
+    """拼 GeneSim trace_generator.py 的 synthetic 生成命令，需在 genesim 目录执行。"""
+    return [sys.executable, "scripts/trace_generator.py", "--synthetic",
+            "--num_requests", str(num_requests), "--seed", str(seed),
+            "--avg_input_len", str(avg_input_len),
+            "--avg_output_len", str(avg_output_len),
+            "--input_dist", dist, "--output_dist", dist,
+            "--synthetic_arrival_interval_ns", str(interval_ns),
+            "--decode_ratio", str(decode_ratio),
+            "--output", str(output), "--log_level", "WARNING"]
 
 
 def _generate_synthetic_trace(
@@ -1875,11 +1937,7 @@ def _generate_synthetic_trace(
     trace_cfg = config.get("trace") or {}
     requests = int(trace_cfg.get("num_requests", 10) or 10)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _run([sys.executable, "scripts/trace_generator.py", "--synthetic",
-          "--num_requests", str(requests), "--seed", "0",
-          "--avg_input_len", "8", "--avg_output_len", "4",
-          "--input_dist", "uniform", "--output_dist", "uniform",
-          "--output", str(out_path), "--log_level", "WARNING"],
+    _run(synthetic_trace_command(requests, out_path),
          cwd=genesim, log_path=out_path.with_name(
              out_path.name + ".generate.log"))
     if not out_path.is_file() or out_path.stat().st_size == 0:
@@ -1993,17 +2051,6 @@ def prepare_simulation_config(
                 f"临时仿真配置没有绑定本次运行的 {section}.{key}："
                 f"期望 {wanted}，实际 {declared!r}。")
     return out
-
-
-def limited_config(source: Path, conf_dir: Path, max_requests: int) -> Path:
-    """复制一份配置，把请求数收成 max_requests，原文件不动。
-
-    仿真时间跟着 token 数走。10 个请求共 8084 个 token 要二十多分钟，
-    而第 1 个请求已经同时有 prefill 和 decode。原配置留着，
-    需要完整数字时显式把请求数加回去。
-    """
-    return prepare_simulation_config(
-        source, conf_dir, max_requests=max_requests)
 
 
 def run_directory(
@@ -2313,13 +2360,13 @@ def stale_pimir_entries(ops: Dict[str, Dict[str, Any]]) -> list[str]:
                 f"op{op_id} 的 sidecar 条目没有 pimir_path：无法确认它与当前"
                 "算子编译产物是一套，请重新导出。")
         try:
-            data = Path(path_text).read_bytes()
+            digest_now = file_sha256(Path(path_text))
         except OSError as exc:
             raise StepFailed(
                 f"op{op_id} 的 pimir_path 读不到：{path_text}"
                 f"（{exc.strerror or exc}）：sidecar 与算子编译产物不是一套，"
                 "请重新导出。") from exc
-        if hashlib.sha256(data).hexdigest() != entry.get("pimir_sha256"):
+        if digest_now != entry.get("pimir_sha256"):
             stale.append(op_id)
     return stale
 
@@ -2974,15 +3021,15 @@ def main() -> int:
             raise StepFailed(
                 f"{arch.artifact} 还没有 GeneSim 仿真配置模板；"
                 "请在架构注册表补 sim_config。")
-        config = arch.sim_config.format(
+        sim_config_name = arch.sim_config.format(
             tp_width=tp_width, num_stages=args.num_stages)
-        if not (genesim / "conf" / config).is_file():
+        if not (genesim / "conf" / sim_config_name).is_file():
             raise StepFailed(
-                f"没有对应的 GeneSim 配置 conf/{config}。"
+                f"没有对应的 GeneSim 配置 conf/{sim_config_name}。"
                 f"当前只为部分策略准备了配置，可参照已有文件新建一份。"
             )
         main_summary = step_e_simulate(
-            genesim, config, run_dir, label="pimir",
+            genesim, sim_config_name, run_dir, label="pimir",
             results_dir=run_dir / "results_pimir",
             max_requests=args.max_requests,
             moe_execution=moe_execution,

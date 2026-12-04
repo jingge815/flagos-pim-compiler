@@ -27,8 +27,8 @@ _REQUESTS = {
     "matmul": dict(op="matmul", arg_shapes=[(4, 172), (172, 4)]),
     "mask": dict(op="mask", arg_shapes=[(4, 172), (1, 172)]),
     "rope": dict(op="rope", arg_shapes=[(1, 4, 4, 172)]),
-    "lut": dict(op="lut", arg_shapes=[(4, 172)], kind="silu"),
-    "eltwise": dict(op="eltwise", arg_shapes=[(4, 172), (4, 172)], kind="add"),
+    "lut": dict(op="lut", arg_shapes=[(4, 172)], variant="silu"),
+    "eltwise": dict(op="eltwise", arg_shapes=[(4, 172), (4, 172)], variant="add"),
     "dynamic_quant": dict(op="dynamic_quant", arg_shapes=[(1, 512)], group_size=128),
     "kv_cache": dict(op="kv_cache", arg_shapes=[(172,), (688,)], group_size=1),
     "gather": dict(op="gather", arg_shapes=[(4000, 172), (4,)]),
@@ -43,7 +43,7 @@ _REQUESTS = {
     # 一个头的注意力：q 是 `(tokens, head_dim)`，槽里 k、v 各占一段。
     "paged_attn": dict(op="paged_attn",
                        arg_shapes=[(4, 172), (4 * 1376,), (2,)],
-                       slot_tokens=4, slot_elems=1376,
+                       kv_slot_tokens=4, slot_elems=1376,
                        scale=1.0 / 172 ** 0.5),
     "linear": dict(op="linear", arg_shapes=[(4, 512), (172, 512)], dtype="float16"),
 }
@@ -176,7 +176,7 @@ def _run_pair(op, spec, f16, call, rng, fn):
         q = f16(shapes[0])
         cache = f16(shapes[1])
         tokens, head_dim = q.shape
-        slot_tokens, slot_elems = spec["slot_tokens"], spec["slot_elems"]
+        slot_tokens, slot_elems = spec["kv_slot_tokens"], spec["slot_elems"]
         plane = slot_tokens * head_dim
         table = np.array([1, 3], dtype=np.int32)
         out = np.zeros(q.shape, dtype=np.float16)
@@ -216,8 +216,9 @@ def test_numpy_and_genesim_artifacts(op: str) -> None:
     request = OpCompileRequest(
         op=spec["op"], arg_shapes=spec["arg_shapes"],
         hardware=DEFAULT_HARDWARE_CONFIG, dtype=spec.get("dtype", "float16"),
-        kind=spec.get("kind"), group_size=spec.get("group_size"),
-        out_dtype=spec.get("out_dtype"), slot_tokens=spec.get("slot_tokens"),
+        variant=spec.get("variant"), group_size=spec.get("group_size"),
+        out_dtype=spec.get("out_dtype"),
+        kv_slot_tokens=spec.get("kv_slot_tokens"),
         slot_elems=spec.get("slot_elems"), scale=spec.get("scale"),
     )
     result = compile_op(request, force=True)
@@ -236,7 +237,8 @@ def test_gml_covers_every_compiled_op() -> None:
     import torch
     from transformers import LlamaConfig, LlamaForCausalLM
 
-    from gml_bridge.export import export_llama2
+    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
+    from gml_bridge.export import fuse_for_gml, serialize_gml
     from gml_bridge.from_fx import _cast_dtypes
     from runtime.compile import export_annotated_graph
 
@@ -249,13 +251,18 @@ def test_gml_covers_every_compiled_op() -> None:
         max_position_embeddings=16, bos_token_id=1, eos_token_id=2,
         pad_token_id=0,
     )).float().eval()
-    text = export_llama2(model, seq_len=8, dtype=torch.float32).text
+    pos = torch.arange(8, dtype=torch.long).unsqueeze(0)
+    gm = export_annotated_graph(model, 8, pos, dtype=torch.float32)
+    text = serialize_gml(gm, fuse_for_gml(gm),
+                         hardware=DEFAULT_HARDWARE_CONFIG).text
     present = {name for name in set(_GML_NAME.values()) if name in text}
     missing = {op: name for op, name in 
                ((op, _GML_NAME.get(op)) for op in _ops())
                if name and name not in present and op != "convert"}
     assert not missing, missing
 
+    pos = torch.arange(8, dtype=torch.long).unsqueeze(0)
+    gm = export_annotated_graph(model, 8, pos, dtype=torch.float32)
     pos = torch.arange(8, dtype=torch.long).unsqueeze(0)
     gm = export_annotated_graph(model, 8, pos, dtype=torch.float32)
     casts = [n for n in gm.graph.nodes
@@ -282,7 +289,9 @@ def test_non_identity_cast_emits_convert() -> None:
     import torch
     from transformers import LlamaConfig, LlamaForCausalLM
 
-    from gml_bridge.export import export_llama2
+    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
+    from gml_bridge.export import fuse_for_gml, serialize_gml
+    from runtime.compile import export_annotated_graph
 
     torch.manual_seed(0)
     config = LlamaConfig(
@@ -292,5 +301,8 @@ def test_non_identity_cast_emits_convert() -> None:
         pad_token_id=0, dtype=torch.float16,
     )
     model = LlamaForCausalLM(config).float().to(torch.float16).eval()
-    text = export_llama2(model, seq_len=8, dtype=torch.float32).text
+    pos = torch.arange(8, dtype=torch.long).unsqueeze(0)
+    gm = export_annotated_graph(model, 8, pos, dtype=torch.float32)
+    text = serialize_gml(gm, fuse_for_gml(gm),
+                         hardware=DEFAULT_HARDWARE_CONFIG).text
     assert "Convert" in text, "fp16 模型导出到 fp32，GML 里没有 Convert"

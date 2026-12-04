@@ -11,6 +11,7 @@ import torch
 from torch.fx import GraphModule, Node
 
 from contracts.gml_quant import WEIGHT_LAYOUT, QuantLayout
+from graph.moe_exact import layer_of_weight
 from contracts.mem_layout import row_major_strides
 from contracts.graph_meta import (
     DEVICE_DPU,
@@ -32,7 +33,7 @@ from contracts.unified_ir import (
 )
 from graph.strategy import ShardStrategy, llama_strategy
 
-REPLICATE = Placement("Replicate")
+REPLICATE = Placement("replicate")
 
 # 取两个操作数（第二个可以是标量）的逐元素算子。`_propagate_dpu_node` 按这张表
 # 决定怎么把实参喂给规则函数。
@@ -47,15 +48,12 @@ _BINARY_TARGETS = (
 # 从模块路径中提取层号，忽略 `slice(...)` 的层数参数。
 _SLICE_RE = re.compile(r"slice\([^)]*\)")
 _STACK_LAYER_RE = re.compile(r"layers\D*?(\d+)")
-# 从权重名称中提取层号。
-_WEIGHT_LAYER_RE = re.compile(r"\blayers\.(\d+)\.")
 
 
 def _layer_of_node(node: Node) -> int | None:
     """从权重名称或模块路径返回节点层号；非层节点返回 `None`。"""
     if node.op == "get_attr":
-        match = _WEIGHT_LAYER_RE.search(str(node.target))
-        return int(match.group(1)) if match else None
+        return layer_of_weight(node.target)
     stack = node.meta.get("nn_module_stack") or {}
     for path, _type in reversed(list(stack.values())):
         match = _STACK_LAYER_RE.search(_SLICE_RE.sub("", str(path)))
@@ -110,28 +108,6 @@ def _dpus_of_node(node: Node, strategy: ShardStrategy, num_layers: int) -> tuple
     return strategy.dpus_of_layer(layer, num_layers)
 
 
-def llama_shard_config(
-    num_dpus: int,
-    *,
-    num_heads: int,
-    num_kv_heads: int,
-    intermediate_size: int,
-    vocab_size: int,
-    dpu_ids: tuple[int, ...] | None = None,
-) -> ShardStrategy:
-    """构造使用全部 DPU 的 Llama 张量并行策略。"""
-    return llama_strategy(
-        num_dpus,
-        num_stages=1,
-        num_heads=num_heads,
-        num_kv_heads=num_kv_heads,
-        intermediate_size=intermediate_size,
-        vocab_size=vocab_size,
-        num_layers=1,
-        dpu_ids=dpu_ids,
-    )
-
-
 def _dtype_of(node: Node) -> str:
     """节点输出的元素类型名。
 
@@ -149,7 +125,7 @@ def _dtype_of(node: Node) -> str:
 
 def _host_spec(dtype: str = "") -> PIMTensorSpec:
     """构造无 DPU 分片的 host 张量规格。"""
-    spec = PIMTensorSpec(DEVICE_HOST, REPLICATE, "transient", None, {}, None,
+    spec = PIMTensorSpec(DEVICE_HOST, REPLICATE, "transient", {}, None,
                          dtype=dtype)
     spec.validate()
     return spec
@@ -168,7 +144,6 @@ def _dpu_spec(
         DEVICE_DPU,
         placement,
         residency,
-        None,
         _shard_map(shape, placement, dpu_ids),
         placement.reduce_type,
         dtype=dtype,
@@ -182,7 +157,7 @@ def _shard_map(
     shape: tuple[int, ...], placement: Placement, dpu_ids: tuple[int, ...]
 ) -> dict[int, TensorShardDetail]:
     """按布局将全局形状展开为每台 DPU 的连续分片。"""
-    if placement.kind == "Shard":
+    if placement.kind == "shard":
         dim = placement.dim
         placement.validate()
         if dim >= len(shape):
@@ -329,7 +304,7 @@ def _weight_spec(node: Node, strategy: ShardStrategy, num_layers: int) -> PIMTen
         if mode is None:
             raise ValueError(f"权重 {node.target} 被 linear 消费，但策略未指定其切法")
         return _dpu_spec(
-            Placement("Shard", 0 if mode == "col" else 1), shape, dpus,
+            Placement("shard", 0 if mode == "col" else 1), shape, dpus,
             residency="pinned", dtype=dt, quant=qz,
         )
     if dpu_users:
@@ -362,14 +337,14 @@ def _rule_linear(
     x_node, x_spec = x
     weight_node, w_spec = weight
     out_dim = x_node.meta["val"].ndim - 1  # 输出沿最后一维切分。
-    if w_spec.placement == Placement("Shard", 0):
-        return [(x_node, _dpu_req(REPLICATE)), (weight_node, _dpu_req(w_spec.placement))], Placement("Shard", out_dim)
-    if w_spec.placement == Placement("Shard", 1):
+    if w_spec.placement == Placement("shard", 0):
+        return [(x_node, _dpu_req(REPLICATE)), (weight_node, _dpu_req(w_spec.placement))], Placement("shard", out_dim)
+    if w_spec.placement == Placement("shard", 1):
         return [
-            (x_node, _dpu_req(Placement("Shard", out_dim))),
+            (x_node, _dpu_req(Placement("shard", out_dim))),
             (weight_node, _dpu_req(w_spec.placement)),
-        ], Placement("Partial", reduce_type="sum")
-    if w_spec.placement.kind == "Replicate":
+        ], Placement("partial", reduce_type="sum")
+    if w_spec.placement.kind == "replicate":
         # PP×EP：整块权重（专家/段内复制的 attention）配 replicate 输入，
         # 输出 replicate 在权重的 DPU 集上。
         return [
@@ -392,28 +367,26 @@ def _rule_elementwise_binary(
     """返回二元逐元素算子的输入要求和输出布局。"""
     x_node, x_spec = x
     if y is None:  # 标量操作数继承非部分和输入的布局。
-        if x_spec.placement.kind == "Partial":
+        if x_spec.placement.kind == "partial":
             raise _unsupported_layouts(node, x_spec)
         return [(x_node, _dpu_req(x_spec.placement))], x_spec.placement
     y_node, y_spec = y
     x_kind, y_kind = x_spec.placement.kind, y_spec.placement.kind
-    if x_kind == y_kind == "Shard" and x_spec.placement.dim != y_spec.placement.dim:
+    if x_kind == y_kind == "shard" and x_spec.placement.dim != y_spec.placement.dim:
         raise _unsupported_layouts(node, x_spec, y_spec)
-    if x_kind == y_kind == "Shard":
-        if x_spec.placement.dim != y_spec.placement.dim:
-            raise NotImplementedError("Shard 维不一致的逐元素运算需 all_to_all，不在第 1 阶段契约内")
+    if x_kind == y_kind == "shard":
         out = x_spec.placement
         return [(x_node, _dpu_req(out)), (y_node, _dpu_req(out))], out
-    if {x_kind, y_kind} == {"Shard", "Replicate"}:
-        out = x_spec.placement if x_kind == "Shard" else y_spec.placement
+    if {x_kind, y_kind} == {"shard", "replicate"}:
+        out = x_spec.placement if x_kind == "shard" else y_spec.placement
         return [(x_node, _dpu_req(out)), (y_node, _dpu_req(out))], out
-    if x_kind == y_kind == "Replicate":
+    if x_kind == y_kind == "replicate":
         return [(x_node, _dpu_req(REPLICATE)), (y_node, _dpu_req(REPLICATE))], REPLICATE
-    if {x_kind, y_kind} == {"Partial", "Replicate"}:
+    if {x_kind, y_kind} == {"partial", "replicate"}:
         return [(x_node, _dpu_req(REPLICATE)), (y_node, _dpu_req(REPLICATE))], REPLICATE
-    if x_kind == y_kind == "Partial":
+    if x_kind == y_kind == "partial":
         if x_spec.placement.reduce_type != y_spec.placement.reduce_type:
-            raise ValueError(f"{node.name} Partial 规约类型不一致: {x_spec.placement}, {y_spec.placement}")
+            raise ValueError(f"{node.name} partial 规约类型不一致: {x_spec.placement}, {y_spec.placement}")
         out = x_spec.placement
         return [(x_node, _dpu_req(out)), (y_node, _dpu_req(out))], out
     raise _unsupported_layouts(node, x_spec, y_spec)
@@ -422,7 +395,7 @@ def _rule_elementwise_binary(
 def _rule_unary(node: Node, x: tuple[Node, PIMTensorSpec]) -> tuple[list[tuple[Node, _Req]], Placement]:
     """返回一元逐元素算子的输入要求和输出布局。"""
     x_node, x_spec = x
-    if x_spec.placement.kind == "Partial":
+    if x_spec.placement.kind == "partial":
         raise _unsupported_layouts(node, x_spec)
     return [(x_node, _dpu_req(x_spec.placement))], x_spec.placement
 
@@ -433,16 +406,16 @@ def _last_dim_complete(
     """要求张量沿末轴完整：末轴是归约轴，切了就只能拿到部分结果。
 
     每台 DPU 只拿到一段时，各自归约出来的是局部值，拼起来不等于全局值。
-    所以末轴上是 Shard 的输入要先聚合成 Replicate（`_append_edge` 据此发
+    所以末轴上是 shard 的输入要先聚合成 replicate（`_append_edge` 据此发
     all_gather），按别的维切分可以——那些维在归约里是独立的行。输出布局
     与输入一致（`mean.dim` 带 keepdim，`softmax` 逐元素归一化不改形状）。
     """
     x_node, x_spec = x
     placement = x_spec.placement
-    if placement.kind == "Partial":
+    if placement.kind == "partial":
         raise _unsupported_layouts(node, x_spec)
 
-    if placement.kind == "Shard" and placement.dim == x_node.meta["val"].ndim - 1:
+    if placement.kind == "shard" and placement.dim == x_node.meta["val"].ndim - 1:
         return [(x_node, _dpu_req(REPLICATE))], REPLICATE
     return [(x_node, _dpu_req(placement))], placement
 
@@ -481,7 +454,7 @@ def _rule_matmul(
     两个操作数都来自图节点（拆头后是逐头的激活 x 激活），没有权重那一路。
 
     收缩维上切了就不对：每台 DPU 只算出一段的部分和，拼起来才是全和，所以那
-    一路要求聚合成 Replicate。别的地方切分要按「某一维映射到输出的哪一维」逐
+    一路要求聚合成 replicate。别的地方切分要按「某一维映射到输出的哪一维」逐
     操作数算，拆头后的注意力全是整副本（每个头一个节点），没有可验证的形态，
     所以显式拒绝而不是猜一个布局——猜错是数值错且不报错。
 
@@ -490,17 +463,17 @@ def _rule_matmul(
     a_node, a_spec = a
     b_node, b_spec = b
     for x_node, x_spec, contract_dim in ((a_node, a_spec, -1), (b_node, b_spec, -2)):
-        if x_spec.placement.kind == "Partial":
+        if x_spec.placement.kind == "partial":
             raise _unsupported_layouts(node, x_spec)
-        if x_spec.placement.kind == "Shard" and (
+        if x_spec.placement.kind == "shard" and (
             x_spec.placement.dim != contract_dim % x_node.meta["val"].ndim
         ):
             raise NotImplementedError(
                 f"{node.name}: {x_node.name} 在维 {x_spec.placement.dim} 上是 "
-                f"Shard，非收缩维的切分要按维映射另算，不在第 1 阶段契约内"
+                f"shard，非收缩维的切分要按维映射另算，不在第 1 阶段契约内"
             )
-    # 收缩维上是 Shard 时要求聚合成完整副本（`_append_edge` 据此发 all_gather）；
-    # 本来就不是 Shard 的也写 REPLICATE，两者同一条路径。
+    # 收缩维上是 shard 时要求聚合成完整副本（`_append_edge` 据此发 all_gather）；
+    # 本来就不是 shard 的也写 REPLICATE，两者同一条路径。
     return ([(a_node, _dpu_req(REPLICATE)), (b_node, _dpu_req(REPLICATE))],
             REPLICATE)
 
@@ -523,13 +496,13 @@ def _rule_attention(
     """`scaled_dot_product_attention(q, k, v[, mask])`：逐头算，输出给所有 DPU。
 
     q/k/v 都要完整副本——注意力的 K/V 来自**缓存**而不是当前 token，切分后
-    每台 DPU 只拿得到自己那些头，读不回完整历史。输出 Replicate：每一台都能
+    每台 DPU 只拿得到自己那些头，读不回完整历史。输出 replicate：每一台都能
     独立算出同样的结果（各自读自己那份缓存），下游再按需 local_slice。
     """
     reqs = []
     for position, keyword in ((0, "query"), (1, "key"), (2, "value")):
         source, spec = _tensor_operand(node, position, keyword)
-        if spec.placement.kind == "Partial":
+        if spec.placement.kind == "partial":
             raise _unsupported_layouts(node, spec)
         reqs.append((source, _dpu_req(REPLICATE)))
     mask = _operand_value(node, 3, "attn_mask")
@@ -548,7 +521,7 @@ def _rule_embedding(
     """
     table = _tensor_operand(node, 0, "weight")
     indices = _tensor_operand(node, 1, "indices")
-    if table[1].placement.kind == "Partial":
+    if table[1].placement.kind == "partial":
         raise _unsupported_layouts(node, table[1])
     return [(table[0], _dpu_req(REPLICATE)),
             (indices[0], _dpu_req(REPLICATE))], REPLICATE
@@ -559,11 +532,11 @@ def _rule_view(
 ) -> tuple[list[tuple[Node, _Req]], Placement]:
     """视图族：元素会换位置，切分维编号跟着重排动，所以输入必须是完整副本。
 
-    下游要 Shard 时，由 `_append_edge` 发一条 `local_slice`，把副本里属于
+    下游要 shard 时，由 `_append_edge` 发一条 `local_slice`，把副本里属于
     本 DPU 的那段拷到分片缓冲。
     """
     x_node, x_spec = x
-    if x_spec.placement.kind == "Partial":
+    if x_spec.placement.kind == "partial":
         raise _unsupported_layouts(node, x_spec)
     return [(x_node, _dpu_req(REPLICATE))], REPLICATE
 
@@ -600,7 +573,7 @@ RULE_TABLE = {
     # 下标不动，所以布局原样传。
     torch.ops.aten._to_copy.default: _rule_convert_dtype,
     # 切片与拼接也是视图：元素的**位置**变了（切片取子区间、拼接把两段接起来），
-    # 所以与视图族同一条规则——输入必须完整副本，下游要 Shard 时发 local_slice。
+    # 所以与视图族同一条规则——输入必须完整副本，下游要 shard 时发 local_slice。
     # `cat` 的实参里第一个是张量列表，`_tensor_inputs` 已按列表展开。
     # `alias` 是恒等，布局原样传。
     torch.ops.aten.alias.default: _rule_unary,
@@ -637,21 +610,21 @@ def _edge_type(node: Node, actual: PIMTensorSpec, req: _Req) -> str:
     a, r = actual.placement, req.placement
     if not (
         a == r
-        or (a.kind == "Partial" and r.kind == "Replicate")
-        or (a.kind == "Shard" and r.kind == "Replicate")
-        or (a.kind == "Replicate" and r.kind == "Shard")
-        or (a.kind == r.kind == "Shard" and a.dim != r.dim and actual.device == req.device == DEVICE_DPU)
+        or (a.kind == "partial" and r.kind == "replicate")
+        or (a.kind == "shard" and r.kind == "replicate")
+        or (a.kind == "replicate" and r.kind == "shard")
+        or (a.kind == r.kind == "shard" and a.dim != r.dim and actual.device == req.device == DEVICE_DPU)
     ):
         raise ValueError(f"{node.name} 不支持的布局转换: {a}@{actual.device} → {r}@{req.device}")
     if a == r:  # 相同布局仅在 host 和 DPU 间移动。
         return "scatter" if actual.device == DEVICE_HOST else "all_gather"
-    if a.kind == r.kind == "Shard":
+    if a.kind == r.kind == "shard":
         return "all_to_all"
-    if a.kind == "Partial" and r.kind == "Replicate":
+    if a.kind == "partial" and r.kind == "replicate":
         return "all_reduce"
-    if a.kind == "Shard" and r.kind == "Replicate":
+    if a.kind == "shard" and r.kind == "replicate":
         return "all_gather"
-    if a.kind == "Replicate" and r.kind == "Shard":
+    if a.kind == "replicate" and r.kind == "shard":
         return "scatter" if actual.device == DEVICE_HOST else "local_slice"
     raise ValueError(f"第 1 阶段切分契约外的布局转换: {a} @{actual.device} → {r} @{req.device}")
 
@@ -679,7 +652,7 @@ def _diff_edge(
     # 部分和只落在部分台上时，其余台的贡献是 0，不必搬：执行计划在那些台上
     # 把这个操作数当作 0。
     if (actual.device == req.device == DEVICE_DPU
-            and actual.placement.kind == req.placement.kind == "Partial"
+            and actual.placement.kind == req.placement.kind == "partial"
             and set(actual.shard_map) <= set(dst_spec.shard_map)):
         return None
     # REPLICATE 的超集已覆盖子集需求：本 DPU 上数据已在，不需要任何搬运。
@@ -827,7 +800,7 @@ def _weight_slice_spec(node: Node, src_spec: PIMTensorSpec) -> PIMTensorSpec:
     dim, start, end = _slice_span(node, src_shape[dim])
     out_shape = tuple(node.meta["val"].shape)
     placement = src_spec.placement
-    if placement.kind != "Shard" or dim != placement.dim:
+    if placement.kind != "shard" or dim != placement.dim:
         # 切的不是切分轴。源是整块权重时各台持有完整的这一维，按输出形状
         # 重新平分即可。源本身是切片时，各台持有的区间已经夹过，重新平分
         # 会把全局下标重置成从 0 开始，所以沿用源的区间，只把被切的那一维
@@ -850,7 +823,7 @@ def _weight_slice_spec(node: Node, src_spec: PIMTensorSpec) -> PIMTensorSpec:
                 dpu_id, det.shard_dim, det.start_idx, det.end_idx, local,
                 elem_strides=row_major_strides(local))
         spec = PIMTensorSpec(
-            DEVICE_DPU, placement, "transient", None, holders,
+            DEVICE_DPU, placement, "transient", holders,
             placement.reduce_type, dtype=src_spec.dtype, quant=src_spec.quant)
         spec.validate()
         return spec
@@ -860,7 +833,7 @@ def _weight_slice_spec(node: Node, src_spec: PIMTensorSpec) -> PIMTensorSpec:
         if (clipped := _clipped_detail(det, dim, start, end))
     }
     spec = PIMTensorSpec(
-        DEVICE_DPU, placement, "transient", None, holders,
+        DEVICE_DPU, placement, "transient", holders,
         placement.reduce_type, dtype=src_spec.dtype, quant=src_spec.quant)
     spec.validate()
     return spec
@@ -880,7 +853,7 @@ def _row_slice_linear(node: Node, x, weight, edges, strategy, num_layers) -> boo
     if not isinstance(w_node, Node) or not _is_weight_slice(w_node):
         return False
     w_spec = w_node.meta[SPEC_META_KEY]
-    if w_spec.placement != Placement("Shard", 1):
+    if w_spec.placement != Placement("shard", 1):
         return False
     # 这段 K 在整块权重里的起点：沿切片链找切 K 的那一刀。没切 K 时每台
     # 仍持有自己整段的 K，照旧按整段对半，不走这里。
@@ -903,8 +876,8 @@ def _row_slice_linear(node: Node, x, weight, edges, strategy, num_layers) -> boo
         holders[dpu_id] = TensorShardDetail(
             dpu_id, out_dim, det.start_idx - k_start, det.end_idx - k_start, local,
             elem_strides=row_major_strides(local))
-    x_spec = PIMTensorSpec(DEVICE_DPU, Placement("Shard", out_dim), "transient",
-                           None, holders, None, dtype=_dtype_of(x_node))
+    x_spec = PIMTensorSpec(DEVICE_DPU, Placement("shard", out_dim), "transient",
+                           holders, None, dtype=_dtype_of(x_node))
     x_spec.validate()
     dpus = tuple(sorted(holders))
     _append_edge(node, x_node, _dpu_req(x_spec.placement), edges, strategy,
@@ -912,7 +885,7 @@ def _row_slice_linear(node: Node, x, weight, edges, strategy, num_layers) -> boo
     _append_edge(node, weight[0], _dpu_req(weight[1].placement), edges, strategy,
                  num_layers, dst_dpus=dpus)
     node.meta[SPEC_META_KEY] = _dpu_spec(
-        Placement("Partial", reduce_type="sum"), tuple(node.meta["val"].shape),
+        Placement("partial", reduce_type="sum"), tuple(node.meta["val"].shape),
         dpus, dtype=_dtype_of(node))
     return True
 
@@ -925,7 +898,7 @@ def _linear_output_following_weight(node: Node, out_placement: Placement,
     输出重新对半会让没有这些权重行的台去算它的列。返回 None 表示不属这种情况，
     调用方照旧按整段切分。
     """
-    if node.target is not torch.ops.aten.linear.default or out_placement.kind != "Shard":
+    if node.target is not torch.ops.aten.linear.default or out_placement.kind != "shard":
         return None
     weight = node.args[1] if len(node.args) > 1 else None
     # 权重和 linear 之间可能隔着类型转换，穿透后才是切片。
@@ -934,7 +907,7 @@ def _linear_output_following_weight(node: Node, out_placement: Placement,
     if not isinstance(weight, Node) or not _is_weight_slice(weight):
         return None
     w_spec = weight.meta[SPEC_META_KEY]
-    if w_spec.placement != Placement("Shard", 0):
+    if w_spec.placement != Placement("shard", 0):
         return None
     # 下标沿用权重规格的全局下标：每段 linear 的输出列与它用的权重行
     # 在整块里的位置相同，拼接据此把各段排到输出的对应位置。减掉切片
@@ -947,7 +920,7 @@ def _linear_output_following_weight(node: Node, out_placement: Placement,
             dpu_id, out_placement.dim, det.start_idx, det.end_idx, local,
             elem_strides=row_major_strides(local))
     spec = PIMTensorSpec(
-        DEVICE_DPU, out_placement, "transient", None, holders,
+        DEVICE_DPU, out_placement, "transient", holders,
         out_placement.reduce_type, dtype=_dtype_of(node))
     spec.validate()
     return spec
@@ -964,7 +937,7 @@ def _stacked_cat_spec(node: Node, tensors, dim: int):
         dim += len(out_shape)
     first = tensors[0].meta.get(SPEC_META_KEY)
     shard_dim = first.placement.dim if first is not None else None
-    if (first is None or first.placement.kind != "Shard"
+    if (first is None or first.placement.kind != "shard"
             or shard_dim == dim or shard_dim is None):
         return None
     spans: dict[int, tuple[int, int]] = {}
@@ -995,7 +968,7 @@ def _stacked_cat_spec(node: Node, tensors, dim: int):
             dpu_id, shard_dim, lo, hi, local,
             elem_strides=row_major_strides(local))
     spec = PIMTensorSpec(
-        DEVICE_DPU, first.placement, "transient", None, holders,
+        DEVICE_DPU, first.placement, "transient", holders,
         first.reduce_type, dtype=_dtype_of(node))
     spec.validate()
     return spec
@@ -1016,7 +989,7 @@ def _aligned_cat_spec(node: Node, tensors, dim: int):
     for source in tensors:
         operand = _tensor_operand_of(source)
         spec = operand[1]
-        if spec.placement.kind != "Shard" or spec.placement.dim != dim:
+        if spec.placement.kind != "shard" or spec.placement.dim != dim:
             return None
         # 起点落在本段范围内的是相对下标，平移到它在输出里的位置；
         # 落在本段之后的是全局下标，直接用。两行各算一次时，第二行的
@@ -1055,10 +1028,192 @@ def _aligned_cat_spec(node: Node, tensors, dim: int):
     if cursor != out_shape[dim]:
         return None
     spec = PIMTensorSpec(
-        DEVICE_DPU, Placement("Shard", dim), "transient", None, holders,
+        DEVICE_DPU, Placement("shard", dim), "transient", holders,
         None, dtype=_dtype_of(node))
     spec.validate()
     return spec
+
+
+def _prop_linear(node, val, rule, edges, strategy, num_layers):
+    """linear：偏置随列切分走，行切分的部分和交给权重跟随输出。"""
+    x = _tensor_operand(node, 0, "input")
+    weight = _tensor_operand(node, 1, "weight")
+    bias = _optional_tensor_operand(node, 2, "bias")
+    reqs, out_placement = rule(node, x, weight)
+    if bias is not None:
+        # 偏置只能跟着列切分走：输出的每一列是独立的，本 DPU 加本片的偏置；
+        # 行切分的输出是部分和，加偏置会重复累加。
+        if weight[1].placement != Placement("shard", 0):
+            raise _unsupported_layouts(node, x[1], weight[1], bias[1])
+        reqs.append((bias[0], _dpu_req(Placement("shard", 0))))
+    if out_placement.kind == "partial" and _row_slice_linear(
+            node, x, weight, edges, strategy, num_layers):
+        return True, None, None
+    return False, reqs, out_placement
+
+
+def _prop_binary(node, val, rule, edges, strategy, num_layers):
+    """逐元素二元算子：两侧同维同区间切分时输出沿用该区间。"""
+    x = _tensor_operand(node, 0, "self")
+    y = _tensor_or_scalar_operand(node, 1, "other")
+    _reject_tensor_scalar_operand(node, 2, "alpha")
+    reqs, out_placement = rule(node, x, y)
+    # 两侧沿同一维切分且区间完全相同时，输出沿用这个区间。按输出形状
+    # 重新平分会把一段切成两台各一半，K 维各段相加的结果因此对不齐。
+    if (y is not None and x[1].placement == y[1].placement == out_placement
+            and out_placement.kind == "shard"
+            and x[1].shard_map.keys() == y[1].shard_map.keys()
+            and all(x[1].shard_map[d].start_idx == y[1].shard_map[d].start_idx
+                    and x[1].shard_map[d].end_idx == y[1].shard_map[d].end_idx
+                    for d in x[1].shard_map)):
+        shape = tuple(val.shape)
+        holders = {}
+        for dpu_id, det in x[1].shard_map.items():
+            local = list(shape)
+            local[out_placement.dim] = det.end_idx - det.start_idx
+            local = tuple(local)
+            holders[dpu_id] = TensorShardDetail(
+                dpu_id, det.shard_dim, det.start_idx, det.end_idx, local,
+                elem_strides=row_major_strides(local))
+        node.meta[SPEC_META_KEY] = PIMTensorSpec(
+            DEVICE_DPU, out_placement, "transient", holders,
+            out_placement.reduce_type, dtype=_dtype_of(node))
+        node.meta[SPEC_META_KEY].validate()
+        # 目标按收窄后的持有者算：K 段只落在部分台上，按全部台算会给
+        # 同一区间插一条多余的收集，收集的各段区间也拼不成整块。
+        for src, req in reqs:
+            _append_edge(node, src, req, edges, strategy, num_layers,
+                         dst_dpus=tuple(sorted(holders)))
+        return True, None, None
+    return False, reqs, out_placement
+
+
+def _prop_matmul(node, val, rule, edges, strategy, num_layers):
+    """addmm/matmul：addmm 无张量实参，matmul 两路都是激活。"""
+    if node.target == torch.ops.aten.addmm.default:
+        reqs, out_placement = rule(node)
+    else:
+        # `matmul(a, b)`：两个都是图节点（拆头后是逐头的激活 x 激活），
+        # 没有权重那一路，所以不走 `_rule_linear`。
+        reqs, out_placement = rule(
+            node,
+            _tensor_operand(node, 0, "input"),
+            _tensor_operand(node, 1, "other"),
+        )
+    return False, reqs, out_placement
+
+
+def _prop_unary(node, val, rule, edges, strategy, num_layers):
+    """mean.dim/pow.Tensor_Scalar：只支持 RMSNorm 形态的归约与标量幂。"""
+    if node.target == torch.ops.aten.mean.dim:
+        # `mean.dim(self, dim, keepdim)`：只支持 `dim=[-1]` 且 keepdim，
+        # 也就是 RMSNorm 的形态。别的形态会改变秩，输出布局要另算。
+        dims = _operand_value(node, 1, "dim")
+        keepdim = _operand_value(node, 2, "keepdim")
+        rank = val.ndim
+        normalized = [d % rank for d in dims] if isinstance(dims, (list, tuple)) else None
+        if normalized != [rank - 1] or keepdim is not True:
+            raise NotImplementedError(
+                f"{node.name}: 只支持沿最后一维、keepdim=True 的归约"
+                f"（收到 dim={dims!r}, keepdim={keepdim!r}）"
+            )
+        reqs, out_placement = rule(node, _tensor_operand(node, 0, "self"))
+    else:
+        _reject_tensor_scalar_operand(node, 1, "exponent")
+        reqs, out_placement = rule(node, _tensor_operand(node, 0, "self"))
+    return False, reqs, out_placement
+
+
+def _prop_stateless(node, val, rule, edges, strategy, num_layers):
+    """embedding/sdpa：输出布局由规则直接给出。"""
+    reqs, out_placement = rule(node)
+    return False, reqs, out_placement
+
+
+def _prop_weight_slice(node, val, rule, edges, strategy, num_layers):
+    """分块权重切片：输出规格按切片区间重算，源穿透类型转换。"""
+    # 分块沿特征维切权重。普通视图规则把输出判成复制，而 linear 只接受
+    # 按列或按行切分的权重，于是切过的图无法传播。输出规格按切片区间
+    # 重算，不能照搬整块权重的切分。源可能隔着一次类型转换，穿透它。
+    src = node.args[0]
+    while src.target in _LAYOUT_NEUTRAL and src.target is not torch.ops.aten.slice.Tensor:
+        src = src.args[0]
+    src_spec = src.meta[SPEC_META_KEY]
+    node.meta[SPEC_META_KEY] = _weight_slice_spec(node, src_spec)
+    reqs = [(src, _dpu_req(src_spec.placement))]
+    for src_node, req in reqs:
+        _append_edge(node, src_node, req, edges, strategy, num_layers)
+    return True, None, None
+
+
+def _prop_cat(node, val, rule, edges, strategy, num_layers):
+    """cat：逐段搬运，部分和先归约；对齐或堆叠切分时可免归约。"""
+    # `cat([a, b, ...], dim)`：第一个实参是**张量列表**，不是单个张量。
+    # 搬运的是每一段，所以逐段要完整副本。
+    tensors = _operand_value(node, 0, "tensors")
+    cat_dim = _operand_value(node, 1, "dim")
+    if not isinstance(tensors, (list, tuple)) or not tensors:
+        raise ValueError(f"{node.name}: cat 的第一个实参必须是非空张量列表")
+    reqs = []
+    for source in tensors:
+        if not isinstance(source, Node):
+            raise ValueError(f"{node.name}: cat 的表里混进了非张量实参")
+        operand = _tensor_operand_of(source)
+        # 部分和是各卡持有的一段累加，拼之前要先归约成复制，
+        # 否则每段只是局部值，拼起来不等于整块。
+        if operand[1].placement.kind == "partial":
+            reqs.append((operand[0], _dpu_req(REPLICATE)))
+        else:
+            sub_reqs, _ = rule(node, operand)
+            reqs.extend(sub_reqs)
+    # 各段沿拼接维的切分对齐时，每台只拼自己的列，输出保持切分，
+    # 不再要求每段先聚成完整副本。
+    aligned = _aligned_cat_spec(node, tensors, int(cat_dim))
+    if aligned is not None:
+        # 每段的切分已经是拼接要的样子，持有者也覆盖了输出的每一列，
+        # 不需要再搬。每台直接拼自己持有的那些段。
+        node.meta[SPEC_META_KEY] = aligned
+        return True, None, None
+    stacked = _stacked_cat_spec(node, tensors, int(cat_dim))
+    if stacked is not None:
+        # 各段沿另一维切分，沿这一维拼。每台持有的列数不变，
+        # 不再把每段聚成整块后互相覆盖。
+        node.meta[SPEC_META_KEY] = stacked
+        return True, None, None
+    return False, reqs, REPLICATE
+
+
+def _prop_default(node, val, rule, edges, strategy, num_layers):
+    """其余算子：规则给输入输出布局；类型转换沿用输入的持有者。"""
+    reqs, out_placement = rule(node, _tensor_operand(node, 0, "self"))
+    # 类型转换不改变谁持有这块数据。输入是一段只落在部分台上的切片时，
+    # 输出沿用这些台和它们的区间，而不是按输出形状重新平分到全部台。
+    if node.target in _LAYOUT_NEUTRAL and out_placement.kind == "shard":
+        src_node, src_spec = _tensor_operand(node, 0, "self")
+        # 持有者沿用输入的。按阶段重新分配会把只在一台的切片
+        # 平分到全部台，收集校验按全局形状对不上。
+        if src_spec.placement == out_placement:
+            shape = tuple(val.shape)
+            holders = {}
+            for dpu_id, det in src_spec.shard_map.items():
+                local = list(shape)
+                length = det.end_idx - det.start_idx
+                local[out_placement.dim] = length
+                local = tuple(local)
+                # 源是切片时输出是一段新张量，区间从 0 计。源本身已按全局
+                # 下标切分时，输出沿用这个下标，否则拼接会对不齐。
+                lo = 0 if src_node.target is torch.ops.aten.slice.Tensor else det.start_idx
+                holders[dpu_id] = TensorShardDetail(
+                    dpu_id, det.shard_dim, lo, lo + length, local,
+                    elem_strides=row_major_strides(local))
+            node.meta[SPEC_META_KEY] = PIMTensorSpec(
+                DEVICE_DPU, out_placement, "transient", holders,
+                out_placement.reduce_type, dtype=_dtype_of(node))
+            node.meta[SPEC_META_KEY].validate()
+            for src, req in reqs:
+                _append_edge(node, src, req, edges, strategy, num_layers)
+            return True, None, None
+    return False, reqs, out_placement
 
 
 def _propagate_dpu_node(
@@ -1077,168 +1232,46 @@ def _propagate_dpu_node(
             f"它不在 partition.HOST_ONLY 里，所以被判为设备节点；"
             f"要么给它补一条 RULE_TABLE 规则，要么把它列进 HOST_ONLY 并说明理由"
         )
+    # 分支顺序即认领优先级；各 _prop_* 返回 (handled, reqs, out_placement)，
+    # handled=True 表示分支已完全处理（含边写入与输出规格），否则落公共尾。
     if node.target == torch.ops.aten.linear.default:
-        x = _tensor_operand(node, 0, "input")
-        weight = _tensor_operand(node, 1, "weight")
-        bias = _optional_tensor_operand(node, 2, "bias")
-        reqs, out_placement = rule(node, x, weight)
-        if bias is not None:
-            # 偏置只能跟着列切分走：输出的每一列是独立的，本 DPU 加本片的偏置；
-            # 行切分的输出是部分和，加偏置会重复累加。
-            if weight[1].placement != Placement("Shard", 0):
-                raise _unsupported_layouts(node, x[1], weight[1], bias[1])
-            reqs.append((bias[0], _dpu_req(Placement("Shard", 0))))
-        if out_placement.kind == "Partial" and _row_slice_linear(
-                node, x, weight, edges, strategy, num_layers):
-            return
+        handled, reqs, out_placement = _prop_linear(
+            node, val, rule, edges, strategy, num_layers)
     elif node.target in _BINARY_TARGETS:
-        x = _tensor_operand(node, 0, "self")
-        y = _tensor_or_scalar_operand(node, 1, "other")
-        _reject_tensor_scalar_operand(node, 2, "alpha")
-        reqs, out_placement = rule(node, x, y)
-        # 两侧沿同一维切分且区间完全相同时，输出沿用这个区间。按输出形状
-        # 重新平分会把一段切成两台各一半，K 维各段相加的结果因此对不齐。
-        if (y is not None and x[1].placement == y[1].placement == out_placement
-                and out_placement.kind == "Shard"
-                and x[1].shard_map.keys() == y[1].shard_map.keys()
-                and all(x[1].shard_map[d].start_idx == y[1].shard_map[d].start_idx
-                        and x[1].shard_map[d].end_idx == y[1].shard_map[d].end_idx
-                        for d in x[1].shard_map)):
-            shape = tuple(val.shape)
-            holders = {}
-            for dpu_id, det in x[1].shard_map.items():
-                local = list(shape)
-                local[out_placement.dim] = det.end_idx - det.start_idx
-                local = tuple(local)
-                holders[dpu_id] = TensorShardDetail(
-                    dpu_id, det.shard_dim, det.start_idx, det.end_idx, local,
-                    elem_strides=row_major_strides(local))
-            node.meta[SPEC_META_KEY] = PIMTensorSpec(
-                DEVICE_DPU, out_placement, "transient", None, holders,
-                out_placement.reduce_type, dtype=_dtype_of(node))
-            node.meta[SPEC_META_KEY].validate()
-            # 目标按收窄后的持有者算：K 段只落在部分台上，按全部台算会给
-            # 同一区间插一条多余的收集，收集的各段区间也拼不成整块。
-            for src, req in reqs:
-                _append_edge(node, src, req, edges, strategy, num_layers,
-                             dst_dpus=tuple(sorted(holders)))
-            return
-    elif node.target == torch.ops.aten.addmm.default:
-        reqs, out_placement = rule(node)
-    elif node.target == torch.ops.aten.matmul.default:
-        # `matmul(a, b)`：两个都是图节点（拆头后是逐头的激活 x 激活），
-        # 没有权重那一路，所以不走 `_rule_linear`。
-        reqs, out_placement = rule(
-            node,
-            _tensor_operand(node, 0, "input"),
-            _tensor_operand(node, 1, "other"),
-        )
-    elif node.target == torch.ops.aten.mean.dim:
-        # `mean.dim(self, dim, keepdim)`：只支持 `dim=[-1]` 且 keepdim，
-        # 也就是 RMSNorm 的形态。别的形态会改变秩，输出布局要另算。
-        dims = _operand_value(node, 1, "dim")
-        keepdim = _operand_value(node, 2, "keepdim")
-        rank = val.ndim
-        normalized = [d % rank for d in dims] if isinstance(dims, (list, tuple)) else None
-        if normalized != [rank - 1] or keepdim is not True:
-            raise NotImplementedError(
-                f"{node.name}: 只支持沿最后一维、keepdim=True 的归约"
-                f"（收到 dim={dims!r}, keepdim={keepdim!r}）"
-            )
-        reqs, out_placement = rule(node, _tensor_operand(node, 0, "self"))
-    elif node.target == torch.ops.aten.pow.Tensor_Scalar:
-        _reject_tensor_scalar_operand(node, 1, "exponent")
-        reqs, out_placement = rule(node, _tensor_operand(node, 0, "self"))
+        handled, reqs, out_placement = _prop_binary(
+            node, val, rule, edges, strategy, num_layers)
+    elif node.target in (torch.ops.aten.addmm.default, torch.ops.aten.matmul.default):
+        handled, reqs, out_placement = _prop_matmul(
+            node, val, rule, edges, strategy, num_layers)
+    elif node.target in (torch.ops.aten.mean.dim, torch.ops.aten.pow.Tensor_Scalar):
+        handled, reqs, out_placement = _prop_unary(
+            node, val, rule, edges, strategy, num_layers)
     elif node.target in (torch.ops.aten.embedding.default,
                          torch.ops.aten.scaled_dot_product_attention.default):
-        reqs, out_placement = rule(node)
+        handled, reqs, out_placement = _prop_stateless(
+            node, val, rule, edges, strategy, num_layers)
     elif _is_weight_slice(node):
-        # 分块沿特征维切权重。普通视图规则把输出判成复制，而 linear 只接受
-        # 按列或按行切分的权重，于是切过的图无法传播。输出规格按切片区间
-        # 重算，不能照搬整块权重的切分。源可能隔着一次类型转换，穿透它。
-        src = node.args[0]
-        while src.target in _LAYOUT_NEUTRAL and src.target is not torch.ops.aten.slice.Tensor:
-            src = src.args[0]
-        src_spec = src.meta[SPEC_META_KEY]
-        node.meta[SPEC_META_KEY] = _weight_slice_spec(node, src_spec)
-        reqs = [(src, _dpu_req(src_spec.placement))]
-        for src_node, req in reqs:
-            _append_edge(node, src_node, req, edges, strategy, num_layers)
-        return
+        handled, reqs, out_placement = _prop_weight_slice(
+            node, val, rule, edges, strategy, num_layers)
     elif node.target == torch.ops.aten.cat.default:
-        # `cat([a, b, ...], dim)`：第一个实参是**张量列表**，不是单个张量。
-        # 搬运的是每一段，所以逐段要完整副本。
-        tensors = _operand_value(node, 0, "tensors")
-        cat_dim = _operand_value(node, 1, "dim")
-        if not isinstance(tensors, (list, tuple)) or not tensors:
-            raise ValueError(f"{node.name}: cat 的第一个实参必须是非空张量列表")
-        reqs = []
-        for source in tensors:
-            if not isinstance(source, Node):
-                raise ValueError(f"{node.name}: cat 的表里混进了非张量实参")
-            operand = _tensor_operand_of(source)
-            # 部分和是各卡持有的一段累加，拼之前要先归约成复制，
-            # 否则每段只是局部值，拼起来不等于整块。
-            if operand[1].placement.kind == "Partial":
-                reqs.append((operand[0], _dpu_req(REPLICATE)))
-            else:
-                sub_reqs, _ = rule(node, operand)
-                reqs.extend(sub_reqs)
-        # 各段沿拼接维的切分对齐时，每台只拼自己的列，输出保持切分，
-        # 不再要求每段先聚成完整副本。
-        aligned = _aligned_cat_spec(node, tensors, int(cat_dim))
-        if aligned is not None:
-            # 每段的切分已经是拼接要的样子，持有者也覆盖了输出的每一列，
-            # 不需要再搬。每台直接拼自己持有的那些段。
-            node.meta[SPEC_META_KEY] = aligned
-            return
-        stacked = _stacked_cat_spec(node, tensors, int(cat_dim))
-        if stacked is not None:
-            # 各段沿另一维切分，沿这一维拼。每台持有的列数不变，
-            # 不再把每段聚成整块后互相覆盖。
-            node.meta[SPEC_META_KEY] = stacked
-            return
-        out_placement = REPLICATE
+        handled, reqs, out_placement = _prop_cat(
+            node, val, rule, edges, strategy, num_layers)
     else:
-        reqs, out_placement = rule(node, _tensor_operand(node, 0, "self"))
-        # 类型转换不改变谁持有这块数据。输入是一段只落在部分台上的切片时，
-        # 输出沿用这些台和它们的区间，而不是按输出形状重新平分到全部台。
-        if node.target in _LAYOUT_NEUTRAL and out_placement.kind == "Shard":
-            src_node, src_spec = _tensor_operand(node, 0, "self")
-            # 持有者沿用输入的。按阶段重新分配会把只在一台的切片
-            # 平分到全部台，收集校验按全局形状对不上。
-            if src_spec.placement == out_placement:
-                shape = tuple(val.shape)
-                holders = {}
-                for dpu_id, det in src_spec.shard_map.items():
-                    local = list(shape)
-                    length = det.end_idx - det.start_idx
-                    local[out_placement.dim] = length
-                    local = tuple(local)
-                    # 源是切片时输出是一段新张量，区间从 0 计。源本身已按全局
-                    # 下标切分时，输出沿用这个下标，否则拼接会对不齐。
-                    lo = 0 if src_node.target is torch.ops.aten.slice.Tensor else det.start_idx
-                    holders[dpu_id] = TensorShardDetail(
-                        dpu_id, det.shard_dim, lo, lo + length, local,
-                        elem_strides=row_major_strides(local))
-                node.meta[SPEC_META_KEY] = PIMTensorSpec(
-                    DEVICE_DPU, out_placement, "transient", None, holders,
-                    out_placement.reduce_type, dtype=_dtype_of(node))
-                node.meta[SPEC_META_KEY].validate()
-                for src, req in reqs:
-                    _append_edge(node, src, req, edges, strategy, num_layers)
-                return
+        handled, reqs, out_placement = _prop_default(
+            node, val, rule, edges, strategy, num_layers)
+    if handled:
+        return
     # 先算有效发射面：PP×EP 下 replicate 输出的 DPU 集取「节点 DPU ∩ 各 DPU
     # replicate 输入的 DPU 集」——专家链（整块权重在单 DPU）由此保持在权重
     # 所在 DPU 上；普通路径输入是全集，交集等于原集合，行为不变。
     out_dpus = _dpus_of_node(node, strategy, num_layers)
-    if out_placement.kind == "Replicate":
+    if out_placement.kind == "replicate":
         for src, req in reqs:
             if req.device != DEVICE_DPU:
                 continue
             src_spec = src.meta.get(SPEC_META_KEY)
             if (src_spec is None or src_spec.device != DEVICE_DPU
-                    or src_spec.placement.kind != "Replicate"):
+                    or src_spec.placement.kind != "replicate"):
                 continue
             out_dpus = tuple(d for d in out_dpus if d in src_spec.shard_map)
         if not out_dpus:
@@ -1335,13 +1368,12 @@ def _append_edge(
     """
     # 只收窄分块插入的 _to_copy。图里原有的 to.dtype 是跨阶段的类型
     # 转换，它的下游在另一个阶段，按输入的持有者收窄会让下游读不到数据。
-    if dst_dpus is not None:
-        pass
-    elif (dst.target is torch.ops.aten._to_copy.default
-            and SPEC_META_KEY in dst.meta):
-        dst_dpus = tuple(sorted(dst.meta[SPEC_META_KEY].shard_map))
-    else:
-        dst_dpus = _dpus_of_node(dst, strategy, num_layers)
+    if dst_dpus is None:
+        if (dst.target is torch.ops.aten._to_copy.default
+                and SPEC_META_KEY in dst.meta):
+            dst_dpus = tuple(sorted(dst.meta[SPEC_META_KEY].shard_map))
+        else:
+            dst_dpus = _dpus_of_node(dst, strategy, num_layers)
     edge = _diff_edge(len(edges), src, dst, src.meta[SPEC_META_KEY], req, dst_dpus,
                       dst_spec)
     if edge is not None:
@@ -1362,11 +1394,11 @@ def _append_edge(
 
 
 def _fmt_p(p: Placement) -> str:
-    if p.kind == "Shard":
-        return f"Shard({p.dim})"
-    if p.kind == "Partial":
-        return f"Partial({p.reduce_type})"
-    return "Replicate"
+    if p.kind == "shard":
+        return f"shard({p.dim})"
+    if p.kind == "partial":
+        return f"partial({p.reduce_type})"
+    return "replicate"
 
 
 def _fmt_placement(spec: PIMTensorSpec) -> str:
@@ -1384,6 +1416,7 @@ def _fmt_spec(spec: PIMTensorSpec) -> str:
     return text
 
 
+# 测试对拍入口，生产不调用。
 def format_spec_report(
     gm: GraphModule, edges: list[RedistributeEdge], *, max_nodes: int | None = None
 ) -> str:

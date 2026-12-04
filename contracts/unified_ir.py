@@ -10,12 +10,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:                       # 仅检查期，运行时零导入
-    from torch.fx import Node
-
-    from contracts.pim_tensor_spec import PIMTensorSpec
 
 # ── 四维 + 基础设施 ──────────────────────────────────────────────
 DIM_OP_SEMANTICS = "op_semantics"
@@ -189,38 +183,6 @@ META_KEYS: tuple[MetaKeySpec, ...] = (
 )
 
 _BY_KEY = {spec.key: spec for spec in META_KEYS}
-
-
-def meta_keys_of(dimension: str) -> tuple[str, ...]:
-    """某一维度登记的全部键名。给分析 pass 用。"""
-    if dimension not in DIMENSIONS and dimension != DIM_INFRA:
-        raise ValueError(
-            f"未知维度 {dimension!r}，允许 {(*DIMENSIONS, DIM_INFRA)}")
-    return tuple(s.key for s in META_KEYS if dimension in s.dimensions)
-
-
-def dimensions_of(key: str) -> tuple[str, ...]:
-    """键属于哪些维度。未登记的键直接抛错 —— 这是契约收口的执行点。"""
-    spec = _BY_KEY.get(key)
-    if spec is None:
-        raise ValueError(
-            f"未登记的 meta 键 {key!r}。新增键必须先登记进 "
-            f"contracts/unified_ir.py::META_KEYS，当前已登记 {sorted(_BY_KEY)}")
-    return spec.dimensions
-
-
-def spec_of(node: Node) -> PIMTensorSpec:
-    """节点的张量规格。缺失直接抛错，不返回 None。
-
-    这样调用方不必到处写 `if spec is None` —— 缺 spec 说明 propagate_specs
-    没跑或该节点是 host 节点，两种情况都该由调用方在更早处理。
-    """
-    spec = node.meta.get(SPEC_META_KEY)
-    if spec is None:
-        raise ValueError(
-            f"节点 {node.name} 没有 spec。请先运行 "
-            f"graph.spec_prop.propagate_specs，或先判断 device 是否为 host")
-    return spec
 
 
 # ── 阶段协议 ─────────────────────────────────────────────────────

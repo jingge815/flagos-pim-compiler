@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from math import prod
 
+from contracts.pim_tensor_spec import PARTIAL_REDUCES, PLACEMENT_KINDS
+
 
 @dataclass(frozen=True)
 class PIMHardwareConfig:
@@ -109,11 +111,10 @@ def flatten_shard_dim(shard_dim: int, rank: int) -> int:
     return 1 if shard_dim == rank - 1 else 0
 
 
-# Placement 的三档与 partial 的归约方式。名字与统一 IR 的 `Placement.kind`
-# （`contracts/pim_tensor_spec.py`）以及 FlagTree 的 `PlacementKind` /
-# `PartialReduce` 枚举逐字对应 —— 三处是一条契约，改名要一起改。
-PLACEMENT_KINDS = frozenset({"shard", "replicate", "partial"})
-PARTIAL_REDUCES = frozenset({"sum", "mean"})
+# Placement 的三档与 partial 的归约方式，真源在 `contracts/pim_tensor_spec.py`
+# （`Placement.kind`），这里 import 引用。FlagTree 侧没有同名枚举：pim pass 按
+# `#pim.placement` 属性的小写取值校验，改名要同步 `contracts/mlir_layout.py`
+# 的发射与 pass 预期。
 
 
 @dataclass(frozen=True)
@@ -207,10 +208,11 @@ class OpCompileRequest:
     tail_card_value: int = 0
     # 权值次正规保护倍数，必须是 2 的幂。1 表示不补偿。
     sf_multiplier: int = 1
-    # `eltwise` 的运算种类（`add` / `mul` / `sub`）。门控乘与 RoPE 乘都是
+    # `eltwise` 的运算变体（`add` / `mul` / `sub`）。门控乘与 RoPE 乘都是
     # `mul`，与残差加的 `add` 走同一个 mnemonic——没有这一位，降级侧只能
-    # 猜一个，而猜错的后果是数值全错、形状与接口都对。
-    kind: str | None = None
+    # 猜一个，而猜错的后果是数值全错、形状与接口都对。叫 variant 不叫
+    # kind：kind 是 placement 档位（DpuShard.kind）的词，同词双义读不动。
+    variant: str | None = None
     # `convert` 的目标元素类型（`float16` / `float32` / `int8`）。`dtype` 是
     # **输入**的存储类型，换类型这件事只有这一位说得出来；原来把它写死在
     # 降级侧，于是 f16→f32 也会被编成 f16→i8。
@@ -226,7 +228,8 @@ class OpCompileRequest:
     mram_offset: int = 0
     align_bytes: int = 0
     # `paged_attn` 的槽几何：一个槽容纳的 token 数与元素数。只有这个算子用。
-    slot_tokens: int | None = None
+    # token 数与 CompiledModel.kv_slot_tokens 同概念同名。
+    kv_slot_tokens: int | None = None
     slot_elems: int | None = None
     # `paged_attn` 的缩放，1/sqrt(head_dim)，与主机参考同一个双精度值。
     scale: float | None = None

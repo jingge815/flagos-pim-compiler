@@ -12,7 +12,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from backend.dpu_sdk import dpu_alloc
-from comm.lowering import DmaEngine, all_gather, all_reduce, all_to_all, broadcast, scatter
+from comm.lowering import DmaEngine, all_gather, all_reduce, all_to_all, scatter
 from comm.plan import build_comm_plan
 from contracts.pim_tensor_spec import Placement
 from tests.test_comm_plan import PARTIAL_SUM, REPLICATE, _dpu_spec, _edge, _host_spec
@@ -45,7 +45,7 @@ def test_all_reduce_sums_partials_and_writes_back() -> None:
 
 def test_all_reduce_to_host_leaves_dpus_untouched_and_supports_mean() -> None:
     shape = (4,)
-    src = _dpu_spec(Placement("Partial", reduce_type="mean"), shape, (0, 1))
+    src = _dpu_spec(Placement("partial", reduce_type="mean"), shape, (0, 1))
     (entry,) = build_comm_plan(
         [_edge(0, "all_reduce", src, _host_spec(), shape, reduce_type="mean")]
     )
@@ -64,7 +64,7 @@ def test_all_reduce_to_host_leaves_dpus_untouched_and_supports_mean() -> None:
 def test_all_gather_orders_shards_by_global_range_not_dpu_id() -> None:
     """验证分片按全局位置而非 DPU 编号拼接。"""
     shape = (6,)
-    src = _dpu_spec(Placement("Shard", 0), shape, (0, 1), permuted=True)
+    src = _dpu_spec(Placement("shard", 0), shape, (0, 1), permuted=True)
     dst = _dpu_spec(REPLICATE, shape, (0, 1))
     (entry,) = build_comm_plan([_edge(0, "all_gather", src, dst, shape)])
     engine = _engine()
@@ -82,7 +82,7 @@ def test_all_gather_orders_shards_by_global_range_not_dpu_id() -> None:
 def test_all_gather_multidim_shard_interleaves_rows() -> None:
     """验证多维分片按外维连续区间合并。"""
     shape = (1, 4, 8)
-    src = _dpu_spec(Placement("Shard", 2), shape, (0, 1))
+    src = _dpu_spec(Placement("shard", 2), shape, (0, 1))
     (entry,) = build_comm_plan([_edge(0, "all_gather", src, _host_spec(), shape)])
     engine = _engine()
     global_tensor = np.arange(32, dtype=np.float32).reshape(shape)
@@ -97,8 +97,8 @@ def test_all_gather_multidim_shard_interleaves_rows() -> None:
 
 def test_all_to_all_reshards_via_host_staging() -> None:
     shape = (4, 6)
-    src = _dpu_spec(Placement("Shard", 0), shape, (0, 1))
-    dst = _dpu_spec(Placement("Shard", 1), shape, (0, 1))
+    src = _dpu_spec(Placement("shard", 0), shape, (0, 1))
+    dst = _dpu_spec(Placement("shard", 1), shape, (0, 1))
     (entry,) = build_comm_plan([_edge(0, "all_to_all", src, dst, shape)])
     engine = _engine()
     global_tensor = np.arange(24, dtype=np.float32).reshape(shape)
@@ -115,7 +115,7 @@ def test_all_to_all_reshards_via_host_staging() -> None:
 
 def test_scatter_delivers_per_dst_slices() -> None:
     shape = (4, 6)
-    dst = _dpu_spec(Placement("Shard", 0), shape, (0, 1))
+    dst = _dpu_spec(Placement("shard", 0), shape, (0, 1))
     (entry,) = build_comm_plan([_edge(0, "scatter", _host_spec(), dst, shape)])
     engine = _engine()
     global_tensor = np.arange(24, dtype=np.float32).reshape(shape)
@@ -126,22 +126,9 @@ def test_scatter_delivers_per_dst_slices() -> None:
     assert np.array_equal(_read(engine, 1, 12), global_tensor[2:4, :].reshape(-1))
 
 
-def test_broadcast_copies_one_buffer_to_every_dst() -> None:
-    shape = (4,)
-    dst = _dpu_spec(REPLICATE, shape, (0, 1))
-    (entry,) = build_comm_plan([_edge(0, "scatter", _host_spec(), dst, shape)])
-    engine = _engine()
-    payload = np.arange(4, dtype=np.float32)
-
-    broadcast(entry, engine, payload)
-
-    for dpu_id in (0, 1):
-        assert np.array_equal(_read(engine, dpu_id, 4), payload)
-
-
 def test_primitive_rejects_mismatched_entry_type() -> None:
     shape = (4,)
-    src = _dpu_spec(Placement("Shard", 0), shape, (0, 1))
+    src = _dpu_spec(Placement("shard", 0), shape, (0, 1))
     (entry,) = build_comm_plan([_edge(0, "all_gather", src, _host_spec(), shape)])
     with pytest.raises(ValueError, match="all_reduce 收到"):
         all_reduce(entry, _engine())
@@ -185,11 +172,11 @@ def _t_entry(edge_type: str, reduce_type: str | None = None):
     """(1,4,8) 按末维切两半、t_axes=(1,) 的通信条目；reduce 目标地址偏移。"""
     shape = (1, 4, 8)
     if edge_type == "all_reduce":
-        src = _dpu_spec(Placement("Partial", reduce_type=reduce_type or "sum"),
+        src = _dpu_spec(Placement("partial", reduce_type=reduce_type or "sum"),
                         shape, (0, 1))
         dst = _dpu_spec(REPLICATE, shape, (0, 1), mram_offset=DST_OFFSET)
     elif edge_type == "all_gather":
-        src, dst = _dpu_spec(Placement("Shard", 2), shape, (0, 1)), _host_spec()
+        src, dst = _dpu_spec(Placement("shard", 2), shape, (0, 1)), _host_spec()
     else:
         raise ValueError(f"用例未覆盖的条目类型 {edge_type}")
     (entry,) = build_comm_plan([_edge(0, edge_type, src, dst, shape)])

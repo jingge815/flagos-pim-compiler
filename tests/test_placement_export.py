@@ -14,7 +14,7 @@ from transformers import LlamaConfig, LlamaForCausalLM
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from graph.partition import partition_graph
-from graph.spec_prop import llama_shard_config, propagate_specs
+from graph.spec_prop import propagate_specs
 from graph.strategy import llama_strategy
 from genesim_bridge.placement_export import export_placement_to_genesim
 from tests.test_partition import _FixedMaskLlama
@@ -51,12 +51,14 @@ def annotated_tiny_llama() -> GraphModule:
         _FixedMaskLlama(model), (input_ids, causal_mask), strict=True
     ).module()
     partition_graph(gm)
-    shard_config = llama_shard_config(
+    shard_config = llama_strategy(
         NUM_DPUS,
+        num_stages=1,
         num_heads=NUM_HEADS,
         num_kv_heads=NUM_HEADS,
         intermediate_size=INTERMEDIATE_SIZE,
         vocab_size=32000,
+        num_layers=1,
     )
     propagate_specs(gm, shard_config)
     return gm

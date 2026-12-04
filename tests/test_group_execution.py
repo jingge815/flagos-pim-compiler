@@ -241,9 +241,9 @@ def test_batch_two_three_active_requests_chunk_by_batch(
     windows = []
     orig_write = executor_mod.write_block_table
 
-    def spy_write(spec, hal, block_table, slot_index=0):
-        windows.append(slot_index)
-        return orig_write(spec, hal, block_table, slot_index)
+    def spy_write(spec, hal, block_table, window_index=0):
+        windows.append(window_index)
+        return orig_write(spec, hal, block_table, window_index)
 
     monkeypatch.setattr(executor_mod, "write_block_table", spy_write)
 
@@ -402,7 +402,7 @@ def test_overlength_prompt_rejected_before_any_side_effect(
     overlength = list(range(1, PREFILL_SEQ_LEN + 2))  # 17 > 包络 16
     table = _arm_table(compiled, [overlength, [1, 2, 3, 4]])
     free_before = table.kv_slots_free()
-    state_before = [(slot.valid_len, list(slot.blocks.slots),
+    state_before = [(slot.valid_len, list(slot.blocks.block_ids),
                      list(slot.generated), slot.is_prefill_done)
                     for slot in table.active_slots()]
     with pytest.raises(ValueError, match="prefill 编译包络"):
@@ -410,7 +410,7 @@ def test_overlength_prompt_rejected_before_any_side_effect(
                      sample_fn=_greedy)
     assert counting.submits == 0, "越界请求不应提交任何计划"
     assert table.kv_slots_free() == free_before, "失败前不得占用 KV 块"
-    assert [(slot.valid_len, list(slot.blocks.slots), list(slot.generated),
+    assert [(slot.valid_len, list(slot.blocks.block_ids), list(slot.generated),
              slot.is_prefill_done)
             for slot in table.active_slots()] == state_before
 

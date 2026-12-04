@@ -75,8 +75,8 @@ def _output(*, new=(), cached=None, finished=(), num_tokens,
 def _fake_step(tokens: dict[str, int | None], calls: list[tuple[str, int]]):
     """把 `_step` 换成按请求编号出 token 的桩，并记下每次用的窗口号。"""
 
-    def step(self, req_id, slot_index=0, logprobs_width=None, scheduled=None):
-        calls.append((req_id, slot_index))
+    def step(self, req_id, window_index=0, logprobs_width=None, scheduled=None):
+        calls.append((req_id, window_index))
         token = tokens.get(req_id)
         return token, None
 
@@ -96,7 +96,7 @@ def test_new_request_registers_and_returns_token(monkeypatch) -> None:
     assert out.sampled_token_ids == [[5]]
     assert out.logprobs is None
     slot = worker.table.get("r1")
-    assert slot.blocks.slots == [3]
+    assert slot.blocks.block_ids == [3]
     assert slot.valid_len == 2
 
 
@@ -117,8 +117,8 @@ def test_wave_assigns_window_and_keeps_order(monkeypatch) -> None:
     assigned: dict[str, int] = {}
     tokens = {f"r{i}": 10 + i for i in range(4)}
 
-    def step(self, req_id, slot_index=0, logprobs_width=None, scheduled=None):
-        assigned[req_id] = slot_index
+    def step(self, req_id, window_index=0, logprobs_width=None, scheduled=None):
+        assigned[req_id] = window_index
         return tokens[req_id], None
 
     monkeypatch.setattr(PIMWorker, "_step", step)
@@ -159,7 +159,7 @@ def test_preempted_request_resets_from_computed_length(monkeypatch) -> None:
                        resumed={"r1"}, all_token_ids={"r1": [1, 2]}),
         num_tokens={"r1": 2}))
 
-    assert slot.blocks.slots == [9]
+    assert slot.blocks.block_ids == [9]
     assert slot.prompt_ids == [1, 2]
     assert slot.valid_len == 2
     assert not slot.is_prefill_done

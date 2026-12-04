@@ -162,7 +162,7 @@ def test_dynamic_quant_group_size_reaches_the_kernel() -> None:
 
 def test_unexpanded_operator_is_refused() -> None:
     """忘了展开就直接降级必须报错，不能当死代码丢掉。"""
-    from opcompiler_bridge.driver import _run_passes, _triton_opt
+    from opcompiler_bridge.driver import _run_passes, triton_opt_path
 
     text = """
 module {
@@ -173,7 +173,7 @@ module {
 }
 """
     with pytest.raises(RuntimeError, match="does not lower the operator-level op"):
-        _run_passes(_triton_opt(), text, ["-pim-lower-to-emitc"], "emitc")
+        _run_passes(triton_opt_path(), text, ["-pim-lower-to-emitc"], "emitc")
 
 
 def test_gather_kernel_matches_numpy() -> None:
@@ -343,7 +343,7 @@ def test_matmul_group_boundary_is_in_the_emitted_loops() -> None:
     「整段累加完再统一反量化」编出来的 C 没有内层的组循环，那种内核在 IR 上
     看不出差别，跑起来数值也常常一样——所以这个检查盯的是降级后的结构本身。
     """
-    from opcompiler_bridge.driver import _run_passes, _triton_opt
+    from opcompiler_bridge.driver import _run_passes, triton_opt_path
 
     request = OpCompileRequest(
         op="matmul", arg_shapes=[(4, 4), (4, 2)], hardware=_HARDWARE,
@@ -351,7 +351,7 @@ def test_matmul_group_boundary_is_in_the_emitted_loops() -> None:
     )
     result = compile_op(request, force=True)
     assert result.pimir, "需要 pimir 文本才能单独跑降级段"
-    emitc = _run_passes(_triton_opt(), result.pimir, ["-pim-lower-to-emitc"],
+    emitc = _run_passes(triton_opt_path(), result.pimir, ["-pim-lower-to-emitc"],
                         "emitc")
     # 四层循环：m、n、组、k。最外层带方言前缀，其余在 region 内打印裸 `for`。
     assert emitc.count("emitc.for") == 1 and emitc.count("  for ") + emitc.count(" for ") >= 3, emitc
@@ -550,7 +550,7 @@ def test_eltwise_mul_compiles() -> None:
     字段能选出 `mul`——这条路根本表达不出乘法，编出来的却是加法，数值全错。
     """
     fn, result = _compile_shapes("eltwise", [[2, 4], [2, 4]], dtype="float16",
-                                 kind="mul")
+                                 variant="mul")
     assert "kind = #pim.eltwise<mul>" in result.pimir, result.pimir
     rng = np.random.default_rng(31)
     a = rng.standard_normal((2, 4)).astype(np.float16)
@@ -1508,7 +1508,7 @@ def _run_paged_attn(q, cache, table, *, head_dim, slot_tokens, slot_elems,
         op="paged_attn",
         arg_shapes=[(tokens, head_dim), (cache.size,), (table.size,)],
         hardware=_HARDWARE, dtype="float16",
-        slot_tokens=slot_tokens, slot_elems=slot_elems, scale=scale,
+        kv_slot_tokens=slot_tokens, slot_elems=slot_elems, scale=scale,
     )
     result = compile_op(request, force=True)
     fn = load_kernel(result)

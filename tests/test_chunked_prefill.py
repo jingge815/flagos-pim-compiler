@@ -194,7 +194,7 @@ def test_interleaved_chunks_do_not_disturb_each_other(compiled_and_backend) -> N
         for index, slot in enumerate(slots):
             part = slot.prompt_ids[pos:pos + 4]
             logits = prefill_chunk(compiled, backend, slot, part, pos,
-                                   causal_mask_of, slot_index=index)
+                                   causal_mask_of, window_index=index)
             first[index] = int(np.argmax(logits[0, len(part) - 1]))
     for index, slot in enumerate(slots):
         slot.is_prefill_done = True
@@ -204,7 +204,7 @@ def test_interleaved_chunks_do_not_disturb_each_other(compiled_and_backend) -> N
     for _ in range(NEW_TOKENS - 1):
         for index, slot in enumerate(slots):
             mixed[index].append(step_request(
-                compiled, backend, slot, causal_mask_of, slot_index=index))
+                compiled, backend, slot, causal_mask_of, window_index=index))
     assert mixed == alone
 
 
@@ -227,7 +227,7 @@ def test_chunks_write_kv_at_absolute_positions(compiled_and_backend) -> None:
     prefill_chunk(compiled, backend, slot, prompt[:4], 0, causal_mask_of)
     prefill_chunk(compiled, backend, slot, prompt[4:], 4, causal_mask_of)
     # 6 个 token 用两块；第一段已写满第一块，第二段从第二块开头接上。
-    assert len(slot.blocks.slots) == 2
+    assert len(slot.blocks.block_ids) == 2
     assert slot.valid_len == 6
 
 

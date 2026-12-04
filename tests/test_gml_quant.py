@@ -32,7 +32,6 @@ from contracts.gml_quant import (
     QuantLayout,
     attention_scale,
     lut_identity,
-    lut_placeholder,
 )
 from genesim_bridge.paths import gml_llama2_reference_dir
 from scripts.gml_structure_check import field, parse_blocks
@@ -213,9 +212,6 @@ def test_near_empty_luts_are_legal() -> None:
     table = np.fromfile(_REFERENCE_DIR / identity, dtype=np.float16)
     assert np.nonzero(table)[0].tolist() == [0]
     assert float(table[0]) == 1.0
-
-    # 占位表仍然可用于结构层跑通，但要清楚它与实物的恒等表不同。
-    assert len(lut_placeholder()) == LUT_BYTES
 
 
 def test_layout_scale_counts() -> None:

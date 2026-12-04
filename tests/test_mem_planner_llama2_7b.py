@@ -16,7 +16,8 @@ from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
 from contracts.graph_meta import SPEC_META_KEY
 from genesim_bridge.paths import llama2_7b_model_dir
 from graph.partition import partition_graph
-from graph.spec_prop import llama_shard_config, propagate_specs
+from graph.spec_prop import propagate_specs
+from graph.strategy import llama_strategy
 from memory.kv_layout import kv_specs_from_placement, write_block_table
 from memory.mem_planner import HwBudget, format_mem_plan, plan_dpu
 from tests.kv_helpers import read_rows, write_row
@@ -53,12 +54,14 @@ def llama2_two_graphs():
     """导出并标记预填充和解码两张图。"""
     model = LlamaForCausalLM.from_pretrained(MODEL_DIR, dtype=torch.float16).eval()
     cfg = model.config
-    shard_config = llama_shard_config(
+    shard_config = llama_strategy(
         NUM_DPUS,
+        num_stages=1,
         num_heads=cfg.num_attention_heads,
         num_kv_heads=cfg.num_key_value_heads,
         intermediate_size=cfg.intermediate_size,
         vocab_size=cfg.vocab_size,
+        num_layers=1,
     )
     prefill_gm = _export_and_annotate(model, shard_config, PREFILL_SEQ_LEN)
     decode_gm = _export_and_annotate(model, shard_config, DECODE_SEQ_LEN)
@@ -82,7 +85,7 @@ def kv_specs(llama2_two_graphs):
         max_seq=MAX_SEQ,
         dtype_bytes=KV_DTYPE_BYTES,
         kv_base=0,
-        slot_tokens=16,
+        kv_slot_tokens=16,
     )
 
 

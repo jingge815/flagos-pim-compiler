@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from memory.kv_layout import blocks_for
 from runtime.executor import plan_wave
 from runtime.sched_policy import (
     VictimView,
@@ -129,7 +130,7 @@ def simulate(trace: list[SimRequest], config: SimConfig) -> SimResult:
                               config.token_budget or req.prompt_len)
             need = (req.shadow_blocks
                     if req.shadow_blocks
-                    else _blocks(first_chunk, config.slot_tokens))
+                    else blocks_for(first_chunk, config.slot_tokens))
             fresh = (req.admitted_step < 0 and config.high_guard
                      and not admit_request(
                          _reserved(active, config),
@@ -178,7 +179,7 @@ def simulate(trace: list[SimRequest], config: SimConfig) -> SimResult:
         runnable_now = [r for r in active if not r.suspended
                         and not _finished(r)]
         demands_growth = any(
-            _blocks(min(req.prompt_len - req.computed
+            blocks_for(min(req.prompt_len - req.computed
                         if req.computed < req.prompt_len else 1,
                         config.token_budget or req.prompt_len)
                     + req.computed, config.slot_tokens) > req.held
@@ -216,7 +217,7 @@ def simulate(trace: list[SimRequest], config: SimConfig) -> SimResult:
                          else min(budget, remaining_prefill))
                 if chunk <= 0:
                     continue
-                need = (_blocks(req.computed + chunk, config.slot_tokens)
+                need = (blocks_for(req.computed + chunk, config.slot_tokens)
                         - req.held)
                 if need > config.pool_blocks - used[0]:
                     # 反应式抢占（vLLM 运行队列语义）：从最新者起挂到凑够块，
@@ -296,6 +297,3 @@ def _finished(req: SimRequest) -> bool:
     return (req.first_token_step >= 0
             and req.generated >= req.output_len)
 
-
-def _blocks(tokens: int, slot_tokens: int) -> int:
-    return -(-tokens // slot_tokens)

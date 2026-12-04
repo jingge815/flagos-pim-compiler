@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -24,9 +25,29 @@ from contracts.gml_coverage import (
     all_declared,
     undeclared,
 )
+from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
 from genesim_bridge.paths import gml_llama2_reference_dir
-from gml_bridge.export import export_llama2
-from scripts.gml_field_inventory import field_families, field_families_by_op
+from gml_bridge.export import fuse_for_gml, serialize_gml
+from runtime.compile import export_annotated_graph
+from scripts.gml_field_inventory import field_families, normalize
+from scripts.gml_structure_check import parse_blocks
+
+
+def _families_by_op(text: str) -> dict[str, set[str]]:
+    """按 `op_type` 汇总字段族，槽位号抹平。没有 `op_type` 的缓冲节点不计。"""
+    by_op: dict[str, set[str]] = {}
+    for block in parse_blocks(text, "node"):
+        op = re.search(r"^\s+op_type\s+\"([^\"]+)\"", block, re.M)
+        if op is None:
+            continue
+        families = by_op.setdefault(op.group(1), set())
+        for key, following in re.findall(
+                r"^\s+([A-Za-z_][A-Za-z_0-9]*) (.)", block, re.M):
+            # 值以 `[` 开头的是 contraction 里的子节点名，不是字段名。
+            if key in ("node", "edge", "graph") or following == "[":
+                continue
+            families.add(re.sub(r"(?<=\D)\d+(?=_|$)", "N", normalize(key)))
+    return by_op
 
 _REFERENCE_DIR = gml_llama2_reference_dir(required=False)
 _REFERENCE_GML = (
@@ -55,7 +76,10 @@ def emitted_text() -> str:
             pad_token_id=0,
         )
     ).eval()
-    return export_llama2(model, seq_len=16, dtype=torch.float32).text
+    position_ids = torch.arange(16, dtype=torch.long).unsqueeze(0)
+    gm = export_annotated_graph(model, 16, position_ids, dtype=torch.float32)
+    return serialize_gml(gm, fuse_for_gml(gm),
+                         hardware=DEFAULT_HARDWARE_CONFIG).text
 
 
 @pytest.fixture(scope="module")
@@ -108,7 +132,7 @@ def test_declared_emitted_families_really_are_emitted(emitted_families) -> None:
             "output_buffer", "input_count", "residual_input_buffer",
             "input_sf_dtype", "output_sf_dtype"}
     assert core <= set(EMITTED), "core 应当是 EMITTED 的子集"
-    # 权值指纹在写盘后才回填，小图的 `export_llama2` 文本里没有它；
+    # 权值指纹在写盘后才回填，小图的合成文本里没有它；
     # 但它必须留在 EMITTED，否则声明会再次把它漏掉。
     assert "weight_buffer_hash" in EMITTED
     missing = core - emitted_families
@@ -178,8 +202,8 @@ def test_every_reference_family_is_emitted_on_the_same_operator(
     槽位定标」两种错都能绿灯。这条按 `op_type` 比，槽位号抹平（参考是 32 头、
     本地用例是 4 头，槽数天然不同）。
     """
-    reference = field_families_by_op(_REFERENCE_GML.read_text())
-    emitted = field_families_by_op(emitted_text)
+    reference = _families_by_op(_REFERENCE_GML.read_text())
+    emitted = _families_by_op(emitted_text)
 
     def named(op: str, families) -> list[str]:
         return [f"{op}.{f}" for f in sorted(families)]

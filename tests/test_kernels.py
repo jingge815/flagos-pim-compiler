@@ -11,7 +11,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from backend.hal_numpy import NumpyBackend, NumpyBackendConfig, TaskletHazardError
+from backend.hal_numpy import (
+    ExecutionContext, NumpyBackend, NumpyBackendConfig, TaskletHazardError)
 from contracts.exec_plan import Access, Command
 from runtime.kernels import register_all, tasklet_linear_kernel
 
@@ -22,7 +23,7 @@ def _backend() -> NumpyBackend:
 
 def _run(backend: NumpyBackend, kernel_name: str, arg_kinds, arg_shapes,
          reads_data: list[np.ndarray], out_shape, dtype="float32", num_tasklets=4,
-         extra_payload: dict | None = None):
+         extra_payload: dict | None = None, ctx: ExecutionContext | None = None):
     """写入全部张量参数、构造 launch 命令、submit/wait，返回结果与写地址。"""
     off = 0
     reads = []
@@ -40,7 +41,7 @@ def _run(backend: NumpyBackend, kernel_name: str, arg_kinds, arg_shapes,
         reads=reads, writes=[Access(("dpu", 0), write_off, write_nbytes)], waits=[],
         num_tasklets=num_tasklets,
     )
-    event = backend.submit(cmd)
+    event = backend.submit(cmd, ctx)
     backend.wait(event)
     return backend.read_local(0, write_off, out_shape, np.dtype(dtype))
 
@@ -296,7 +297,7 @@ def test_sdpa_uses_the_mask_operand_not_a_recomputed_one() -> None:
                     [q, k, v, mask], q.shape, dtype="float32",
                     extra_payload={"sdpa": {
                         "np_dtype": "float32", "layer": 0,
-                        "head_dim": 8, "slot_tokens": 4,
+                        "head_dim": 8, "kv_slot_tokens": 4,
                         "heads": [{"head": 0, "kv_head": 0, "dpu": 0, "row": 8 * 4,
                                    "k_off": slots_base, "v_off": slots_base + 128}],
                         "dpus": {0: {"bt_base": block_table_base,
@@ -304,7 +305,8 @@ def test_sdpa_uses_the_mask_operand_not_a_recomputed_one() -> None:
                                      "slots_base": slots_base,
                                      "slot_bytes": 256, "cache_elems": 64,
                                      "pool_slots": 1,
-                                     "max_blocks": 1}}}})
+                                     "max_blocks": 1}}}},
+                    ctx=ExecutionContext())
 
     causal_out = run(causal)
     blocked_out = run(blocked)
@@ -320,7 +322,7 @@ def test_sdpa_streams_blocks_without_concatenating_kv(monkeypatch) -> None:
     改回「先 gather 再算」的实现会立刻被这条断言抓住。
     """
     rng = np.random.default_rng(7)
-    n_tokens, head_dim, slot_tokens = 6, 4, 2
+    n_tokens, head_dim, kv_slot_tokens = 6, 4, 2
     q = rng.standard_normal((1, 1, n_tokens, head_dim)).astype(np.float32)
     k = rng.standard_normal((1, 1, n_tokens, head_dim)).astype(np.float32)
     v = rng.standard_normal((1, 1, n_tokens, head_dim)).astype(np.float32)
@@ -335,7 +337,7 @@ def test_sdpa_streams_blocks_without_concatenating_kv(monkeypatch) -> None:
         register_all(backend)
         backend.write_local(0, bt_base, np.asarray(block_table, dtype=np.int32))
         for position in range(n_tokens):
-            block, row = divmod(position, slot_tokens)
+            block, row = divmod(position, kv_slot_tokens)
             slot = block_table[block]
             for plane_off, source in ((slots_base, k),
                                       (slots_base + plane_stride, v)):
@@ -348,17 +350,18 @@ def test_sdpa_streams_blocks_without_concatenating_kv(monkeypatch) -> None:
             q.shape, dtype="float32",
             extra_payload={"sdpa": {
                 "np_dtype": "float32", "layer": 0,
-                "head_dim": head_dim, "slot_tokens": slot_tokens,
+                "head_dim": head_dim, "kv_slot_tokens": kv_slot_tokens,
                 "heads": [{"head": 0, "kv_head": 0, "dpu": 0, "row": head_dim * 4,
                            "k_off": slots_base,
                            "v_off": slots_base + plane_stride}],
-                "dpus": {0: {"bt_base": bt_base, "bt_stride": 4 * (n_tokens // slot_tokens),
+                "dpus": {0: {"bt_base": bt_base, "bt_stride": 4 * (n_tokens // kv_slot_tokens),
                              "slots_base": slots_base,
                              "slot_bytes": slot_bytes,
                              # 3 个物理槽，f32 下每槽 128/4 = 32 个元素。
                              "cache_elems": 3 * slot_bytes // 4,
                              "pool_slots": 3,
-                             "max_blocks": n_tokens // slot_tokens}}}})
+                             "max_blocks": n_tokens // kv_slot_tokens}}}},
+            ctx=ExecutionContext())
 
     concatenations = []
     real_concat = np.concatenate
@@ -394,12 +397,12 @@ def test_sdpa_gqa_writes_each_kv_head_once() -> None:
     import runtime.kernels as km
     from memory.kv_layout import KVRegionSpec, build_kv_layout, write_block_table
 
-    head_dim, slot_tokens, max_seq = 8, 4, 8
+    head_dim, kv_slot_tokens, max_seq = 8, 4, 8
     spec = build_kv_layout(KVRegionSpec(
         dpu_id=0, layers=[0], kv_heads=[0, 1],
         q_heads_by_kv={0: [0, 1], 1: [2, 3]},
         max_seq=max_seq, head_dim=head_dim, dtype_bytes=2,
-        kv_base=8192, slot_tokens=slot_tokens), align=8, pool_slots=3)
+        kv_base=8192, kv_slot_tokens=kv_slot_tokens), align=8, pool_slots=3)
 
     rng = np.random.default_rng(17)
     q = rng.standard_normal((1, 4, max_seq, head_dim)).astype(np.float16)
@@ -418,7 +421,8 @@ def test_sdpa_gqa_writes_each_kv_head_once() -> None:
     out = _run(backend,
                str(torch.ops.aten.scaled_dot_product_attention.default),
                ["tensor"] * 3, [q.shape, k.shape, v.shape], [q, k, v],
-               q.shape, dtype="float16", extra_payload={"sdpa": info})
+               q.shape, dtype="float16", extra_payload={"sdpa": info},
+                   ctx=ExecutionContext())
 
     scale = 1.0 / np.sqrt(head_dim)
     hidden = np.triu(np.full((max_seq, max_seq), -np.inf, dtype=np.float32), k=1)
@@ -445,11 +449,11 @@ def test_sdpa_fused_paged_attn_tracks_the_host_path(monkeypatch) -> None:
     import runtime.kernels as km
     from memory.kv_layout import KVRegionSpec, build_kv_layout, write_block_table
 
-    head_dim, slot_tokens, max_seq = 8, 4, 8
+    head_dim, kv_slot_tokens, max_seq = 8, 4, 8
     spec = build_kv_layout(KVRegionSpec(
         dpu_id=0, layers=[0], kv_heads=[0], q_heads_by_kv={0: [0]},
         max_seq=max_seq, head_dim=head_dim, dtype_bytes=2,
-        kv_base=8192, slot_tokens=slot_tokens), align=8, pool_slots=3)
+        kv_base=8192, kv_slot_tokens=kv_slot_tokens), align=8, pool_slots=3)
 
     rng = np.random.default_rng(11)
     q = rng.standard_normal((1, 1, max_seq, head_dim)).astype(np.float16)
@@ -469,7 +473,8 @@ def test_sdpa_fused_paged_attn_tracks_the_host_path(monkeypatch) -> None:
         out = _run(backend,
                    str(torch.ops.aten.scaled_dot_product_attention.default),
                    ["tensor"] * 3, [q.shape, k.shape, v.shape], [q, k, v],
-                   q.shape, dtype="float16", extra_payload={"sdpa": info})
+                   q.shape, dtype="float16", extra_payload={"sdpa": info},
+                   ctx=ExecutionContext())
         return out, km.route_counts()
 
     fused, routes = run(force_host=False)
@@ -504,11 +509,11 @@ def test_sdpa_host_fallback_rounds_at_the_phase_boundaries(monkeypatch) -> None:
     import runtime.kernels as km
     from memory.kv_layout import KVRegionSpec, build_kv_layout, write_block_table
 
-    head_dim, slot_tokens, max_seq = 8, 4, 8
+    head_dim, kv_slot_tokens, max_seq = 8, 4, 8
     spec = build_kv_layout(KVRegionSpec(
         dpu_id=0, layers=[0], kv_heads=[0], q_heads_by_kv={0: [0]},
         max_seq=max_seq, head_dim=head_dim, dtype_bytes=2,
-        kv_base=8192, slot_tokens=slot_tokens), align=8, pool_slots=3)
+        kv_base=8192, kv_slot_tokens=kv_slot_tokens), align=8, pool_slots=3)
 
     rng = np.random.default_rng(19)
     q = rng.standard_normal((1, 1, head_dim, head_dim)).astype(np.float16)
@@ -529,7 +534,8 @@ def test_sdpa_host_fallback_rounds_at_the_phase_boundaries(monkeypatch) -> None:
         out = _run(backend,
                    str(torch.ops.aten.scaled_dot_product_attention.default),
                    ["tensor"] * 3, [q.shape, k.shape, v.shape], [q, k, v],
-                   q.shape, dtype="float16", extra_payload={"sdpa": info})
+                   q.shape, dtype="float16", extra_payload={"sdpa": info},
+                   ctx=ExecutionContext())
         return out, km.route_counts()
 
     host, routes = run(force_all_host=True)
@@ -541,10 +547,10 @@ def test_sdpa_host_fallback_rounds_at_the_phase_boundaries(monkeypatch) -> None:
     tq = q.shape[2]
     scale = 1.0 / np.sqrt(head_dim)
     scores = np.empty((tq, max_seq), dtype=np.float16)
-    for start in (0, slot_tokens):
+    for start in (0, kv_slot_tokens):
         qk = (q[0, 0].astype(np.float32)
-              @ k[0, 0, start:start + slot_tokens].astype(np.float32).T)
-        scores[:, start:start + slot_tokens] = (
+              @ k[0, 0, start:start + kv_slot_tokens].astype(np.float32).T)
+        scores[:, start:start + kv_slot_tokens] = (
             qk.astype(np.float16).astype(np.float32) * scale).astype(np.float16)
     weights = np.empty_like(scores)
     for t in range(tq):
@@ -552,9 +558,9 @@ def test_sdpa_host_fallback_rounds_at_the_phase_boundaries(monkeypatch) -> None:
         weights[t] = km.softmax(km.add_mask(
             scores[t], mask[t]).astype(np.float32))
     acc = np.zeros((tq, head_dim), dtype=np.float32)
-    for start in (0, slot_tokens):
-        block = (weights[:, start:start + slot_tokens].astype(np.float32)
-                 @ v[0, 0, start:start + slot_tokens].astype(np.float32))
+    for start in (0, kv_slot_tokens):
+        block = (weights[:, start:start + kv_slot_tokens].astype(np.float32)
+                 @ v[0, 0, start:start + kv_slot_tokens].astype(np.float32))
         acc += block.astype(np.float16).astype(np.float32)
     # 输出按 np_dtype 落盘，参考也走同一次 f16 写出。
     stored = acc.astype(np.float16)
@@ -564,9 +570,9 @@ def test_sdpa_host_fallback_rounds_at_the_phase_boundaries(monkeypatch) -> None:
 
     # 不落 PV 边界时最后一列必须能区分：证明这条用例不是恒真。
     unrounded = np.zeros((tq, head_dim), dtype=np.float32)
-    for start in (0, slot_tokens):
-        unrounded += (weights[:, start:start + slot_tokens].astype(np.float32)
-                      @ v[0, 0, start:start + slot_tokens].astype(np.float32))
+    for start in (0, kv_slot_tokens):
+        unrounded += (weights[:, start:start + kv_slot_tokens].astype(np.float32)
+                      @ v[0, 0, start:start + kv_slot_tokens].astype(np.float32))
     assert not np.array_equal(stored, unrounded.astype(np.float16)), (
         "样本数据区分不出是否在 PV 乘积后落 f16，用例没有约束力")
 
@@ -582,11 +588,11 @@ def test_sdpa_standard_causal_mask_routes_to_fused_kernel(monkeypatch) -> None:
     import runtime.kernels as km
     from memory.kv_layout import KVRegionSpec, build_kv_layout, write_block_table
 
-    head_dim, slot_tokens, max_seq = 8, 4, 8
+    head_dim, kv_slot_tokens, max_seq = 8, 4, 8
     spec = build_kv_layout(KVRegionSpec(
         dpu_id=0, layers=[0], kv_heads=[0], q_heads_by_kv={0: [0]},
         max_seq=max_seq, head_dim=head_dim, dtype_bytes=2,
-        kv_base=8192, slot_tokens=slot_tokens), align=8, pool_slots=3)
+        kv_base=8192, kv_slot_tokens=kv_slot_tokens), align=8, pool_slots=3)
 
     rng = np.random.default_rng(13)
     q = rng.standard_normal((1, 1, max_seq, head_dim)).astype(np.float16)
@@ -603,7 +609,6 @@ def test_sdpa_standard_causal_mask_routes_to_fused_kernel(monkeypatch) -> None:
             NumpyBackendConfig(num_dpus=1, mram_bytes_per_dpu=1 << 20))
         register_all(backend)
         write_block_table(spec, backend, [2, 0])
-        backend.bind_inputs({"causal_mask_standard": True} if standard else {})
         if force_host:
             monkeypatch.setattr(km, "_compiled_paged_attn", lambda *a, **kw: None)
         km.reset_route_counts()
@@ -611,7 +616,9 @@ def test_sdpa_standard_causal_mask_routes_to_fused_kernel(monkeypatch) -> None:
                    str(torch.ops.aten.scaled_dot_product_attention.default),
                    ["tensor"] * 4, [q.shape, k.shape, v.shape, mask.shape],
                    [q, k, v, mask], q.shape, dtype="float16",
-                   extra_payload={"sdpa": info})
+                   extra_payload={"sdpa": info},
+                   ctx=ExecutionContext(values={"causal_mask_standard": True}
+                                        if standard else {}))
         return out, km.route_counts()
 
     fused, routes = run(standard=True, force_host=False)
@@ -631,7 +638,7 @@ def test_paged_attention_rejects_history_longer_than_the_block_table() -> None:
     spec = build_kv_layout(KVRegionSpec(
         dpu_id=0, layers=[0], kv_heads=[0], q_heads_by_kv={0: [0]},
         max_seq=8, head_dim=8, dtype_bytes=2,
-        kv_base=8192, slot_tokens=4), align=8, pool_slots=3)
+        kv_base=8192, kv_slot_tokens=4), align=8, pool_slots=3)
     geo = {"slots_base": spec.slots_base, "bt_base": spec.block_table_base,
            "slot_bytes": spec.slot_bytes, "max_blocks": spec.blocks_per_request,
            "pool_slots": spec.pool_slots,
@@ -767,7 +774,7 @@ def test_paged_attention_rejects_invalid_slots_before_addressing() -> None:
     spec = build_kv_layout(KVRegionSpec(
         dpu_id=0, layers=[0], kv_heads=[0], q_heads_by_kv={0: [0]},
         max_seq=8, head_dim=8, dtype_bytes=2,
-        kv_base=8192, slot_tokens=4), align=8, pool_slots=4)
+        kv_base=8192, kv_slot_tokens=4), align=8, pool_slots=4)
     geo = {"slots_base": spec.slots_base, "bt_base": spec.block_table_base,
            "slot_bytes": spec.slot_bytes, "max_blocks": spec.blocks_per_request,
            "pool_slots": spec.pool_slots,

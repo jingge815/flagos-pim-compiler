@@ -16,7 +16,8 @@ from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
 from contracts.graph_meta import SPEC_META_KEY
 from genesim_bridge.paths import llama2_7b_model_dir
 from graph.partition import partition_graph
-from graph.spec_prop import llama_shard_config, propagate_specs
+from graph.spec_prop import propagate_specs
+from graph.strategy import llama_strategy
 from memory.kv_layout import (
     build_kv_layout,
     format_kv_layout,
@@ -56,12 +57,14 @@ def annotated_llama2():
         _FixedMaskLlama(model), (input_ids, causal_mask), strict=True
     ).module()
     partition_graph(gm)
-    edges = propagate_specs(gm, llama_shard_config(
+    edges = propagate_specs(gm, llama_strategy(
         NUM_DPUS,
+        num_stages=1,
         num_heads=cfg.num_attention_heads,
         num_kv_heads=cfg.num_key_value_heads,
         intermediate_size=cfg.intermediate_size,
         vocab_size=cfg.vocab_size,
+        num_layers=1,
     ))
     return gm, cfg, edges
 
@@ -84,7 +87,7 @@ def kv_specs(annotated_llama2):
         max_seq=MAX_SEQ,
         dtype_bytes=DTYPE_BYTES,
         kv_base=0,
-        slot_tokens=SLOT_TOKENS,
+        kv_slot_tokens=SLOT_TOKENS,
     )
     return {d: build_kv_layout(s, align=1024) for d, s in specs.items()}
 
@@ -113,7 +116,7 @@ def test_kv_bytes_and_slot_geometry_llama2(kv_specs) -> None:
     """验证一个请求的逻辑字节数和固定槽几何。"""
     for spec in kv_specs.values():
         assert kv_bytes(spec) == 2 * 32 * MAX_SEQ * 4 * HEAD_DIM * DTYPE_BYTES == 16 * 2**20
-        assert spec.slot_tokens == SLOT_TOKENS
+        assert spec.kv_slot_tokens == SLOT_TOKENS
         assert spec.slot_bytes == 2 * 32 * 4 * PLANE_STRIDE == 2**20  # 1 MiB
         assert spec.blocks_per_request == MAX_SEQ // SLOT_TOKENS == 16
         assert spec.pool_slots == 16

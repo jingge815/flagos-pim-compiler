@@ -12,7 +12,7 @@ import torch
 
 from backend.hal_numpy import ExecutionContext
 from contracts.exec_plan import ExecutionPlan
-from memory.kv_layout import write_block_table
+from memory.kv_layout import blocks_for, write_block_table
 from runtime.materialize import materialize
 
 T = TypeVar("T")
@@ -58,29 +58,29 @@ class KVBlockTable:
 
     def __init__(self, pool: KVSlotPool | None = None) -> None:
         self.pool = pool
-        self.slots: list[int] = []
+        self.block_ids: list[int] = []
 
     def ensure(self, n_blocks: int) -> None:
         """保证至少 n_blocks 个块：自管时按需申请，外部给定时只校验够不够。"""
         if self.pool is None:
-            if len(self.slots) < n_blocks:
+            if len(self.block_ids) < n_blocks:
                 raise ValueError(
-                    f"块表只有 {len(self.slots)} 项，本次需要 {n_blocks} 项")
+                    f"块表只有 {len(self.block_ids)} 项，本次需要 {n_blocks} 项")
             return
-        while len(self.slots) < n_blocks:
-            self.slots.append(self.pool.alloc())
+        while len(self.block_ids) < n_blocks:
+            self.block_ids.append(self.pool.alloc())
 
     def adopt(self, block_ids: list[int], *, replace: bool = False) -> None:
         """采用外部块号：`replace` 为真时整段替换，否则追加。"""
         ids = [int(block) for block in block_ids]
-        self.slots = ids if replace else [*self.slots, *ids]
+        self.block_ids = ids if replace else [*self.block_ids, *ids]
 
     def release(self) -> None:
         """归还物理槽；外部给定的块号只清本地记录。"""
         if self.pool is not None:
-            for slot in self.slots:
-                self.pool.free(slot)
-        self.slots.clear()
+            for block_id in self.block_ids:
+                self.pool.free(block_id)
+        self.block_ids.clear()
 
 
 @dataclass
@@ -97,14 +97,14 @@ class RequestSlot:
     eos_id: int = 2
     replay_remaining: int = 0  # retain 恢复后 vLLM 还会重放多少 token（已在本机 KV）。
 
-    def reset(self, prompt_ids: list[int], computed: int = 0) -> None:
+    def reset(self, prompt_ids: list[int], computed_len: int = 0) -> None:
         """清空块表并按新 prompt 重新 prefill（抢占重算用）。
 
-        `computed` 是已经算过的长度：命中前缀缓存时从它之后接着算，不重跑这段。
+        `computed_len` 是已经算过的长度：命中前缀缓存时从它之后接着算，不重跑这段。
         """
         self.blocks.release()
         self.prompt_ids = list(prompt_ids)
-        self.valid_len = computed
+        self.valid_len = computed_len
         self.generated.clear()
         self.is_prefill_done = False
         self.replay_remaining = 0
@@ -141,30 +141,30 @@ class RequestTable:
         blocks = KVBlockTable(self._pool)
         if block_ids is not None:
             blocks.adopt(block_ids, replace=True)
-        slot = RequestSlot(
+        req = RequestSlot(
             request_id=request_id,
             request_slot=request_slot,
             blocks=blocks,
             prompt_ids=list(prompt_ids),
             eos_id=eos_id,
         )
-        self._slots[request_id] = slot
-        return slot
+        self._slots[request_id] = req
+        return req
 
     def free_slot(self, request_id: str) -> None:
         """释放请求槽；外部托管的块号只清本地记录，不归还给谁。"""
-        slot = self._slots.pop(request_id, None)
-        if slot is not None:
-            slot.blocks.release()
-            self._free.append(slot.request_slot)
+        req = self._slots.pop(request_id, None)
+        if req is not None:
+            req.blocks.release()
+            self._free.append(req.request_slot)
             self._free.sort()
 
     def get(self, request_id: str) -> RequestSlot:
-        """按请求编号取 slot；不存在时抛 KeyError，让上游问题立刻暴露。"""
+        """按请求编号取请求对象；不存在时抛 KeyError，让上游问题立刻暴露。"""
         return self._slots[request_id]
 
     def active_slots(self) -> list[RequestSlot]:
-        """返回当前所有活跃请求的 slot 列表。"""
+        """返回当前所有活跃请求对象。"""
         return list(self._slots.values())
 
     @property
@@ -183,18 +183,18 @@ class RequestTable:
 def step_request(
     compiled,
     hal,
-    slot: RequestSlot,
+    req: RequestSlot,
     causal_mask_of,
     *,
     sample_fn=None,
-    slot_index: int = 0,
+    window_index: int = 0,
 ) -> int:
     """对单个请求执行一步（未 prefill 则整段 prefill，否则 decode），返回新 token。
 
     每次调用只产生一个 token。分块 prefill 走 `prefill_chunk` 自己拼段，
     这里只处理「一次跑完整段 prompt」。
 
-    `slot_index` 指定本次用的激活窗口和块表窗口（0..并行窗口数-1）。同一步
+    `window_index` 指定本次用的激活窗口和块表窗口（0..并行窗口数-1）。同一步
     并发的请求各用各的窗口，激活、块表都不相交；物理块号由块表决定（外部块号
     或自管槽池）。
 
@@ -209,45 +209,45 @@ def step_request(
     if sample_fn is None:
         sample_fn = lambda logits: int(np.argmax(logits))
 
-    if not slot.is_prefill_done:
+    if not req.is_prefill_done:
         logits = prefill_chunk(
-            compiled, hal, slot, slot.prompt_ids, 0, causal_mask_of,
-            slot_index=slot_index)
-        slot.is_prefill_done = True
-        token = sample_fn(logits[0, len(slot.prompt_ids) - 1])
+            compiled, hal, req, req.prompt_ids, 0, causal_mask_of,
+            window_index=window_index)
+        req.is_prefill_done = True
+        token = sample_fn(logits[0, len(req.prompt_ids) - 1])
     else:
-        total_len = slot.valid_len + 1
-        slot.blocks.ensure(_blocks_for(total_len, compiled.kv_slot_tokens))
-        _write_block_table(compiled, hal, slot, slot_index)
+        total_len = req.valid_len + 1
+        req.blocks.ensure(blocks_for(total_len, compiled.kv_slot_tokens))
+        _write_block_table(compiled, hal, req, window_index)
         events = execute_plan(
-            _window_plan(compiled, "decode", slot_index), hal,
-            ctx=ExecutionContext(lane_key=slot_index),
+            _window_plan(compiled, "decode", window_index), hal,
+            ctx=ExecutionContext(lane_key=window_index),
             values={
-                "input_ids": _as_batch_tensor([slot.generated[-1]]),
+                "input_ids": _as_batch_tensor([req.generated[-1]]),
                 "causal_mask": causal_mask_of(1),
-                "position_ids": torch.tensor([[slot.valid_len]], dtype=torch.long),
+                "position_ids": torch.tensor([[req.valid_len]], dtype=torch.long),
             },
-            pos=slot.valid_len,
+            pos=req.valid_len,
             num_tokens=1,
             causal_mask_standard=True,
         )
         logits = hal.wait(events[compiled.decode.output_cmd_id])
-        slot.valid_len += 1
+        req.valid_len += 1
         token = sample_fn(np.asarray(logits)[0, -1])
 
-    slot.generated.append(token)
+    req.generated.append(token)
     return token
 
 
 def prefill_chunk(
     compiled,
     hal,
-    slot: RequestSlot,
+    req: RequestSlot,
     token_ids: list[int],
     pos: int,
     causal_mask_of,
     *,
-    slot_index: int = 0,
+    window_index: int = 0,
 ) -> np.ndarray:
     """把 `[pos, pos+len(token_ids))` 这段 token 写进 KV，返回逐 token 的 logits。
 
@@ -267,11 +267,11 @@ def prefill_chunk(
             " run_one_step/step_wave_batched")
     length = len(token_ids)
     check_prefill_length(compiled, length)
-    slot.blocks.ensure(_blocks_for(pos + length, compiled.kv_slot_tokens))
-    _write_block_table(compiled, hal, slot, slot_index)
+    req.blocks.ensure(blocks_for(pos + length, compiled.kv_slot_tokens))
+    _write_block_table(compiled, hal, req, window_index)
     events = execute_plan(
-        _prefill_plan(compiled, slot_index), hal,
-        ctx=ExecutionContext(lane_key=slot_index),
+        _window_plan(compiled, "prefill", window_index), hal,
+        ctx=ExecutionContext(lane_key=window_index),
         values={
             "input_ids": _as_batch_tensor(list(token_ids)),
             "causal_mask": causal_mask_of(compiled.prefill_seq_len),
@@ -283,7 +283,7 @@ def prefill_chunk(
         causal_mask_standard=True,
     )
     logits = np.asarray(hal.wait(events[compiled.prefill.output_cmd_id]))
-    slot.valid_len = pos + length
+    req.valid_len = pos + length
     return logits
 
 
@@ -298,12 +298,14 @@ def check_prefill_length(compiled, n_tokens: int) -> None:
 def step_wave_batched(
     compiled,
     hal,
-    wave: list[RequestSlot],
+    requests: list[RequestSlot],
     causal_mask_of,
     *,
     sample_fn=None,
 ) -> None:
-    """B_max 蓝图的 wave 批量执行：decode 任意行、prefill 等长分组。
+    """B_max 蓝图的批量执行：decode 任意行、prefill 等长分组。
+
+    `requests` 是摊平后的待执行请求集合（run_one_step 把各 wave 摊平传入）。
 
     新产物的 decode 按实际组宽绑定动态 B；prefill 与旧静态 decode 产物仍
     复制首行补足 B_max。影子行共享首行 KV、不采样，线性算子一次处理整批，
@@ -331,22 +333,22 @@ def step_wave_batched(
     # 执行前契约：真实行的 prompt 超过编译包络要在任何 KV 分配前拒绝
     # （与 `prefill_chunk` 同一入口），此时影子行、块表写入和计划提交
     # 都还没发生，失败不留下半执行状态。
-    for slot in wave:
-        if not slot.is_prefill_done:
-            check_prefill_length(compiled, len(slot.prompt_ids))
+    for req in requests:
+        if not req.is_prefill_done:
+            check_prefill_length(compiled, len(req.prompt_ids))
 
-    groups: dict[tuple[str, int], list[RequestSlot]] = {}
-    for slot in wave:
-        phase = "decode" if slot.is_prefill_done else "prefill"
+    phase_groups: dict[tuple[str, int], list[RequestSlot]] = {}
+    for req in requests:
+        phase = "decode" if req.is_prefill_done else "prefill"
         # 跨仓物理组契约（round07 问题 1）的兼容键：decode 行各带自己的
         # position/KV 历史，prompt 长度不是兼容条件（GeneSim 侧 decode 恒
         # tq=1 同键凑组），长度键记 0 占位、decode 分支不消费；prefill 的
         # 整批绑定共享 num_tokens 与采样下标，只并等长行。
-        length = 0 if phase == "decode" else len(slot.prompt_ids)
-        groups.setdefault((phase, length), []).append(slot)
+        length = 0 if phase == "decode" else len(req.prompt_ids)
+        phase_groups.setdefault((phase, length), []).append(req)
     # 组宽以 B_max 为上限。动态 decode 的末组直接绑定实际行数；静态
     # prefill/旧 decode 的末组才由 `_exec_group_batched` 补影子。
-    for (phase, length), group in groups.items():
+    for (phase, length), group in phase_groups.items():
         for start in range(0, len(group), batch):
             _exec_group_batched(compiled, hal, group[start:start + batch],
                                 phase, length, causal_mask_of,
@@ -377,22 +379,22 @@ def _exec_group_batched(
         rows += [replace(group[0]) for _ in range(batch - len(group))]
 
     # 1. 逐行确保 KV 块并把块表写进各自的块表窗口（行 b 用窗口 b）。
-    for row_index, slot in enumerate(rows):
-        total = slot.valid_len + 1 if phase == "decode" else length
-        slot.blocks.ensure(_blocks_for(total, compiled.kv_slot_tokens))
-        _write_block_table(compiled, hal, slot, slot_index=row_index)
+    for row_index, req in enumerate(rows):
+        total = req.valid_len + 1 if phase == "decode" else length
+        req.blocks.ensure(blocks_for(total, compiled.kv_slot_tokens))
+        _write_block_table(compiled, hal, req, window_index=row_index)
 
     # 2. 按阶段绑定。动态 decode 用真实行数；prefill 仍按编译包络
     #    [B_max, T_max] 补齐，因果掩码挡住补齐列，采样只取真实长度处。
     if phase == "decode":
         values = {
             "input_ids": torch.tensor(
-                [[slot.generated[-1]] for slot in rows], dtype=torch.long),
+                [[req.generated[-1]] for req in rows], dtype=torch.long),
             "causal_mask": causal_mask_of(1, batch_size=len(rows)),
             "position_ids": torch.tensor(
-                [[slot.valid_len] for slot in rows], dtype=torch.long),
+                [[req.valid_len] for req in rows], dtype=torch.long),
         }
-        pos = [slot.valid_len for slot in rows]
+        pos = [req.valid_len for req in rows]
         num_tokens = 1
         plan = _window_plan(compiled, "decode", 0)
         output_cmd_id = compiled.decode.output_cmd_id
@@ -404,12 +406,12 @@ def _exec_group_batched(
             "position_ids": torch.arange(
                 envelope, dtype=torch.long).unsqueeze(0).repeat(batch, 1),
         }
-        for row_index, slot in enumerate(rows):
+        for row_index, req in enumerate(rows):
             values["input_ids"][row_index, :length] = torch.tensor(
-                list(slot.prompt_ids), dtype=torch.long)
+                list(req.prompt_ids), dtype=torch.long)
         pos = [0] * batch
         num_tokens = length
-        plan = _prefill_plan(compiled, 0)
+        plan = _window_plan(compiled, "prefill", 0)
         output_cmd_id = compiled.prefill.output_cmd_id
 
     # 3. 执行窗口 0 计划并逐行采样。动态 decode 绑定实际 B；包络路径的
@@ -420,36 +422,25 @@ def _exec_group_batched(
         batch_size=len(rows) if dynamic_decode else None,
         causal_mask_standard=True, envelope_shapes=not dynamic_decode)
     logits = np.asarray(hal.wait(events[output_cmd_id]))
-    for offset, slot in enumerate(group):
+    for offset, req in enumerate(group):
         if phase == "decode":
-            slot.valid_len += 1
+            req.valid_len += 1
             token = sample_fn(logits[offset, -1])
         else:
-            slot.valid_len = length
-            slot.is_prefill_done = True
+            req.valid_len = length
+            req.is_prefill_done = True
             token = sample_fn(logits[offset, length - 1])
-        slot.generated.append(token)
+        req.generated.append(token)
 
 
-def _prefill_plan(compiled, slot_index: int):
-    """取 prefill 第 `slot_index` 号窗口的计划。
-
-    窗口计划运行期按模板物化（runtime/materialize.py）；手搓蓝图没有模板
-    时退回编译产物本身的窗口 0 计划。
-    """
-    if compiled.prefill_window_template is not None:
-        return materialize(compiled.prefill_window_template, slot_index)
-    return compiled.prefill.plan
-
-
-def _window_plan(compiled, phase: str, slot_index: int):
-    """取某阶段第 `slot_index` 号窗口的计划。
+def _window_plan(compiled, phase: str, window_index: int):
+    """取某阶段第 `window_index` 号窗口的计划。
 
     窗口计划运行期按模板物化；手搓蓝图没有模板时退回窗口 0 计划。
     """
     template = getattr(compiled, f"{phase}_window_template", None)
     if template is not None:
-        return materialize(template, slot_index)
+        return materialize(template, window_index)
     return getattr(compiled, phase).plan
 
 
@@ -460,18 +451,18 @@ def plan_wave(slots: list[T], *, width: int) -> list[list[T]]:
     return [slots[start:start + width] for start in range(0, len(slots), width)]
 
 
-def kv_blocks_needed(slots: list[RequestSlot], kv_slot_tokens: int) -> int:
-    """这批 slot 本步要新申请的 KV 块数：decode 一步至多长一块（跨块边界才算），
+def kv_blocks_needed(requests: list[RequestSlot], kv_slot_tokens: int) -> int:
+    """这批请求本步要新申请的 KV 块数：decode 一步至多长一块（跨块边界才算），
     未 prefill 的按整段 prompt 长块，口径与 ensure 一致并扣除已持有块数。"""
     needed = 0
-    for slot in slots:
-        if slot.is_prefill_done:
-            if slot.valid_len % kv_slot_tokens == 0:
+    for req in requests:
+        if req.is_prefill_done:
+            if req.valid_len % kv_slot_tokens == 0:
                 needed += 1
         else:
             needed += max(
-                0, _blocks_for(len(slot.prompt_ids), kv_slot_tokens)
-                - len(slot.blocks.slots))
+                0, blocks_for(len(req.prompt_ids), kv_slot_tokens)
+                - len(req.blocks.block_ids))
     return needed
 
 
@@ -493,20 +484,20 @@ def run_one_step(
     执行：本步全部 wave 摊平成待执行集合，按 B_max 跨 wave 切块；动态 decode
     使用实际组宽，prefill 与旧静态 decode 再补影子，窗口占用不超过 B_max。
     """
-    slots = table.active_slots()
     results: list[tuple[str, list[int]]] = []
     pending: list[RequestSlot] = []
-    for slot in slots:
-        if slot.generated and slot.generated[-1] == slot.eos_id:
-            results.append((slot.request_id, list(slot.generated)))
+    for req in table.active_slots():
+        if req.generated and req.generated[-1] == req.eos_id:
+            results.append((req.request_id, list(req.generated)))
         else:
-            pending.append(slot)
+            pending.append(req)
 
-    max_windows = getattr(compiled, "num_parallel_slots", 1)
+    num_parallel_slots = getattr(compiled, "num_parallel_slots", 1)
     batch_size = getattr(compiled, "batch_size", 1)
     if waves is None:
-        width = parallel_slots if parallel_slots is not None else max_windows
-        caps = [width, max_windows, len(pending)] if pending else [1]
+        width = (parallel_slots if parallel_slots is not None
+                 else num_parallel_slots)
+        caps = [width, num_parallel_slots, len(pending)] if pending else [1]
         if batch_size > 1:
             # 静态 B 的默认波宽以 B 为有效上限：更宽的 wave 也只会被切块，
             # 提前组宽一点没有意义（组内防线在 step_wave_batched）。
@@ -530,49 +521,44 @@ def run_one_step(
                     wave.pop()
                 need = kv_blocks_needed(wave, compiled.kv_slot_tokens)
                 if (need > table.kv_slots_free() - reserved
-                        and len(wave[0].blocks.slots) + need <= total):
+                        and len(wave[0].blocks.block_ids) + need <= total):
                     continue
                 reserved += need
                 kept.append(wave)
             waves = kept
     if batch_size == 1:
         for wave in waves:
-            if len(wave) > max_windows:
+            if len(wave) > num_parallel_slots:
                 raise ValueError(
-                    f"wave 长度 {len(wave)} 超过并行窗口数 {max_windows}，"
+                    f"wave 长度 {len(wave)} 超过并行窗口数 {num_parallel_slots}，"
                     "外部给定的 wave 太宽")
     else:
         # B_max>1 的物理组在整个待执行集合上跨 wave 凑组。动态 decode
         # 绑定实际组宽，prefill 与旧静态 decode 才补影子；单次执行占用
         # 不超过 B_max 个窗口，外部超宽 wave 由切块层保证不越界。
-        rows = [slot for wave in waves for slot in wave]
+        runnable = [req for wave in waves for req in wave]
         step_wave_batched(
-            compiled, hal, rows, causal_mask_of, sample_fn=sample_fn)
+            compiled, hal, runnable, causal_mask_of, sample_fn=sample_fn)
         return results
     if any(len(wave) > 1 for wave in waves):
-        executor = table.step_executor(max_windows)
+        executor = table.step_executor(num_parallel_slots)
         for wave in waves:
             futures = [
                 executor.submit(
-                    step_request, compiled, hal, slot, causal_mask_of,
-                    sample_fn=sample_fn, slot_index=index)
-                for index, slot in enumerate(wave)
+                    step_request, compiled, hal, req, causal_mask_of,
+                    sample_fn=sample_fn, window_index=index)
+                for index, req in enumerate(wave)
             ]
             for future in futures:
                 future.result()
     else:
         for wave in waves:
-            for slot in wave:
-                step_request(compiled, hal, slot, causal_mask_of, sample_fn=sample_fn)
+            for req in wave:
+                step_request(compiled, hal, req, causal_mask_of, sample_fn=sample_fn)
     return results
 
 
-def available_windows(compiled, table: RequestTable) -> int:
-    """当前还能并发接入的窗口数：并行窗口上限与空闲请求槽取小。"""
-    return min(getattr(compiled, "num_parallel_slots", 1), table.num_free)
-
-
-def execute_plan(plan: ExecutionPlan, hal, *, ctx=None,
+def execute_plan(plan: ExecutionPlan, hal, *, ctx,
                  values: dict[str, object] | None = None,
                  pos: int | None = None,
                  num_tokens: int | None = None,
@@ -583,8 +569,7 @@ def execute_plan(plan: ExecutionPlan, hal, *, ctx=None,
 
     提交经 `EventScheduler` 在后台线程按计划序进行：`hal.submit` 内部会让
     每个 worker 先等自己的依赖完成，主线程拿事件表按需等待即可。
-    `ctx` 非空时输入值、事件表和泳道都走该上下文，多个请求才能同时在飞；
-    为空时沿用全局事件表，保持单请求语义。
+    输入值、事件表和泳道都写入 `ctx`，多个请求才能同时在飞。
     `causal_mask_standard` 声明本次传入的掩码就是标准因果掩码，注意力内核
     据此走融合路径；自定义掩码（滑动窗口、bias）不要置位。
     `envelope_shapes` 声明本次执行按编译包络形状跑，不绑定符号或收缩通信；
@@ -593,21 +578,17 @@ def execute_plan(plan: ExecutionPlan, hal, *, ctx=None,
     """
     if causal_mask_standard:
         values = {**(values or {}), "causal_mask_standard": True}
-    if ctx is None:
-        hal.reset_events()
-        hal.bind_inputs(values or {}, pos=pos, num_tokens=num_tokens,
-                        batch_size=batch_size, envelope_shapes=envelope_shapes)
-    else:
-        ctx.events.clear()
-        ctx.values = values or {}
-        ctx.pos = pos
-        ctx.num_tokens = num_tokens
-        ctx.batch_size = batch_size
-        ctx.envelope_shapes = envelope_shapes
+    ctx.events.clear()
+    ctx.values = values or {}
+    ctx.pos = pos
+    ctx.num_tokens = num_tokens
+    ctx.batch_size = batch_size
+    ctx.envelope_shapes = envelope_shapes
     from runtime.scheduler import EventScheduler
     return EventScheduler(plan, hal, ctx).run()
 
 
+# 测试对拍入口，生产不调用。
 def run_decode_loop(
     compiled,
     hal,
@@ -625,35 +606,30 @@ def run_decode_loop(
     """
     prompt = list(prompt_ids) if not hasattr(prompt_ids, "tolist") else prompt_ids.reshape(-1).tolist()
     table = RequestTable(1, compiled.kv_pool_slots)
-    slot = table.add_request("decode", prompt, eos_id=eos_id)
+    req = table.add_request("decode", prompt, eos_id=eos_id)
 
     if getattr(compiled, "batch_size", 1) > 1:
         for _ in range(max_new_tokens):
             run_one_step(compiled, hal, table, causal_mask_of,
                          sample_fn=sample_fn)
-            if slot.generated[-1] == eos_id:
+            if req.generated[-1] == eos_id:
                 break
-        generated = list(slot.generated)
+        generated = list(req.generated)
     else:
-        generated = [step_request(compiled, hal, slot, causal_mask_of, sample_fn=sample_fn)]
+        generated = [step_request(compiled, hal, req, causal_mask_of, sample_fn=sample_fn)]
         for _ in range(max_new_tokens - 1):
             if generated[-1] == eos_id:
                 break
             generated.append(
-                step_request(compiled, hal, slot, causal_mask_of, sample_fn=sample_fn))
-    table.free_slot(slot.request_id)
+                step_request(compiled, hal, req, causal_mask_of, sample_fn=sample_fn))
+    table.free_slot(req.request_id)
     return generated
 
 
-def _blocks_for(n_tokens: int, slot_tokens: int) -> int:
-    """覆盖 n_tokens 个 token 需要的块数。"""
-    return -(-n_tokens // slot_tokens)
-
-
-def _write_block_table(compiled, hal, slot: RequestSlot, slot_index: int = 0) -> None:
-    """把本请求的块表写进每台 DPU 的第 `slot_index` 份块表缓冲。"""
+def _write_block_table(compiled, hal, req: RequestSlot, window_index: int = 0) -> None:
+    """把本请求的块表写进每台 DPU 的第 `window_index` 份块表缓冲。"""
     for spec in compiled.kv_specs.values():
-        write_block_table(spec, hal, slot.blocks.slots, slot_index)
+        write_block_table(spec, hal, req.blocks.block_ids, window_index)
 
 
 def _as_batch_tensor(ids: list[int]):

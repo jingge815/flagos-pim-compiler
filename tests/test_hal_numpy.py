@@ -26,9 +26,8 @@ def test_runtime_contracts_have_the_expected_fields() -> None:
     )
     spec = PIMTensorSpec(
         device="dpu",
-        placement=Placement(kind="Shard", dim=1),
+        placement=Placement(kind="shard", dim=1),
         residency="pinned",
-        pinned_dpu_id=0,
         shard_map={0: shard},
         reduce_type=None,
     )
@@ -152,15 +151,8 @@ def test_submit_serializes_commands_on_the_same_dpu() -> None:
     assert backend.read_local(0, 0, (1,), np.int32)[0] == 2
 
 
-def test_submit_dma_and_host_paths_return_results_and_propagate_errors() -> None:
+def test_submit_host_paths_return_results_and_propagate_errors() -> None:
     backend = NumpyBackend(NumpyBackendConfig(num_dpus=1, mram_bytes_per_dpu=32))
-    payload = np.arange(4, dtype=np.int32)
-
-    backend.wait(
-        backend.submit(Command(1, "dma_in", 0, {"offset": 0, "data": payload}))
-    )
-    out = backend.submit(Command(2, "dma_out", 0, {"offset": 0, "shape": payload.shape, "dtype": payload.dtype}))
-    assert np.array_equal(backend.wait(out), payload)
 
     host = backend.submit(Command(3, "host_op", None, {"fn": lambda hal, cmd: cmd.id + 10}))
     assert backend.wait(host) == 13
@@ -171,32 +163,6 @@ def test_submit_dma_and_host_paths_return_results_and_propagate_errors() -> None
     failed_host = backend.submit(Command(4, "host_op", None, {"fn": fail_host}))
     with pytest.raises(RuntimeError, match="host failure in cmd 4"):
         backend.wait(failed_host)
-
-    bad = backend.submit(Command(5, "dma_in", 0, {"offset": 24, "data": payload}))
-    with pytest.raises(ValueError, match="invalid MRAM range"):
-        backend.wait(bad)
-
-
-def test_dma_in_snapshots_host_payload_at_submit_time() -> None:
-    backend = NumpyBackend(NumpyBackendConfig(num_dpus=1, mram_bytes_per_dpu=32))
-    launch_started = threading.Event()
-    release_launch = threading.Event()
-
-    def block_stream(hal, dpu_id, cmd) -> None:
-        launch_started.set()
-        release_launch.wait()
-
-    backend.register_kernel("block_stream", block_stream)
-    launch = backend.submit(Command(1, "launch", 0, {"kernel": "block_stream"}))
-    assert launch_started.wait(timeout=1.0)
-    payload = np.asarray([1, 2, 3, 4], dtype=np.int32)
-    dma = backend.submit(Command(2, "dma_in", 0, {"offset": 0, "data": payload}))
-    payload[:] = 99
-    release_launch.set()
-
-    backend.wait(dma)
-    assert np.array_equal(backend.read_local(0, 0, (4,), np.int32), np.asarray([1, 2, 3, 4], dtype=np.int32))
-    assert backend.query(launch)
 
 
 def test_command_waits_are_honored_before_execution() -> None:
@@ -242,7 +208,7 @@ def test_command_waits_are_honored_before_execution() -> None:
     assert backend.query(first)
 
 
-def test_same_dpu_dma_waits_for_prior_launch_without_explicit_waits() -> None:
+def test_same_dpu_launches_wait_for_prior_launch_without_explicit_waits() -> None:
     backend = NumpyBackend(NumpyBackendConfig(num_dpus=1, mram_bytes_per_dpu=32))
     launch_started = threading.Event()
     release_launch = threading.Event()
@@ -252,14 +218,20 @@ def test_same_dpu_dma_waits_for_prior_launch_without_explicit_waits() -> None:
         release_launch.wait()
         hal.write_local(dpu_id, 0, np.asarray([7], dtype=np.int32))
 
+    def copy_back(hal, dpu_id, cmd) -> None:
+        hal.write_local(dpu_id, 8, hal.read_local(dpu_id, 0, (1,), np.int32))
+
     backend.register_kernel("delayed_fill", delayed_fill)
+    backend.register_kernel("copy_back", copy_back)
     launch = backend.submit(Command(1, "launch", 0, {"kernel": "delayed_fill"}))
     assert launch_started.wait(timeout=1.0)
-    dma = backend.submit(Command(2, "dma_out", 0, {"offset": 0, "shape": (1,), "dtype": np.int32}))
-    assert not backend.query(dma)
+    follower = backend.submit(Command(2, "launch", 0, {"kernel": "copy_back"}))
+    assert not backend.query(follower)
     release_launch.set()
 
-    assert np.array_equal(backend.wait(dma), np.asarray([7], dtype=np.int32))
+    backend.wait(follower)
+    assert np.array_equal(backend.read_local(0, 8, (1,), np.int32),
+                          np.asarray([7], dtype=np.int32))
     assert backend.query(launch)
 
 
@@ -337,18 +309,16 @@ def test_distinct_contexts_can_reuse_command_ids() -> None:
     backend = NumpyBackend(NumpyBackendConfig(num_dpus=1, mram_bytes_per_dpu=64))
     ctx_a = ExecutionContext(lane_key=1)
     ctx_b = ExecutionContext(lane_key=2)
-    event_a = backend.submit(
-        Command(0, "dma_in", 0, {"offset": 0, "data": np.asarray([1], np.int32)}), ctx_a)
-    event_b = backend.submit(
-        Command(0, "dma_in", 0, {"offset": 4, "data": np.asarray([2], np.int32)}), ctx_b)
+    backend.register_kernel("noop", lambda hal, dpu_id, cmd: None)
+    event_a = backend.submit(Command(0, "launch", 0, {"kernel": "noop"}), ctx_a)
+    event_b = backend.submit(Command(0, "launch", 0, {"kernel": "noop"}), ctx_b)
     backend.wait(event_a)
     backend.wait(event_b)
 
     assert set(ctx_a.events) == {0} and set(ctx_b.events) == {0}
     assert backend._events_by_id == {}, "上下文事件不该写进全局表"
     with pytest.raises(ValueError, match="duplicate command id 0"):
-        backend.submit(
-            Command(0, "dma_in", 0, {"offset": 8, "data": np.asarray([3], np.int32)}), ctx_a)
+        backend.submit(Command(0, "launch", 0, {"kernel": "noop"}), ctx_a)
 
 
 def test_bound_values_are_read_from_the_running_context() -> None:

@@ -21,15 +21,16 @@ from contracts.graph_meta import (
 from contracts.pim_tensor_spec import Placement
 from genesim_bridge.paths import llama2_7b_model_dir
 from graph.partition import partition_graph
-from graph.spec_prop import format_spec_report, llama_shard_config, propagate_specs
+from graph.spec_prop import format_spec_report, propagate_specs
+from graph.strategy import llama_strategy
 from tests.test_partition import _FixedMaskLlama
 
 MODEL_DIR = llama2_7b_model_dir(required=False)
 NUM_DPUS = 8  # 7B fp16 ≈ 13.5GiB，8 台 8GB DPU 容量充裕；8 整除 32 heads / 11008 / 32000
 SEQ_LEN = 16
 
-REPLICATE = Placement("Replicate")
-PARTIAL_SUM = Placement("Partial", reduce_type="sum")
+REPLICATE = Placement("replicate")
+PARTIAL_SUM = Placement("partial", reduce_type="sum")
 
 pytestmark = pytest.mark.skipif(
     MODEL_DIR is None or not MODEL_DIR.is_dir(),
@@ -50,12 +51,14 @@ def annotated_llama2():
         _FixedMaskLlama(model), (input_ids, causal_mask), strict=True
     ).module()
     partition_graph(gm)
-    shard_config = llama_shard_config(
+    shard_config = llama_strategy(
         NUM_DPUS,
+        num_stages=1,
         num_heads=cfg.num_attention_heads,
         num_kv_heads=cfg.num_key_value_heads,
         intermediate_size=cfg.intermediate_size,
         vocab_size=cfg.vocab_size,
+        num_layers=1,
     )
     edges = propagate_specs(gm, shard_config)
     return gm, cfg, shard_config, edges
@@ -85,9 +88,9 @@ def test_weight_initial_sharding_and_dpu_mapping(annotated_llama2) -> None:
             continue
         target, spec = node.target, node.meta[SPEC_META_KEY]
         if any(k in target for k in ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj", "lm_head")):
-            assert spec.placement == Placement("Shard", 0), target
+            assert spec.placement == Placement("shard", 0), target
         elif any(k in target for k in ("o_proj", "down_proj")):
-            assert spec.placement == Placement("Shard", 1), target
+            assert spec.placement == Placement("shard", 1), target
         elif "layernorm" in target or target.endswith("norm.weight"):
             assert spec.placement == REPLICATE and spec.device == DEVICE_DPU, target
         elif "embed_tokens" in target:
@@ -111,7 +114,7 @@ def test_weight_initial_sharding_and_dpu_mapping(annotated_llama2) -> None:
             ]
             assert spec.device == (DEVICE_DPU if dpu_users else DEVICE_HOST), target
             continue
-        if spec.placement.kind != "Shard":
+        if spec.placement.kind != "shard":
             continue
         assert spec.residency == "pinned", target
         shape = tuple(node.meta["val"].shape)
@@ -146,7 +149,7 @@ def test_megatron_pattern_holds_for_all_32_layers(annotated_llama2) -> None:
             assert edge.dst_loc == {"device": DEVICE_DPU, "dpus": list(range(NUM_DPUS))}
         (down_linear,) = _get_attr_node(gm, f"layers.{layer}.mlp.down_proj.weight").users
         act = down_linear.args[0]
-        assert act.meta[SPEC_META_KEY].placement == Placement("Shard", 2)
+        assert act.meta[SPEC_META_KEY].placement == Placement("shard", 2)
         assert all(e.src != act.name for e in down_linear.meta[REDISTRIBUTE_META_KEY])
     assert sum(e.type == "all_reduce" for e in edges) == 2 * cfg.num_hidden_layers
     # `local_slice` 是 Replicate → Shard 的 **DPU 内**切分（不走主机、不发
@@ -173,11 +176,11 @@ def test_redistribute_edges_well_formed_and_weights_never_moved(annotated_llama2
 def test_logits_exit_via_all_gather(annotated_llama2) -> None:
     gm, _, _, _ = annotated_llama2
     lm_head = _get_attr_node(gm, "lm_head.weight")
-    assert lm_head.meta[SPEC_META_KEY].placement == Placement("Shard", 0)
+    assert lm_head.meta[SPEC_META_KEY].placement == Placement("shard", 0)
     output = next(n for n in gm.graph.nodes if n.op == "output")
     (final_edge,) = output.meta[REDISTRIBUTE_META_KEY]
     assert final_edge.type == "all_gather"
-    assert final_edge.from_placement == Placement("Shard", 2)
+    assert final_edge.from_placement == Placement("shard", 2)
     assert final_edge.to_placement == REPLICATE
     assert final_edge.dst_loc == {"device": DEVICE_HOST}
 

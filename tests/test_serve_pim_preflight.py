@@ -170,7 +170,7 @@ def _layout(config, *, pool_slots: int, parallel_slots: int,
         head_dim=head_dim,
         dtype_bytes=2,
         kv_base=0,
-        slot_tokens=config.cache_config.block_size,
+        kv_slot_tokens=config.cache_config.block_size,
     )
     return build_kv_layout(
         spec,

@@ -14,14 +14,14 @@ from transformers import LlamaForCausalLM
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
+from backend.hal_numpy import ExecutionContext, NumpyBackend, NumpyBackendConfig
 from comm.plan import build_comm_plan
 from contracts.graph_meta import SPEC_META_KEY
 from contracts.op_contract import PIMHardwareConfig
 from genesim_bridge.paths import llama2_7b_model_dir
 from graph.partition import partition_graph
-from graph.spec_prop import llama_shard_config, propagate_specs
-from graph.strategy import llama_strategies
+from graph.spec_prop import propagate_specs
+from graph.strategy import llama_strategy, llama_strategies
 from memory.kv_layout import kv_specs_from_placement, write_block_table
 from memory.mem_planner import HwBudget, plan_dpu
 from runtime import kernels as kernels_mod
@@ -64,9 +64,11 @@ def llama2_instrumented_run():
     gm = torch.export.export(_FixedMaskLlama(model), (input_ids, causal_mask), strict=True).module()
 
     partition_graph(gm)
-    shard_config = llama_shard_config(
-        NUM_DPUS, num_heads=cfg.num_attention_heads, num_kv_heads=cfg.num_key_value_heads,
+    shard_config = llama_strategy(
+        NUM_DPUS, num_stages=1, num_heads=cfg.num_attention_heads,
+        num_kv_heads=cfg.num_key_value_heads,
         intermediate_size=cfg.intermediate_size, vocab_size=cfg.vocab_size,
+        num_layers=1,
     )
     edges = propagate_specs(gm, shard_config)
 
@@ -75,7 +77,7 @@ def llama2_instrumented_run():
     kv_specs = kv_specs_from_placement(
         k_proj.meta[SPEC_META_KEY], layers=list(range(cfg.num_hidden_layers)), num_kv_heads=cfg.num_key_value_heads,
         num_q_heads=cfg.num_attention_heads, head_dim=head_dim, max_seq=MAX_SEQ, dtype_bytes=KV_DTYPE_BYTES, kv_base=0,
-        slot_tokens=16,
+        kv_slot_tokens=16,
     )
     hw = HwBudget(mram_bytes=4 * 2**30, align=64, sys_reserve_bytes=64 * 2**20)
     hardware = PIMHardwareConfig(
@@ -132,6 +134,7 @@ def llama2_instrumented_run():
         write_block_table(spec, backend, list(range(spec.blocks_per_request)))
 
     events = execute_plan(compiled.plan, backend,
+                          ctx=ExecutionContext(lane_key=0),
                           values={"input_ids": input_ids, "causal_mask": causal_mask},
                           pos=0, num_tokens=SEQ_LEN)
     backend.wait(events[compiled.output_cmd_id])

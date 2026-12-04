@@ -158,14 +158,14 @@ def concurrency_kwargs(args: argparse.Namespace) -> dict:
 
 
 def resolve_strategy(
-    args: argparse.Namespace, arch, cfg, ir_path: Path, model_dir: Path,
+    args: argparse.Namespace, arch, hf_config, ir_path: Path, model_dir: Path,
 ):
     """从命令行或 PartitionPlan 解析策略，再按架构约束统一校验。
 
     两条入口都走注册表的 `strategy_check`：专家数整除、KV 头、层数与专家
     宽度由同一份规则判定。非法方案在这里明确失败，合法方案不会被静默替换。
     """
-    shard_kwargs = arch.widths(cfg)
+    shard_kwargs = arch.widths(hf_config)
     plan: PartitionPlan | None = None
     if args.partition_plan:
         # GeneSim 给定切分方案：段数和 DPU 数由方案决定，命令行不再参与。
@@ -192,7 +192,7 @@ def resolve_strategy(
             args.num_dpus, num_stages=args.num_stages, **shard_kwargs
         )
         num_dpus = args.num_dpus
-    arch.check_strategy(cfg, strategy)
+    arch.check_strategy(hf_config, strategy)
     return strategy, num_dpus, plan
 
 
@@ -212,11 +212,11 @@ def main() -> None:
 
     torch.set_grad_enabled(False)
     model = arch.load(str(model_dir))
-    cfg = model.config
+    hf_config = model.config
     print(f"模型 {model_dir}（model_type={model_type}）")
 
-    strategy, num_dpus, plan = resolve_strategy(args, arch, cfg, ir_path, model_dir)
-    print(format_strategy(strategy, cfg.num_hidden_layers))
+    strategy, num_dpus, plan = resolve_strategy(args, arch, hf_config, ir_path, model_dir)
+    print(format_strategy(strategy, hf_config.num_hidden_layers))
 
     # 站点容量契约（8 DPU × 8 GiB）是唯一真源；容量与硬件配置从同一工厂派生。
     hw, hardware = default_site_capacity(

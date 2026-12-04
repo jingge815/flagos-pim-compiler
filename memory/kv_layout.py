@@ -35,7 +35,7 @@ class KVRegionSpec:
     head_dim: int
     dtype_bytes: int
     kv_base: int              # KV 区起始地址（块表缓冲起点）。
-    slot_tokens: int = 16     # 一个槽容纳的 token 数。
+    kv_slot_tokens: int = 16     # 一个槽容纳的 token 数。
     kv_off: dict[tuple[int, int, str], int] = field(default_factory=dict)
     kv_allocated_bytes: int = 0
     blocks_per_request: int = 0   # 单请求最大逻辑块数（也是块表缓冲表项数）。
@@ -51,8 +51,8 @@ class KVRegionSpec:
             raise ValueError("dpu_id must be non-negative")
         if not self.layers or not self.kv_heads:
             raise ValueError("layers / kv_heads 不能为空")
-        if self.max_seq <= 0 or self.head_dim <= 0 or self.slot_tokens <= 0:
-            raise ValueError("max_seq / head_dim / slot_tokens 必须为正")
+        if self.max_seq <= 0 or self.head_dim <= 0 or self.kv_slot_tokens <= 0:
+            raise ValueError("max_seq / head_dim / kv_slot_tokens 必须为正")
         if self.dtype_bytes not in _NP_DTYPE:
             raise ValueError(f"unsupported dtype_bytes {self.dtype_bytes}")
         if self.kv_base < 0:
@@ -73,7 +73,7 @@ def build_kv_layout(spec: KVRegionSpec, align: int,
                     block_table_slots: int = 1) -> KVRegionSpec:
     """规划全局块表缓冲和全局物理槽池，`kv_off` 存槽 0 内的绝对地址。
 
-    每个物理槽存本 DPU 全部本地 KV 平面的 `slot_tokens` 个 token；槽内按
+    每个物理槽存本 DPU 全部本地 KV 平面的 `kv_slot_tokens` 个 token；槽内按
     `layer -> kv_head -> k/v` 顺序排列。块表缓冲有 `block_table_slots` 份，
     并行请求各写一份，每份 `block_table_bytes` 字节。
     `pool_slots` 为空时取满长单请求的块数。
@@ -82,9 +82,9 @@ def build_kv_layout(spec: KVRegionSpec, align: int,
     if block_table_slots < 1:
         raise ValueError(f"block_table_slots={block_table_slots} 必须 >= 1")
     row = spec.head_dim * spec.dtype_bytes
-    plane_stride = align_up(spec.slot_tokens * row, align)
+    plane_stride = align_up(spec.kv_slot_tokens * row, align)
     spec.slot_bytes = 2 * len(spec.layers) * len(spec.kv_heads) * plane_stride
-    spec.blocks_per_request = -(-spec.max_seq // spec.slot_tokens)
+    spec.blocks_per_request = blocks_for(spec.max_seq, spec.kv_slot_tokens)
     if pool_slots is None:
         pool_slots = spec.blocks_per_request
     if pool_slots < spec.blocks_per_request:
@@ -109,18 +109,23 @@ def build_kv_layout(spec: KVRegionSpec, align: int,
     return spec
 
 
+def blocks_for(n_tokens: int, kv_slot_tokens: int) -> int:
+    """覆盖 n_tokens 个 token 需要的 KV 块数（向上取整）。"""
+    return -(-n_tokens // kv_slot_tokens)
+
+
 def write_block_table(spec: KVRegionSpec, hal, block_table: list[int],
-                      slot_index: int = 0) -> None:
-    """把逻辑块到物理槽的映射写进第 `slot_index` 份块表缓冲，整段覆盖，不足补 -1。
+                      window_index: int = 0) -> None:
+    """把逻辑块到物理槽的映射写进第 `window_index` 份块表缓冲，整段覆盖，不足补 -1。
 
     必须整段写：短请求不能继承上一个长请求留在表尾的块号。并行请求各占一份，
-    `slot_index` 越界直接抛错，避免两个请求写到同一份表。
+    `window_index` 越界直接抛错，避免两个请求写到同一份表。
     """
     if not spec.block_table_bytes:
         raise ValueError(f"dpu{spec.dpu_id} 的 KVRegionSpec 未过 build_kv_layout")
-    if not 0 <= slot_index < spec.block_table_slots:
+    if not 0 <= window_index < spec.block_table_slots:
         raise ValueError(
-            f"块表窗口 {slot_index} 越界 [0,{spec.block_table_slots})")
+            f"块表窗口 {window_index} 越界 [0,{spec.block_table_slots})")
     if len(block_table) > spec.blocks_per_request:
         raise ValueError(
             f"块表长 {len(block_table)} 超过块表项数 {spec.blocks_per_request}")
@@ -130,7 +135,7 @@ def write_block_table(spec: KVRegionSpec, hal, block_table: list[int],
                 f"块号 {block} 越界 [0,{spec.pool_slots})")
     entries = np.full((spec.blocks_per_request,), -1, dtype=np.int32)
     entries[:len(block_table)] = block_table
-    offset = spec.block_table_base + slot_index * spec.block_table_bytes
+    offset = spec.block_table_base + window_index * spec.block_table_bytes
     hal.write_local(spec.dpu_id, offset, entries)
 
 
@@ -144,11 +149,11 @@ def kv_specs_from_placement(
     max_seq: int,
     dtype_bytes: int,
     kv_base: int,
-    slot_tokens: int = 16,
+    kv_slot_tokens: int = 16,
 ) -> dict[int, KVRegionSpec]:
     """从 `k_proj` 分片构造每台 DPU 的 KV 缓存规格。"""
-    if k_proj_spec.placement.kind != "Shard" or k_proj_spec.placement.dim != 0:
-        raise ValueError("KV 按 head 切要求 k_proj 为列切 Shard(0)，got "
+    if k_proj_spec.placement.kind != "shard" or k_proj_spec.placement.dim != 0:
+        raise ValueError("KV 按 head 切要求 k_proj 为列切 shard(0)，got "
                          f"{k_proj_spec.placement}")
     if num_q_heads % num_kv_heads != 0:
         raise ValueError(f"num_q_heads={num_q_heads} 不能整除 num_kv_heads={num_kv_heads}")
@@ -168,7 +173,7 @@ def kv_specs_from_placement(
             head_dim=head_dim,
             dtype_bytes=dtype_bytes,
             kv_base=kv_base,
-            slot_tokens=slot_tokens,
+            kv_slot_tokens=kv_slot_tokens,
         )
     assigned_heads = [head for spec in specs.values() for head in spec.kv_heads]
     expected_heads = set(range(num_kv_heads))
@@ -191,7 +196,7 @@ def kv_specs_from_strategy(
     max_seq: int,
     dtype_bytes: int,
     kv_base: int = 0,
-    slot_tokens: int = 16,
+    kv_slot_tokens: int = 16,
 ) -> dict[int, KVRegionSpec]:
     """按切分策略为每台 DPU 生成层和 KV head 的缓存规格。"""
     specs: dict[int, KVRegionSpec] = {}
@@ -208,7 +213,7 @@ def kv_specs_from_strategy(
                     q_heads_by_kv={h: list(range(h * group, (h + 1) * group))
                                    for h in range(num_kv_heads)},
                     max_seq=max_seq, head_dim=head_dim, dtype_bytes=dtype_bytes,
-                    kv_base=kv_base, slot_tokens=slot_tokens,
+                    kv_base=kv_base, kv_slot_tokens=kv_slot_tokens,
                 )
         return specs
     for stage in range(strategy.num_stages):
@@ -232,7 +237,7 @@ def kv_specs_from_strategy(
                 max_seq=max_seq,
                 dtype_bytes=dtype_bytes,
                 kv_base=kv_base,
-                slot_tokens=slot_tokens,
+                kv_slot_tokens=kv_slot_tokens,
             )
         )
     missing = [dpu_id for dpu_id in strategy.dpu_ids if dpu_id not in specs]
@@ -264,13 +269,7 @@ def prefill_mask(prompt_len: int, max_seq: int) -> np.ndarray:
     return np.where(visible, 0.0, -np.inf).astype(np.float32)
 
 
-def decode_mask(valid_len: int, max_seq: int) -> np.ndarray:
-    """返回 decode 的掩码，保留已写入 token 和当前位置。"""
-    _check_position("valid_len", valid_len, max_seq, inclusive=False)
-    j = np.arange(max_seq)
-    return np.where(j <= valid_len, 0.0, -np.inf).astype(np.float32)
-
-
+# 测试对拍入口，生产不调用。
 def format_kv_layout(specs: dict[int, KVRegionSpec]) -> str:
     """把各 DPU 的槽几何打印成可读文本，便于核对槽池与块表占用。"""
     lines = []
@@ -280,7 +279,7 @@ def format_kv_layout(specs: dict[int, KVRegionSpec]) -> str:
         lines.append(
             f"dpu{dpu_id}: layers={len(spec.layers)} kv_heads=[{heads[0]}..{heads[-1]}] "
             f"max_seq={spec.max_seq} head_dim={spec.head_dim} "
-            f"slot_tokens={spec.slot_tokens} slot_bytes={spec.slot_bytes} "
+            f"kv_slot_tokens={spec.kv_slot_tokens} slot_bytes={spec.slot_bytes} "
             f"blocks_per_request={spec.blocks_per_request} "
             f"pool_slots={spec.pool_slots} "
             f"block_table_bytes={spec.block_table_bytes} "

@@ -19,13 +19,10 @@ _LOCAL_CONFIG_FILE = REPO_ROOT / "paths.local.json"
 _ENV_VARS = {
     "pytorch_env_script": "PYTORCH_ENV_SCRIPT",
     "llama2_7b_model_dir": "LLAMA2_7B_MODEL_DIR",
-    "qwen3_8b_model_dir": "QWEN3_8B_MODEL_DIR",
     "qwen3_30b_model_dir": "QWEN3_30B_MODEL_DIR",
     "flagtree_prefix": "FLAGTREE_PREFIX",
     "genesim_root": "GENESIM_ROOT",
-    "gml_reference_dir": "GML_REFERENCE_DIR",
     "gml_llama2_reference_dir": "GML_LLAMA2_REFERENCE_DIR",
-    "gml_ours_graph": "GML_OURS_GRAPH",
     "ceva_workspace": "CEVA_WORKSPACE",
     "ceva_reference_dir": "CEVA_REFERENCE_DIR",
     "ceva_embedding": "CEVA_EMBEDDING",
@@ -110,28 +107,12 @@ def llama2_7b_model_dir(*, required: bool = True) -> Path | None:
     return _resolve("llama2_7b_model_dir")
 
 
-def qwen3_8b_model_dir(*, required: bool = True) -> Path | None:
-    """真实 Qwen3-8B 权重目录；外部依赖测试可传 ``required=False``。"""
-    path = _configured_path("qwen3_8b_model_dir")
-    if path is not None or not required:
-        return path
-    return _resolve("qwen3_8b_model_dir")
-
-
 def qwen3_30b_model_dir(*, required: bool = True) -> Path | None:
     """真实 Qwen3-30B-A3B（MoE）权重目录；外部依赖测试可传 ``required=False``。"""
     path = _configured_path("qwen3_30b_model_dir")
     if path is not None or not required:
         return path
     return _resolve("qwen3_30b_model_dir")
-
-
-def gml_reference_dir(*, required: bool = True) -> Path | None:
-    """GML 格式参考产物目录；结构与字段覆盖率测试要用，缺失时可传 ``required=False``。"""
-    path = _configured_path("gml_reference_dir")
-    if path is not None or not required:
-        return path
-    return _resolve("gml_reference_dir")
 
 
 def gml_llama2_reference_dir(*, required: bool = True) -> Path | None:
@@ -210,14 +191,6 @@ def pim_options() -> dict:
         raw = os.environ.get(_PIM_ENV_VARS[key]) or file_config.get(key) or default
         options[key] = raw if isinstance(default, str) else int(raw)
     return options
-
-
-def gml_ours_graph(*, required: bool = True) -> Path | None:
-    """本机一次 decode-block 导出的 GML 图，供逐节点对拍；没有就跳过。"""
-    path = _configured_path("gml_ours_graph")
-    if path is not None or not required:
-        return path
-    return _resolve("gml_ours_graph")
 
 
 def ceva_workspace() -> Path:

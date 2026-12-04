@@ -13,11 +13,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from comm.plan import (
     CommPlanEntry,
-    HostStarCostModel,
     build_comm_plan,
     dma_sequence,
     format_comm_plan,
-    plan_cost,
 )
 from contracts.pim_tensor_spec import (
     PIMTensorSpec,
@@ -26,8 +24,8 @@ from contracts.pim_tensor_spec import (
     TensorShardDetail,
 )
 
-REPLICATE = Placement("Replicate")
-PARTIAL_SUM = Placement("Partial", reduce_type="sum")
+REPLICATE = Placement("replicate")
+PARTIAL_SUM = Placement("partial", reduce_type="sum")
 
 
 def _dpu_spec(
@@ -39,7 +37,7 @@ def _dpu_spec(
     mram_offset: int = 0,
 ) -> PIMTensorSpec:
     """构造均匀单段分片规格，可选反转 DPU 到分片的映射。"""
-    if placement.kind == "Shard":
+    if placement.kind == "shard":
         dim = placement.dim
         width = shape[dim] // len(dpu_ids)
         shard_map = {}
@@ -55,13 +53,13 @@ def _dpu_spec(
             dpu_id: TensorShardDetail(dpu_id, -1, 0, numel, shape, mram_offset)
             for dpu_id in dpu_ids
         }
-    spec = PIMTensorSpec("dpu", placement, "transient", None, shard_map, placement.reduce_type)
+    spec = PIMTensorSpec("dpu", placement, "transient", shard_map, placement.reduce_type)
     spec.validate()
     return spec
 
 
 def _host_spec() -> PIMTensorSpec:
-    spec = PIMTensorSpec("host", REPLICATE, "transient", None, {}, None)
+    spec = PIMTensorSpec("host", REPLICATE, "transient", {}, None)
     spec.validate()
     return spec
 
@@ -120,7 +118,6 @@ def test_all_reduce_segments_match_appendix_b1() -> None:
         assert seg.global_range == (0, 8)
         assert seg.dst_dpu is None and seg.dst_local_offset == 0
         assert seg.nbytes == 32
-        assert seg.dst_ready_after == ()
 
 
 def test_all_reduce_writeback_only_to_dst_loc_dpus() -> None:
@@ -142,7 +139,7 @@ def test_all_reduce_writeback_only_to_dst_loc_dpus() -> None:
 
 def test_all_gather_collect_segments_carry_global_position() -> None:
     shape = (6,)
-    src = _dpu_spec(Placement("Shard", 0), shape, (0, 1), permuted=True)  # DPU0 持后半段
+    src = _dpu_spec(Placement("shard", 0), shape, (0, 1), permuted=True)  # DPU0 持后半段
     dst = _dpu_spec(REPLICATE, shape, (0, 1))
     (entry,) = build_comm_plan([_edge(43, "all_gather", src, dst, shape)])
 
@@ -161,7 +158,7 @@ def test_all_gather_collect_segments_carry_global_position() -> None:
 def test_all_gather_multidim_shard_unfolds_to_per_row_runs() -> None:
     """[1,4,8] 沿 dim2 切 2 台：每台 4 段连续 run，全局缓冲中交错分布。"""
     shape = (1, 4, 8)
-    src = _dpu_spec(Placement("Shard", 2), shape, (0, 1))
+    src = _dpu_spec(Placement("shard", 2), shape, (0, 1))
     (entry,) = build_comm_plan([_edge(2, "all_gather", src, _host_spec(), shape)])
 
     collect = entry.collect_segments
@@ -196,8 +193,8 @@ def test_all_gather_from_replicate_source_collects_only_one_copy() -> None:
 
 def test_all_to_all_segments_are_run_intersections() -> None:
     shape = (4, 6)
-    src = _dpu_spec(Placement("Shard", 0), shape, (0, 1))  # 每台持 2 行 = 12 元素一段
-    dst = _dpu_spec(Placement("Shard", 1), shape, (0, 1))  # 每台持 3 列 × 4 行 = 4 段
+    src = _dpu_spec(Placement("shard", 0), shape, (0, 1))  # 每台持 2 行 = 12 元素一段
+    dst = _dpu_spec(Placement("shard", 1), shape, (0, 1))  # 每台持 3 列 × 4 行 = 4 段
     (entry,) = build_comm_plan([_edge(4, "all_to_all", src, dst, shape)])
 
     assert len(entry.segments) == 8  # 2×4 个非空交集
@@ -216,7 +213,7 @@ def test_all_to_all_segments_are_run_intersections() -> None:
 
 def test_scatter_segments_slice_host_tensor_per_dst_shard() -> None:
     shape = (4, 6)
-    dst = _dpu_spec(Placement("Shard", 0), shape, (0, 1))
+    dst = _dpu_spec(Placement("shard", 0), shape, (0, 1))
     (entry,) = build_comm_plan([_edge(5, "scatter", _host_spec(), dst, shape)])
 
     assert entry.wait_for == ()  # 源在 host，无 DPU 生产者
@@ -239,7 +236,7 @@ def test_local_slice_copies_each_dpu_shard_from_its_replica() -> None:
     """Replicate → Shard：每台 DPU 从自己那份完整副本切出属于自己的那段。"""
     shape = (4,)
     src = _dpu_spec(REPLICATE, shape, (0, 1))
-    dst = _dpu_spec(Placement("Shard", 0), shape, (0, 1))
+    dst = _dpu_spec(Placement("shard", 0), shape, (0, 1))
     (entry,) = build_comm_plan([_edge(7, "local_slice", src, dst, shape)])
 
     assert entry.type == "local_slice"
@@ -266,7 +263,7 @@ def test_dma_sequence_batches_uniform_transfers() -> None:
 
 def test_dma_sequence_multidim_gather_batches_per_row() -> None:
     shape = (1, 4, 8)
-    src = _dpu_spec(Placement("Shard", 2), shape, (0, 1))
+    src = _dpu_spec(Placement("shard", 2), shape, (0, 1))
     dst = _dpu_spec(REPLICATE, shape, (0, 1))
     (entry,) = build_comm_plan([_edge(9, "all_gather", src, dst, shape)])
 
@@ -278,27 +275,13 @@ def test_dma_sequence_multidim_gather_batches_per_row() -> None:
     ]
 
 
-def test_plan_cost_counts_batched_transfers_and_bytes() -> None:
-    shape = (8,)
-    src = _dpu_spec(PARTIAL_SUM, shape, (0, 1))
-    dst = _dpu_spec(REPLICATE, shape, (0, 1))
-    (entry,) = build_comm_plan([_edge(10, "all_reduce", src, dst, shape, reduce_type="sum")])
-
-    model = HostStarCostModel(dma_setup_s=1e-5, host_bytes_per_s=25e9)
-    cost = plan_cost(entry, model)
-    assert model.topology == "host_star"
-    assert cost.transfers == 2  # 1 次 push_from + 1 次 broadcast_to
-    assert cost.nbytes == 4 * 32  # 收集 2×32 + 回写 2×32
-    assert cost.seconds == pytest.approx(2 * 1e-5 + 128 / 25e9)
-
-
 def test_coverage_check_catches_gaps_and_dtype_mismatch() -> None:
     shape = (8,)
-    broken = _dpu_spec(Placement("Shard", 0), shape, (0, 1))
+    broken = _dpu_spec(Placement("shard", 0), shape, (0, 1))
     broken.shard_map[1] = TensorShardDetail(1, 0, 5, 8, (3,))  # 全局区间存在缺口。
     with pytest.raises(ValueError, match="断裂/重叠"):
         build_comm_plan([_edge(11, "all_gather", broken, _host_spec(), shape)])
-    good = _dpu_spec(Placement("Shard", 0), shape, (0, 1))
+    good = _dpu_spec(Placement("shard", 0), shape, (0, 1))
     edge = RedistributeEdge(
         edge_id=12, src="p", dst="c", from_placement=good.placement, to_placement=REPLICATE,
         src_spec=good, dst_spec=_host_spec(), type="all_gather",
@@ -312,7 +295,7 @@ def test_coverage_check_catches_gaps_and_dtype_mismatch() -> None:
 def test_plan_rejects_endpoint_locations_inconsistent_with_specs() -> None:
     """验证端点位置必须与张量规格一致。"""
     shape = (8,)
-    src = _dpu_spec(Placement("Shard", 0), shape, (0, 1))
+    src = _dpu_spec(Placement("shard", 0), shape, (0, 1))
     edge = _edge(14, "all_gather", src, _host_spec(), shape)
     edge = RedistributeEdge(
         **{**edge.__dict__, "src_loc": {"device": "dpu", "dpus": [1, 2]}}

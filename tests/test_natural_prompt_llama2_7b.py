@@ -18,7 +18,8 @@ from contracts.graph_meta import SPEC_META_KEY
 from contracts.op_contract import PIMHardwareConfig
 from genesim_bridge.paths import llama2_7b_model_dir
 from graph.partition import partition_graph
-from graph.spec_prop import llama_shard_config, propagate_specs
+from graph.spec_prop import propagate_specs
+from graph.strategy import llama_strategy
 from memory.kv_layout import kv_specs_from_placement
 from memory.mem_planner import HwBudget, plan_dpu
 from runtime.compile import CompiledModel, sdpa_layer_map, write_weight_shards
@@ -123,9 +124,11 @@ def test_real_prompt_produces_readable_text_matching_hf_generate() -> None:
     prefill_gm = _export_graph(model, prefill_seq_len, torch.arange(prefill_seq_len, dtype=torch.long).unsqueeze(0))
     decode_gm = _export_graph(model, 1, torch.tensor([[0]], dtype=torch.long))
 
-    shard_config = llama_shard_config(
-        NUM_DPUS, num_heads=cfg.num_attention_heads, num_kv_heads=cfg.num_key_value_heads,
+    shard_config = llama_strategy(
+        NUM_DPUS, num_stages=1, num_heads=cfg.num_attention_heads,
+        num_kv_heads=cfg.num_key_value_heads,
         intermediate_size=cfg.intermediate_size, vocab_size=cfg.vocab_size,
+        num_layers=1,
     )
     prefill_edges = propagate_specs(prefill_gm, shard_config)
     decode_edges = propagate_specs(decode_gm, shard_config)
@@ -135,7 +138,7 @@ def test_real_prompt_produces_readable_text_matching_hf_generate() -> None:
     kv_specs = kv_specs_from_placement(
         k_proj.meta[SPEC_META_KEY], layers=list(range(cfg.num_hidden_layers)), num_kv_heads=cfg.num_key_value_heads,
         num_q_heads=cfg.num_attention_heads, head_dim=head_dim, max_seq=MAX_SEQ, dtype_bytes=KV_DTYPE_BYTES, kv_base=0,
-        slot_tokens=SLOT_TOKENS,
+        kv_slot_tokens=SLOT_TOKENS,
     )
     hw = HwBudget(mram_bytes=4 * 2**30, align=64, sys_reserve_bytes=64 * 2**20)
     hardware = PIMHardwareConfig(

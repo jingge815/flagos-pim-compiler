@@ -182,10 +182,12 @@ def artifact_and_gm(base_graph):
     写盘要 `gm` 才能取出真实权重去量化；传 None 会让 `weight_buffer`
     悬空（交叉校验直接抛）。
     """
-    from gml_bridge.export import export_graph
+    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
+    from gml_bridge.export import fuse_for_gml, serialize_gml
 
     clone = copy.deepcopy(base_graph)
-    return export_graph(clone), clone
+    return (serialize_gml(clone, fuse_for_gml(clone),
+                          hardware=DEFAULT_HARDWARE_CONFIG), clone)
 
 
 @pytest.fixture(scope="module")

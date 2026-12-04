@@ -30,7 +30,7 @@ def _spec(kv_base: int = 1024, pool_slots: int = 6,
     spec = KVRegionSpec(
         dpu_id=0, layers=[0], kv_heads=[0], q_heads_by_kv={0: [0]},
         max_seq=MAX_SEQ, head_dim=HEAD_DIM, dtype_bytes=DTYPE_BYTES,
-        kv_base=kv_base, slot_tokens=SLOT_TOKENS,
+        kv_base=kv_base, kv_slot_tokens=SLOT_TOKENS,
     )
     return build_kv_layout(spec, ALIGN, pool_slots=pool_slots,
                            block_table_slots=block_table_slots)
@@ -69,7 +69,7 @@ def test_write_block_table_only_touches_its_own_window() -> None:
     hal = _backend()
     spec = _spec(block_table_slots=3)
     for k, table in enumerate(([0], [2, 1], [4])):
-        write_block_table(spec, hal, table, slot_index=k)
+        write_block_table(spec, hal, table, window_index=k)
 
     for k, table in enumerate(([0], [2, 1], [4])):
         offset = spec.block_table_base + k * spec.block_table_bytes
@@ -82,7 +82,7 @@ def test_write_block_table_rejects_out_of_range_window() -> None:
     hal = _backend()
     spec = _spec(block_table_slots=2)
     with pytest.raises(ValueError, match="块表窗口"):
-        write_block_table(spec, hal, [0], slot_index=2)
+        write_block_table(spec, hal, [0], window_index=2)
 
 
 def test_fit_activation_windows_uses_one_uniform_stride() -> None:

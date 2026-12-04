@@ -153,6 +153,7 @@ def linear_kernel(hal, dpu_id: int, cmd) -> None:
     _write_result(hal, dpu_id, cmd, y)
 
 
+# 测试对拍入口，生产不注册。
 def tasklet_linear_kernel(hal, dpu_id: int, cmd) -> None:
     """按行将线性计算分给各 tasklet，并记录读写区间。
 
@@ -202,6 +203,24 @@ _COMPILE_LOCK = threading.Lock()
 
 # 每个算子走编译内核还是退回镜像的次数。键是 (算子名, "hit" 或 "fallback")。
 _KERNEL_ROUTE: dict[tuple[str, str], int] = {}
+
+
+def _compiled_kernel(key, build):
+    """编译内核公共骨架：查缓存→未命中按 build() 请求编译→工具链缺失记
+    None（下次不再重试）→入缓存返回。只回退工具链缺失，编译器自己报的
+    错往上抛。"""
+    if key in _COMPILED_KERNEL_CACHE:
+        return _COMPILED_KERNEL_CACHE[key]
+    from opcompiler_bridge.driver import (
+        ToolchainUnavailable, compile_op, load_kernel)
+    try:
+        result = compile_op(build())
+    except ToolchainUnavailable:
+        _COMPILED_KERNEL_CACHE[key] = None
+        return None
+    fn = load_kernel(result)
+    _COMPILED_KERNEL_CACHE[key] = fn
+    return fn
 
 
 def _float_dtype_name(dtype) -> str | None:
@@ -302,7 +321,7 @@ def compiled_linear_kernel(hal, dpu_id: int, cmd) -> None:
     )
 
 
-def _compiled_eltwise(kind: str, shape: tuple[int, ...], *,
+def _compiled_eltwise(variant: str, shape: tuple[int, ...], *,
                       dtype: str = "float16", ctx: _OpContext | None = None):
     """按形状编一个逐元素算子（带缓存）；工具链不在位时返回 None。
 
@@ -310,29 +329,16 @@ def _compiled_eltwise(kind: str, shape: tuple[int, ...], *,
     「编译内核与镜像一致」这条判据在编译失败时也通过。
     fp16 与 fp32 各有一种内核形态，缓存键带上类型，两种不能混用。
     """
-    key = (ctx, "eltwise", kind, shape, dtype)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="eltwise", arg_shapes=[shape, shape],
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=dtype, kind=kind,
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    key = (ctx, "eltwise", variant, shape, dtype)
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="eltwise", arg_shapes=[shape, shape],
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=dtype, variant=variant,
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
+    ))
 
 
 def _align_broadcast(x, y, out_shape: tuple[int, ...], dtype):
@@ -349,7 +355,7 @@ def _align_broadcast(x, y, out_shape: tuple[int, ...], dtype):
     return expand(x), expand(y)
 
 
-def _eltwise(kind: str, numpy_op):
+def _eltwise(variant: str, numpy_op):
     """逐元素二元算子：先广播到输出形状，再按输出类型走编译内核。
 
     编译内核只覆盖两槽同形（`driver.py` 的契约），所以广播在进内核前展开。
@@ -368,7 +374,7 @@ def _eltwise(kind: str, numpy_op):
         ctx = _ctx_of(cmd)
         if not truncated and dtype in ("float16", "float32"):
             left, right = _align_broadcast(x, y, out_shape, dtype)
-            fn = _compiled_eltwise(kind, out_shape, dtype=dtype, ctx=ctx)
+            fn = _compiled_eltwise(variant, out_shape, dtype=dtype, ctx=ctx)
             if fn is not None:
                 record_route("eltwise", "hit")
                 out = np.zeros(out_shape, dtype=dtype)
@@ -572,28 +578,15 @@ def _compiled_reduce(shape: tuple[int, ...], axis: int, *,
     缓存键带上类型，fp16 与 fp32 不能混用。
     """
     key = (ctx, "reduce", shape, axis, dtype)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
     from contracts.op_contract import OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="reduce", arg_shapes=[shape], group_size=axis,
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=dtype,
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="reduce", arg_shapes=[shape], group_size=axis,
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=dtype,
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
+    ))
 
 
 def _compiled_lut(shape: tuple[int, ...], kind: str, *,
@@ -604,29 +597,16 @@ def _compiled_lut(shape: tuple[int, ...], kind: str, *,
     内核形态不能混用。
     """
     key = (ctx, "lut", shape, kind, dtype)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="lut", arg_shapes=[shape],
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=dtype,
-            activation=kind,
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="lut", arg_shapes=[shape],
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=dtype,
+        activation=kind,
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
+    ))
 
 
 def silu_kernel(hal, dpu_id: int, cmd) -> None:
@@ -695,28 +675,15 @@ def _rope(x: np.ndarray, cos: np.ndarray, sin: np.ndarray, *, ctx: _OpContext | 
 def _compiled_rope(shape: tuple[int, ...], *, ctx: _OpContext | None = None):
     """按形状编一个 `pim.rope`；工具链不在位时返回 None。"""
     key = (ctx, "rope", shape)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="rope", arg_shapes=[shape, shape, shape],
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="rope", arg_shapes=[shape, shape, shape],
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
+    ))
 
 
 def _mirror(fn: Callable) -> Callable:
@@ -786,28 +753,15 @@ def _compiled_softmax(rows: int, cols: int, *, ctx: _OpContext | None = None):
     编译器本身报的错一律往上抛。
     """
     key = (ctx, rows, cols)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="softmax", arg_shapes=[(rows, cols)],
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="softmax", arg_shapes=[(rows, cols)],
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
+    ))
 
 
 def matmul_kernel(hal, dpu_id: int, cmd) -> None:
@@ -828,28 +782,15 @@ def _compiled_matmul(a: np.ndarray, b: np.ndarray, *, ctx: _OpContext | None = N
     if a.ndim != 2 or b.ndim != 2 or a.dtype != np.float16 or b.dtype != np.float16:
         return None
     key = (ctx, "matmul", a.shape, b.shape)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="matmul", arg_shapes=[tuple(a.shape), tuple(b.shape)],
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="matmul", arg_shapes=[tuple(a.shape), tuple(b.shape)],
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
+    ))
 
 
 def matmul(a: np.ndarray, b: np.ndarray, *, ctx: _OpContext | None = None) -> np.ndarray:
@@ -883,28 +824,15 @@ def _compiled_mask(scores_shape: tuple[int, ...], mask_shape: tuple[int, ...], *
     编译器自己报的错往上抛。
     """
     key = (ctx, "mask", scores_shape, mask_shape)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="mask", arg_shapes=[scores_shape, mask_shape],
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="mask", arg_shapes=[scores_shape, mask_shape],
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
+    ))
 
 
 def masked_fill_kernel(hal, dpu_id: int, cmd) -> None:
@@ -1030,29 +958,16 @@ def _compiled_gather_rows(table_shape, ids_shape, *, ctx: _OpContext | None = No
     缓存键只有包络形状与索引类型：行数是运行期值，进键每步都要重编。
     """
     key = (ctx, "gather_rows", table_shape, ids_shape, index_dtype)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="gather", arg_shapes=[table_shape, ids_shape],
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=dtype,
-            out_dtype=index_dtype,
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="gather", arg_shapes=[table_shape, ids_shape],
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=dtype,
+        out_dtype=index_dtype,
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
+    ))
 
 
 def gather_rows_kernel(hal, dpu_id: int, cmd) -> None:
@@ -1141,31 +1056,18 @@ def _compiled_view(op: str, arg_shapes: list, *, group_size: int | None = None,
     """按形状编一个视图类算子；工具链不在位时返回 None。"""
     key = (ctx, op, tuple(tuple(s) if isinstance(s, (list, tuple)) else s
                      for s in arg_shapes), group_size)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-    try:
-        result = compile_op(OpCompileRequest(
-            op=op, arg_shapes=arg_shapes, group_size=group_size,
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op=op, arg_shapes=arg_shapes, group_size=group_size,
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes))
 
 
-def transpose_kernel(hal, dpu_id: int, cmd) -> None:
-    """`aten.permute`：编出来的 `pim.transpose`，镜像兜底。"""
-    args = _read_tensor_args(hal, dpu_id, cmd)
-    x, order = args[0], tuple(args[1])
+def _transpose_run(hal, dpu_id: int, cmd, x, order: tuple[int, ...]) -> None:
+    """transpose 双胞胎的公共体：编内核命中走 C，缺失回退镜像。"""
     fn = _compiled_view("transpose", [tuple(x.shape), order], ctx=_ctx_of(cmd))
     if fn is None:
         record_route("transpose", "fallback")
@@ -1176,6 +1078,12 @@ def transpose_kernel(hal, dpu_id: int, cmd) -> None:
     fn(ctypes.c_void_p(np.ascontiguousarray(x, np.float16).ctypes.data),
        ctypes.c_void_p(out.ctypes.data))
     _write_result(hal, dpu_id, cmd, out)
+
+
+def transpose_kernel(hal, dpu_id: int, cmd) -> None:
+    """`aten.permute`：编出来的 `pim.transpose`，镜像兜底。"""
+    args = _read_tensor_args(hal, dpu_id, cmd)
+    _transpose_run(hal, dpu_id, cmd, args[0], tuple(args[1]))
 
 
 def _swap_order(ndim: int, dim0, dim1) -> tuple[int, ...]:
@@ -1188,18 +1096,8 @@ def _swap_order(ndim: int, dim0, dim1) -> tuple[int, ...]:
 def transpose_int_kernel(hal, dpu_id: int, cmd) -> None:
     """`aten.transpose.int(x, dim0, dim1)`：换两轴，走 `pim.transpose`。"""
     args = _read_tensor_args(hal, dpu_id, cmd)
-    x, dim0, dim1 = args[0], args[1], args[2]
-    order = _swap_order(x.ndim, dim0, dim1)
-    fn = _compiled_view("transpose", [tuple(x.shape), order], ctx=_ctx_of(cmd))
-    if fn is None:
-        record_route("transpose", "fallback")
-        _write_result(hal, dpu_id, cmd, kernels_pim.transpose(x, order))
-        return
-    record_route("transpose", "hit")
-    out = np.zeros(tuple(x.shape[i] for i in order), dtype=np.float16)
-    fn(ctypes.c_void_p(np.ascontiguousarray(x, np.float16).ctypes.data),
-       ctypes.c_void_p(out.ctypes.data))
-    _write_result(hal, dpu_id, cmd, out)
+    _transpose_run(hal, dpu_id, cmd, args[0],
+                   _swap_order(args[0].ndim, args[1], args[2]))
 
 
 def reshape_kernel(hal, dpu_id: int, cmd) -> None:
@@ -1360,29 +1258,16 @@ def split_heads_kernel(hal, dpu_id: int, cmd) -> None:
 def _compiled_split_heads(shape: tuple[int, ...], axis: int, num_heads: int, *, ctx: _OpContext | None = None):
     """按形状编一个 `pim.split_heads`；工具链不在位时返回 None。"""
     key = (ctx, "split_heads", shape, axis, num_heads)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="split_heads", arg_shapes=[shape],
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
-            group_size=num_heads,
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="split_heads", arg_shapes=[shape],
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
+        group_size=num_heads,
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
+    ))
 
 
 def sdpa_kv_info(node, kv_specs, layer_of_node, np_dtype) -> dict | None:
@@ -1433,13 +1318,13 @@ def sdpa_kv_info(node, kv_specs, layer_of_node, np_dtype) -> dict | None:
         "layer": int(layer),
         "head_dim": int(first.head_dim),
         "np_dtype": str(np_dtype),
-        "slot_tokens": int(first.slot_tokens),
+        "kv_slot_tokens": int(first.kv_slot_tokens),
         "heads": heads,
         "dpus": dpus,
     }
 
 
-def _kv_row_write(hal, owner: int, base: int, row_index: int,
+def _kv_row_write(hal, dpu_id: int, base: int, row_index: int,
                   row: np.ndarray, plane_elems: int,
                   ctx: _OpContext | None = None) -> None:
     """把一行 K 或 V 写进缓存：走 `pim.kv_cache` 的散写相，不再直连 HAL。
@@ -1456,13 +1341,13 @@ def _kv_row_write(hal, owner: int, base: int, row_index: int,
                             row.dtype, ctx=ctx)
     if fn is None:
         record_route("kv_cache", "fallback")
-        hal.write_local(owner, base + row_index * row.nbytes, row)
+        hal.write_local(dpu_id, base + row_index * row.nbytes, row)
         return
     record_route("kv_cache", "hit")
     slot = np.zeros((1,), dtype=np.int16)
     slot[0] = row_index
     fn(ctypes.c_void_p(row.ctypes.data),
-       ctypes.c_void_p(hal.raw_mram_ptr(owner) + base),
+       ctypes.c_void_p(hal.raw_mram_ptr(dpu_id) + base),
        ctypes.c_int32(0),
        ctypes.c_void_p(slot.ctypes.data))
 
@@ -1474,29 +1359,16 @@ def _compiled_kv_cache(value_shape: tuple[int, ...], cache_elems: int,
     元素类型跟着 KV 区域的 dtype 走（运行时存 fp16），不是量化后的 i8。
     """
     key = (ctx, "kv_cache", value_shape, cache_elems, str(dtype))
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="kv_cache", arg_shapes=[value_shape, (cache_elems,)],
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=str(dtype),
-            group_size=1,
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="kv_cache", arg_shapes=[value_shape, (cache_elems,)],
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=str(dtype),
+        group_size=1,
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
+    ))
 
 
 def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
@@ -1514,7 +1386,7 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
             "注意力命令里没有 KV 区域信息；build_execution_plan 要传 sdpa_info_of")
     np_dtype = np.dtype(info["np_dtype"])
     head_dim = int(info["head_dim"])
-    slot_tokens = int(info["slot_tokens"])
+    kv_slot_tokens = int(info["kv_slot_tokens"])
 
     args = _read_tensor_args(hal, dpu_id, cmd)
     q, k, v = args[0], args[1], args[2]
@@ -1530,40 +1402,42 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
     positions = list(np.asarray(pos).reshape(batch))
     geometry: dict[int, dict] = info["dpus"]
     block_tables = {
-        owner: [hal.read_local(owner, geo["bt_base"] + r * int(geo["bt_stride"]),
-                               (geo["max_blocks"],), np.int32)
-                for r in range(batch)]
-        for owner, geo in geometry.items()
+        dpu_id: [hal.read_local(dpu_id, geo["bt_base"] + r * int(geo["bt_stride"]),
+                                (geo["max_blocks"],), np.int32)
+                 for r in range(batch)]
+        for dpu_id, geo in geometry.items()
     }
 
-    def physical_slot(owner: int, row: int, block: int) -> int:
+    def physical_slot(dpu_id: int, row: int, block: int) -> int:
         return _physical_slot(
-            block_tables[owner][row], block,
-            int(geometry[owner]["pool_slots"]), owner)
+            block_tables[dpu_id][row], block,
+            int(geometry[dpu_id]["pool_slots"]), dpu_id)
 
     written: set[tuple[int, int]] = set()
     for entry in info["heads"]:
-        head, owner = entry["head"], entry["dpu"]
+        head = entry["head"]
         if head >= num_heads:
             continue
         # 一个 KV 头服务多个 Q 头，图上的 K/V 已按 Q 头复制过，只写一次。
-        group = (entry["kv_head"], owner)
+        group = (entry["kv_head"], entry["dpu"])
         if group in written:
             continue
         written.add(group)
-        geo = geometry[owner]
-        plane_elems = slot_tokens * head_dim
+        # 头的宿主 DPU 编号从 entry 取，不落局部名：外层形参 dpu_id 是
+        # 本命令的执行台，两者可不同，同名会遮蔽写回用的 dpu_id。
+        geo = geometry[entry["dpu"]]
+        plane_elems = kv_slot_tokens * head_dim
         for r in range(batch):
             for t in range(num_tokens):
                 position = positions[r] + t
-                block, row_index = divmod(position, slot_tokens)
-                slot = physical_slot(owner, r, block)
-                base = entry["k_off"] + slot * geo["slot_bytes"]
-                _kv_row_write(hal, owner, base, row_index,
+                block, row_index = divmod(position, kv_slot_tokens)
+                kv_slot = physical_slot(entry["dpu"], r, block)
+                base = entry["k_off"] + kv_slot * geo["slot_bytes"]
+                _kv_row_write(hal, entry["dpu"], base, row_index,
                               np.ascontiguousarray(k[r, head, t], np_dtype),
                               plane_elems, ctx=_ctx_of(cmd))
-                base = entry["v_off"] + slot * geo["slot_bytes"]
-                _kv_row_write(hal, owner, base, row_index,
+                base = entry["v_off"] + kv_slot * geo["slot_bytes"]
+                _kv_row_write(hal, entry["dpu"], base, row_index,
                               np.ascontiguousarray(v[r, head, t], np_dtype),
                               plane_elems, ctx=_ctx_of(cmd))
 
@@ -1574,24 +1448,25 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
     # 执行器在掩码就是 `causal_mask_of()` 时置位；只有那种掩码才允许融合内核。
     standard_mask = hal.bound_flag("causal_mask_standard")
     for entry in info["heads"]:
-        head, owner = entry["head"], entry["dpu"]
+        head = entry["head"]
         if head >= num_heads:
             continue
         for r in range(batch):
             # 批量时掩码带 batch 维，逐行切；单请求保持整份不变。
             mask_r = graph_mask[r] if batch > 1 else graph_mask
             out[r, head] = _paged_attention(
-                hal, owner, entry, geometry[owner], block_tables[owner][r],
-                q[r, head], positions[r], num_tokens, head_dim, slot_tokens,
+                hal, entry["dpu"], entry, geometry[entry["dpu"]],
+                block_tables[entry["dpu"]][r],
+                q[r, head], positions[r], num_tokens, head_dim, kv_slot_tokens,
                 np_dtype, mask_r, scale,
-                table_addr=geometry[owner]["bt_base"]
-                + r * int(geometry[owner]["bt_stride"]),
+                table_addr=geometry[entry["dpu"]]["bt_base"]
+                + r * int(geometry[entry["dpu"]]["bt_stride"]),
                 standard_mask=standard_mask, ctx=_ctx_of(cmd))
     _write_result(hal, dpu_id, cmd, out.astype(np_dtype))
 
 
 def _physical_slot(block_table: np.ndarray, block: int, pool_slots: int,
-                   owner: int) -> int:
+                   dpu_id: int) -> int:
     """块表项的合法集合是 [0, pool_slots)：负值未分配、上界越出槽池。
 
     设备 lowering 与主机镜像共用这一条不变式；非法项不能夹成槽 0 继续算。
@@ -1599,21 +1474,21 @@ def _physical_slot(block_table: np.ndarray, block: int, pool_slots: int,
     slot = int(block_table[block])
     if not 0 <= slot < pool_slots:
         raise RuntimeError(
-            f"dpu{owner} 块表项 block={block} 的物理槽 {slot} 越界 "
+            f"dpu{dpu_id} 块表项 block={block} 的物理槽 {slot} 越界 "
             f"[0,{pool_slots})")
     return slot
 
 
 def _validate_block_table(block_table: np.ndarray, num_blocks: int,
-                          pool_slots: int, owner: int) -> None:
+                          pool_slots: int, dpu_id: int) -> None:
     """启动前逐项校验本次历史实际读取的块表项，表尾哨兵不参与。"""
     for block in range(num_blocks):
-        _physical_slot(block_table, block, pool_slots, owner)
+        _physical_slot(block_table, block, pool_slots, dpu_id)
 
 
-def _paged_attention(hal, owner: int, entry: dict, geo: dict,
+def _paged_attention(hal, dpu_id: int, entry: dict, geo: dict,
                      table: np.ndarray, q_head: np.ndarray, pos: int,
-                     num_tokens: int, head_dim: int, slot_tokens: int,
+                     num_tokens: int, head_dim: int, kv_slot_tokens: int,
                      np_dtype: np.dtype, graph_mask, scale: float, *,
                      table_addr: int | None = None,
                      standard_mask: bool = False,
@@ -1633,25 +1508,25 @@ def _paged_attention(hal, owner: int, entry: dict, geo: dict,
                        and not standard_mask)
     dtype_bytes = np_dtype.itemsize
     slot_elems = int(geo["slot_bytes"]) // dtype_bytes
-    num_blocks = -(-hist_len // slot_tokens)
+    num_blocks = -(-hist_len // kv_slot_tokens)
     # 表只有 max_blocks 项：多了就是执行器漏了步骤，读下去会拿到池里的垃圾。
     if num_blocks > int(geo["max_blocks"]):
         raise RuntimeError(
             f"历史长度 {hist_len} 需要 {num_blocks} 个块，块表只有 {geo['max_blocks']} 项")
     # 融合内核在设备上查块表，主机兜底在 `_iter_kv_blocks` 里查；两条路径
     # 在启动前先过同一份预检，非法项明确失败而不是落到别的物理槽。
-    _validate_block_table(table, num_blocks, int(geo["pool_slots"]), owner)
+    _validate_block_table(table, num_blocks, int(geo["pool_slots"]), dpu_id)
     # 融合内核的分数与指数按 fp16 落盘，f32 的 KV（只有测试会造）走主机路径。
     fn = None
     if np_dtype == np.dtype(np.float16) and not uses_graph_mask:
         fn = _compiled_paged_attn(
             (tq, head_dim), int(geo["cache_elems"]), int(geo["max_blocks"]),
-            slot_tokens, slot_elems, float(scale), ctx=ctx)
+            kv_slot_tokens, slot_elems, float(scale), ctx=ctx)
     if fn is not None:
         record_route("paged_attn", "hit")
         out = np.zeros((tq, head_dim), dtype=np_dtype)
         q_head = np.ascontiguousarray(q_head, np_dtype)
-        base = hal.raw_mram_ptr(owner)
+        base = hal.raw_mram_ptr(dpu_id)
         # 内核的缓存基址是槽池起点，而 `k_off`/`v_off` 是块表之前的绝对地址。
         if table_addr is None:
             table_addr = geo["bt_base"]
@@ -1666,14 +1541,14 @@ def _paged_attention(hal, owner: int, entry: dict, geo: dict,
         return out
     record_route("paged_attn", "fallback")
     return _host_paged_attention(
-        hal, owner, entry, geo, table, q_head, tq, pos, hist_len, head_dim,
-        slot_tokens, np_dtype, graph_mask, scale)
+        hal, dpu_id, entry, geo, table, q_head, tq, pos, hist_len, head_dim,
+        kv_slot_tokens, np_dtype, graph_mask, scale)
 
 
-def _host_paged_attention(hal, owner: int, entry: dict, geo: dict,
+def _host_paged_attention(hal, dpu_id: int, entry: dict, geo: dict,
                           table: np.ndarray, q_head: np.ndarray, tq: int,
                           pos: int, hist_len: int, head_dim: int,
-                          slot_tokens: int, np_dtype: np.dtype,
+                          kv_slot_tokens: int, np_dtype: np.dtype,
                           graph_mask, scale: float) -> np.ndarray:
     """主机兜底：逐块算 QKᵀ、逐行掩码与 softmax、逐块 PV 累加。
 
@@ -1688,8 +1563,8 @@ def _host_paged_attention(hal, owner: int, entry: dict, geo: dict,
     # tq 倍；整批仍只读一遍，与改动前是同一份流量。
     scores = np.empty((tq, hist_len), dtype=np.float16)
     for start, rows, k_block in _iter_kv_blocks(
-            hal, owner, entry["k_off"], geo, table, hist_len,
-            head_dim, slot_tokens, np_dtype):
+            hal, dpu_id, entry["k_off"], geo, table, hist_len,
+            head_dim, kv_slot_tokens, np_dtype):
         dot = matmul(q_head, k_block.T).astype(np.float16).astype(np.float32)
         scores[:, start:start + rows] = (dot * scale).astype(np.float16)
 
@@ -1718,8 +1593,8 @@ def _host_paged_attention(hal, owner: int, entry: dict, geo: dict,
     # 的累加输入，融合内核的 `roundF16(blockProduct)` 是同一条边界。
     acc = np.zeros((tq, head_dim), dtype=np.float32)
     for start, rows, v_block in _iter_kv_blocks(
-            hal, owner, entry["v_off"], geo, table, hist_len,
-            head_dim, slot_tokens, np_dtype):
+            hal, dpu_id, entry["v_off"], geo, table, hist_len,
+            head_dim, kv_slot_tokens, np_dtype):
         product = matmul(
             weights[:, start:start + rows], v_block).astype(np.float16)
         acc += product.astype(np.float32)
@@ -1727,7 +1602,8 @@ def _host_paged_attention(hal, owner: int, entry: dict, geo: dict,
 
 
 def _compiled_paged_attn(q_shape: tuple[int, int], cache_elems: int,
-                         max_blocks: int, slot_tokens: int, slot_elems: int,
+                         max_blocks: int, kv_slot_tokens: int,
+                         slot_elems: int,
                          scale: float, *, ctx: _OpContext | None = None):
     """按一个头的几何编一个 `pim.paged_attn`；工具链不在位时返回 None。
 
@@ -1736,45 +1612,32 @@ def _compiled_paged_attn(q_shape: tuple[int, int], cache_elems: int,
     给的 `k_off` / `v_off`。
     """
     key = (ctx, "paged_attn", q_shape, cache_elems, max_blocks,
-           slot_tokens, slot_elems, scale)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="paged_attn",
-            arg_shapes=[q_shape, (cache_elems,), (max_blocks,)],
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
-            slot_tokens=slot_tokens, slot_elems=slot_elems, scale=scale,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+           kv_slot_tokens, slot_elems, scale)
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="paged_attn",
+        arg_shapes=[q_shape, (cache_elems,), (max_blocks,)],
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype="float16",
+        kv_slot_tokens=kv_slot_tokens, slot_elems=slot_elems, scale=scale,
+    ))
 
 
-def _iter_kv_blocks(hal, owner: int, plane_off: int, geo: dict,
-                    block_table: np.ndarray, n_tokens: int, head_dim: int,
-                    slot_tokens: int, np_dtype):
+def _iter_kv_blocks(hal, dpu_id: int, plane_off: int, geo: dict,
+                    block_table: np.ndarray, hist_len: int, head_dim: int,
+                    kv_slot_tokens: int, np_dtype):
     """按逻辑块顺序逐块读出 K 或 V 的一段，不拼成整条历史。
 
-    物理槽由块表间接给出，只读到覆盖 `n_tokens` 为止，表尾的 `-1` 不会被读。
+    物理槽由块表间接给出，只读到覆盖 `hist_len` 为止，表尾的 `-1` 不会被读。
     调用方逐块算完即丢，峰值只占一个块。
     """
     for block in range(len(block_table)):
-        start = block * slot_tokens
-        if start >= n_tokens:
+        start = block * kv_slot_tokens
+        if start >= hist_len:
             break
-        rows = min(slot_tokens, n_tokens - start)
-        slot = _physical_slot(block_table, block, int(geo["pool_slots"]), owner)
-        offset = plane_off + slot * geo["slot_bytes"]
-        yield start, rows, hal.read_local(owner, offset, (rows, head_dim), np_dtype)
+        rows = min(kv_slot_tokens, hist_len - start)
+        kv_slot = _physical_slot(block_table, block, int(geo["pool_slots"]), dpu_id)
+        offset = plane_off + kv_slot * geo["slot_bytes"]
+        yield start, rows, hal.read_local(dpu_id, offset, (rows, head_dim), np_dtype)
 
 
 def unsqueeze_kernel(hal, dpu_id: int, cmd) -> None:
@@ -1845,29 +1708,16 @@ def _compiled_convert(shape: tuple[int, ...], source: str, target: str, *, ctx: 
     if source not in supported or target not in supported or source == target:
         return None
     key = (ctx, "convert", tuple(shape), source, target)
-    if key in _COMPILED_KERNEL_CACHE:
-        return _COMPILED_KERNEL_CACHE[key]
-
-    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG, OpCompileRequest
-    from opcompiler_bridge.driver import (
-        ToolchainUnavailable, compile_op, load_kernel)
-
-    try:
-        result = compile_op(OpCompileRequest(
-            op="convert", arg_shapes=[tuple(shape)],
-            hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=source,
-            out_dtype=target,
-            shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
-            elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
-            mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
-            align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
-        ))
-    except ToolchainUnavailable:
-        _COMPILED_KERNEL_CACHE[key] = None
-        return None
-    fn = load_kernel(result)
-    _COMPILED_KERNEL_CACHE[key] = fn
-    return fn
+    from contracts.op_contract import OpCompileRequest
+    return _compiled_kernel(key, lambda: OpCompileRequest(
+        op="convert", arg_shapes=[tuple(shape)],
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=source,
+        out_dtype=target,
+        shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
+        elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
+        mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
+        align_bytes=(ctx or DEFAULT_OPS_CONTEXT).align_bytes,
+    ))
 
 
 _NP_DTYPE = {

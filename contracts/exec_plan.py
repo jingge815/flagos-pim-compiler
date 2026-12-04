@@ -14,8 +14,6 @@ class Command:
     id: int
     op: Literal[
         "launch",
-        "dma_in",
-        "dma_out",
         "host_reduce",
         "host_concat",
         "host_permute",

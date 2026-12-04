@@ -132,15 +132,6 @@ class ShardStrategy:
             )
         return list(range(stage * per_stage, (stage + 1) * per_stage))
 
-    def stage_of_dpu(self, dpu_id: int) -> int:
-        """返回 DPU 所属的流水段。"""
-        index = self.dpu_ids.index(dpu_id)
-        return index // self.stage_width
-
-    def layers_of_dpu(self, dpu_id: int, num_layers: int) -> list[int]:
-        """返回 DPU 持有的层号。"""
-        return self.layers_of_stage(self.stage_of_dpu(dpu_id), num_layers)
-
 
 def llama_strategy(
     num_dpus: int,

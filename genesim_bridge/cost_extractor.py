@@ -542,12 +542,12 @@ def validate_local_shapes_against_ir(
 def export_costs_to_genesim(
     ir_path: Path,
     out_ir_path: Path,
-    sidecar_path: Path,
+    cost_ext_path: Path,
     seq_len: int,
     cross_validate: bool = True,
     ir_level: str = "pimir",
     local_shapes: Optional[Dict[int, Tuple[int, int]]] = None,
-    placement_sidecar: Optional[Path] = None,
+    placement_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """更新 GeneSim 成本系数，并写入 IR 文件和 sidecar 文件。
 
@@ -585,7 +585,7 @@ def export_costs_to_genesim(
         # 变了，旧精化结果都不能复用。
         "ir_fingerprint": assert_ir_fingerprint(ir, str(ir_path)),
         "fusion_signature": fusion_signature(
-            _fused_activations(placement_sidecar)),
+            _fused_activations(placement_file)),
         "shape_points": {
             "prefill": {"Tq": prefill_point.tq, "Tp": prefill_point.tp},
             "decode": {"Tq": decode_point.tq, "Tp": decode_point.tp},
@@ -599,7 +599,7 @@ def export_costs_to_genesim(
 
     recipe_types = set(build_recipes(dims))
     # 融合清单来自放置 sidecar：图编译器折过的才折，没给清单就按未融合计。
-    _mark_fused_activations(ir, _fused_pairs(placement_sidecar))
+    _mark_fused_activations(ir, _fused_pairs(placement_file))
     for op in ir["operators"]:
         op_type = op["op_type"]
         op_id = op["op_id"]
@@ -709,11 +709,11 @@ def export_costs_to_genesim(
     # Operator.from_dict 因未知字段抛 TypeError。
     _strip_fusion_markers(ir)
     Path(out_ir_path).write_text(json.dumps(ir, indent=2))
-    Path(sidecar_path).parent.mkdir(parents=True, exist_ok=True)
-    Path(sidecar_path).write_text(json.dumps(sidecar, indent=2))
+    Path(cost_ext_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(cost_ext_path).write_text(json.dumps(sidecar, indent=2))
     # 回写到放置 sidecar：仿真侧按它跳过这些算子的 trace。系数清零只改导出量，
     # PIM 时延取自 trace 周期，不跳过 trace 融合就进不了仿真。
-    _record_absorbed_ops(placement_sidecar, absorbed_ops)
+    _record_absorbed_ops(placement_file, absorbed_ops)
     return sidecar
 
 

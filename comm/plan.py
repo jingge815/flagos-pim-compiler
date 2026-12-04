@@ -29,7 +29,6 @@ class CommSegment:
     reduce: str | None = None
     src_addr: int = 0              # 源端绝对字节地址（DPU 侧=MRAM，host 侧=缓冲内偏移）
     dst_addr: int = 0              # 目标端绝对字节地址，同上
-    dst_ready_after: tuple = ()    # 写入前等待的读者。
 
 
 @dataclass
@@ -71,7 +70,7 @@ def _runs(
     shape: tuple[int, ...], placement_kind: str, shard_dim: int, detail: TensorShardDetail
 ) -> Iterator[tuple[int, int, int]]:
     """将一个分片展开为全局和本地坐标下的连续区间。"""
-    if placement_kind != "Shard":
+    if placement_kind != "shard":
         yield 0, 0, prod(shape)
         return
     inner = prod(shape[shard_dim + 1 :])
@@ -85,10 +84,10 @@ def _runs(
 
 
 def _global_shape(spec: PIMTensorSpec) -> tuple[int, ...]:
-    """从 shard_map 反推全局形状：Shard(d) 的切维长度 = 各分片宽度之和。"""
+    """从 shard_map 反推全局形状：shard(d) 的切维长度 = 各分片宽度之和。"""
     detail = next(iter(spec.shard_map.values()))
     shape = detail.local_shape
-    if spec.placement.kind != "Shard":
+    if spec.placement.kind != "shard":
         return shape
     dim = spec.placement.dim
     total = sum(d.end_idx - d.start_idx for d in spec.shard_map.values())
@@ -155,7 +154,7 @@ def _collect_segments(edge: RedistributeEdge, itemsize: int) -> list[CommSegment
                 dst_base=0,
             )
         )
-        if edge.src_spec.placement.kind == "Replicate":
+        if edge.src_spec.placement.kind == "replicate":
             break  # 复制布局只收集一份。
     return segs
 
@@ -181,7 +180,7 @@ def _writeback_segments(edge: RedistributeEdge, itemsize: int) -> list[CommSegme
 
 
 def _all_to_all_segments(edge: RedistributeEdge, itemsize: int) -> list[CommSegment]:
-    """Shard(i)→Shard(j)：源、目标两份 shard_map 的 run 两两求交，每个非空交集一行。"""
+    """shard(i)→shard(j)：源、目标两份 shard_map 的 run 两两求交，每个非空交集一行。"""
     segs = []
     for s_dpu, s_detail, s_g, s_local, s_len in _spec_runs(edge.src_spec):
         for d_dpu, d_detail, d_g, d_local, d_len in _spec_runs(edge.dst_spec):
@@ -205,8 +204,8 @@ def _all_to_all_segments(edge: RedistributeEdge, itemsize: int) -> list[CommSegm
 
 
 def _check_coverage(segs: list[CommSegment], expect_full: bool, expected: int, label: str) -> None:
-    """段的 global_range 校验：Shard 端必须恰好平铺 [0, expected) 一次；
-    Replicate/Partial 端每段都必须是全量 [0, expected)。"""
+    """段的 global_range 校验：shard 端必须恰好平铺 [0, expected) 一次；
+    replicate/partial 端每段都必须是全量 [0, expected)。"""
     if expect_full:
         for seg in segs:
             if seg.global_range != (0, expected):
@@ -268,15 +267,15 @@ def _entry_of_edge(edge: RedistributeEdge, exprs=None) -> CommPlanEntry:
         shape_exprs=exprs,
     )
     if edge.type == "local_slice":
-        # Replicate → Shard，两端在同一组 DPU 上：每台 DPU 从自己那份完整
+        # replicate → shard，两端在同一组 DPU 上：每台 DPU 从自己那份完整
         # 副本里切出属于自己的那一段，写到目标分片缓冲。不走主机、不发 DMA。
-        if edge.src_spec.placement.kind != "Replicate":
+        if edge.src_spec.placement.kind != "replicate":
             raise ValueError(
-                f"edge {edge.edge_id} local_slice 的源必须是 Replicate，"
+                f"edge {edge.edge_id} local_slice 的源必须是 replicate，"
                 f"收到 {edge.src_spec.placement}")
-        if edge.dst_spec.placement.kind != "Shard":
+        if edge.dst_spec.placement.kind != "shard":
             raise ValueError(
-                f"edge {edge.edge_id} local_slice 的目标必须是 Shard，"
+                f"edge {edge.edge_id} local_slice 的目标必须是 shard，"
                 f"收到 {edge.dst_spec.placement}")
         # 目标可以只是源的一部分台：行切权重的 K 段只落在部分台上，激活也只
         # 切给这些台。每台仍只从自己的副本里取。
@@ -310,11 +309,11 @@ def _entry_of_edge(edge: RedistributeEdge, exprs=None) -> CommPlanEntry:
     entry.segments = collect + writeback
     if collect:
         _check_coverage(
-            collect, edge.src_spec.placement.kind != "Shard", numel, f"edge {edge.edge_id} 收集"
+            collect, edge.src_spec.placement.kind != "shard", numel, f"edge {edge.edge_id} 收集"
         )
     if writeback:
         _check_coverage(
-            writeback, edge.dst_spec.placement.kind != "Shard", numel, f"edge {edge.edge_id} 回写"
+            writeback, edge.dst_spec.placement.kind != "shard", numel, f"edge {edge.edge_id} 回写"
         )
     return entry
 
@@ -369,38 +368,7 @@ def dma_sequence(entry: CommPlanEntry) -> list[DmaOp]:
     return ops
 
 
-# 主机星型拓扑成本模型。
-
-
-@dataclass(frozen=True)
-class HostStarCostModel:
-    """主机星型拓扑下的传输建立开销和带宽参数。"""
-
-    dma_setup_s: float = 1e-5
-    host_bytes_per_s: float = 25e9
-    topology: str = "host_star"
-
-
-@dataclass(frozen=True)
-class CommCost:
-    transfers: int  # 实际 SDK 传输调用次数（合批后）
-    nbytes: int     # host↔DPU 传输总字节
-    seconds: float
-
-
-def plan_cost(entry: CommPlanEntry, model: HostStarCostModel | None = None) -> CommCost:
-    """估算一个条目的接口成本：按 dma_sequence 的实际传输计次、按段字节计量。"""
-    model = model or HostStarCostModel()
-    ops = dma_sequence(entry)
-    nbytes = sum(seg.nbytes for op in ops for seg in op.segments)
-    return CommCost(
-        transfers=len(ops),
-        nbytes=nbytes,
-        seconds=len(ops) * model.dma_setup_s + nbytes / model.host_bytes_per_s,
-    )
-
-
-# 通信计划报告。
+# 通信计划报告：测试对拍入口，生产不调用。
 
 
 def format_comm_plan(entries: list[CommPlanEntry], *, max_segments: int | None = None) -> str:

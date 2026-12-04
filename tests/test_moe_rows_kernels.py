@@ -25,19 +25,22 @@ from runtime.kernels import DEFAULT_OPS_CONTEXT, register_all, reset_route_count
 
 
 def _backend() -> NumpyBackend:
-    return NumpyBackend(NumpyBackendConfig(num_dpus=1, mram_bytes_per_dpu=65536))
+    backend = NumpyBackend(NumpyBackendConfig(num_dpus=1, mram_bytes_per_dpu=65536))
+    # 空内核给假的 dispatch 门控命令用，不跑真算子。
+    backend.register_kernel("noop_dispatch", lambda hal, dpu_id, cmd: None)
+    return backend
 
 
 def _submit_dispatch(backend, gate=77, ctx=None):
     """提交一个假的 dispatch 命令：行级命令带 gate 标签，submit 要求它先在
-    事件表里（真实流程中 dispatch 就是先行命令）。dma_in 即可，不跑内核。
+    事件表里（真实流程中 dispatch 就是先行命令）。空内核即可，不跑真算子。
     已在表里就复用，同表多次提交行级命令不会撞 id。"""
     events = backend.events_table(ctx)
     if gate in events:
         return events[gate]
     return backend.submit(Command(
-        id=gate, op="dma_in", dpu_id=0,
-        payload={"offset": 65000, "data": np.zeros(1, np.float16)},
+        id=gate, op="launch", dpu_id=0,
+        payload={"kernel": "noop_dispatch"},
         reads=[], writes=[], waits=[]), ctx)
 
 

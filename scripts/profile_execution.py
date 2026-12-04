@@ -40,7 +40,7 @@ class CommandRecord:
     """一条命令的执行记录。"""
 
     cmd_id: int
-    op: str                # "launch" / "dma_in" / "dma_out" / "host"
+    op: str                # "launch" / "host"（host 执行器路径还会记 "dma" 活动标签）
     dpu_id: int | None     # host 命令为 None
     lane: int              # 请求窗口编号（ExecutionContext.lane_key）
     start: float           # perf_counter 秒
@@ -55,8 +55,6 @@ class CommandRecord:
     def kind(self) -> str:
         if self.op == "launch":
             return "kernel"
-        if self.op in ("dma_in", "dma_out"):
-            return "dma"
         return "host"
 
 
@@ -85,19 +83,6 @@ class ProfileResult:
         """每台 DPU 的利用率 = busy / wall。"""
         busy = self.per_dpu_busy()
         return {dpu: busy.get(dpu, 0.0) / self.wall for dpu in range(self.num_dpus)}
-
-    def overlap_matrix(self) -> dict[tuple[int, int], int]:
-        """同一时刻在飞的 (dpu_i, dpu_j) 对数（i < j），衡量跨 DPU 并行度。"""
-        matrix: dict[tuple[int, int], int] = {}
-        dpu_cmds = [r for r in self.records if r.dpu_id is not None and r.kind != "host"]
-        for a in dpu_cmds:
-            for b in dpu_cmds:
-                if a.dpu_id >= b.dpu_id:
-                    continue
-                if a.start < b.end and b.start < a.end:
-                    key = (a.dpu_id, b.dpu_id)
-                    matrix[key] = matrix.get(key, 0) + 1
-        return matrix
 
     def kernel_parallelism(self) -> list[tuple[float, int]]:
         """按时间切片，每秒同时执行的内核数。返回 [(time, count), ...]。"""
@@ -406,17 +391,17 @@ class _VllmProfiler:
                 tokens=list(scheduler_output.num_scheduled_tokens.values()),
                 start=start, end=end, tasks=tasks))
 
-    def _step(self, req_id, slot_index=0, logprobs_width=None, scheduled=None):
+    def _step(self, req_id, window_index=0, logprobs_width=None, scheduled=None):
         # 进入时就定下步号：之后即使这一步已经结束，记录也不会串到下一步。
         with self._lock:
             index = self._step_index
         start = time.perf_counter()
         try:
-            return self._orig_step(req_id, slot_index, logprobs_width, scheduled)
+            return self._orig_step(req_id, window_index, logprobs_width, scheduled)
         finally:
             with self._lock:
                 self._tasks.append(
-                    (index, req_id, int(slot_index), start, time.perf_counter()))
+                    (index, req_id, int(window_index), start, time.perf_counter()))
 
     def stop(self) -> VllmProfileResult:
         """还原 worker 的方法并返回采集结果。"""
@@ -720,22 +705,6 @@ VLLM_MAX_NEW_TOKENS = 3
 VLLM_PROMPTS = [[1, 2, 3, 4], [5, 6, 7, 8]]
 
 
-def _tiny_model_dir(root: Path) -> Path:
-    """存一个随机初始化的微型 Llama，作为 vLLM 的模型目录。"""
-    import torch
-    from transformers import LlamaConfig, LlamaForCausalLM
-
-    torch.manual_seed(0)
-    model = LlamaForCausalLM(LlamaConfig(
-        hidden_size=64, intermediate_size=128, num_hidden_layers=4,
-        num_attention_heads=4, num_key_value_heads=4, vocab_size=128,
-        max_position_embeddings=VLLM_MAX_SEQ,
-    )).eval().half()
-    path = root / "tiny-llama"
-    model.save_pretrained(path)
-    return path
-
-
 def _vllm_case(model_dir: Path, parallel_slots: int) -> VllmProfileResult:
     """用 vLLM 真引擎跑一次生成，返回 PIMWorker 的调度记录。"""
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -749,18 +718,13 @@ def _vllm_case(model_dir: Path, parallel_slots: int) -> VllmProfileResult:
     from vllm import LLM, SamplingParams
 
     from backend.vllm_executor import PIMExecutor
+    from run_full_pipeline import vllm_llm_kwargs
 
-    llm = LLM(
-        model=str(model_dir), skip_tokenizer_init=True, dtype="float16",
-        max_model_len=VLLM_MAX_SEQ, max_num_seqs=len(VLLM_PROMPTS),
-        # 让一步内放下所有并发请求的整段 prompt；关掉分块预填充，
-        # 否则预算会超过 prefill 编译包络，且请求不会在同一步里一起预填充。
-        # 关掉分块后 vLLM 要求预算不小于 max_model_len。
-        max_num_batched_tokens=VLLM_MAX_SEQ,
-        enable_chunked_prefill=False,
-        enable_prefix_caching=False, gpu_memory_utilization=0.2,
-        distributed_executor_backend=PIMExecutor,
-    )
+    # 关掉分块预填充，让一步内放下所有并发请求的整段 prompt。
+    llm = LLM(**vllm_llm_kwargs(
+        model_dir, VLLM_MAX_SEQ, PIMExecutor,
+        max_num_seqs=len(VLLM_PROMPTS), enable_chunked_prefill=False,
+    ))
     # 单进程模式下引擎直接握着 PIMWorker：model_executor → wrapper → worker。
     worker = llm.llm_engine.model_executor.driver_worker.worker
     prof = profile_vllm(worker)
@@ -777,8 +741,10 @@ def _vllm_case(model_dir: Path, parallel_slots: int) -> VllmProfileResult:
 
 def demo_vllm() -> None:
     """比较 `PIM_PARALLEL_SLOTS` 对 vLLM 调度的影响。"""
+    from run_full_pipeline import tiny_llama_dir
+
     with tempfile.TemporaryDirectory() as tmp:
-        model_dir = _tiny_model_dir(Path(tmp))
+        model_dir = tiny_llama_dir(Path(tmp), vocab=128, max_seq=VLLM_MAX_SEQ)
         results: dict[int, VllmProfileResult] = {}
         for parallel_slots in VLLM_PARALLEL_SLOTS:
             print(f"\n编译并运行 vLLM，PIM_PARALLEL_SLOTS={parallel_slots} ...")

@@ -81,13 +81,6 @@ def pack_fp16_in_high_half(value: float) -> bytes:
     return struct.pack("<HH", 0, bits)
 
 
-def unpack_fp16_from_high_half(raw: bytes) -> float:
-    """`pack_fp16_in_high_half` 的逆操作，用于回读校验。"""
-    if len(raw) != 4:
-        raise ValueError(f"要 4 字节，给了 {len(raw)}")
-    return float(struct.unpack("<e", raw[2:])[0])
-
-
 @dataclass
 class DynamicScalingPhases:
     """DynamicScaling 一个节点的四相中间态。
