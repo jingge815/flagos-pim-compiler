@@ -50,7 +50,7 @@ def _kv_specs() -> dict[int, KVRegionSpec]:
     return {
         d: KVRegionSpec(
             dpu_id=d, layers=[0], kv_heads=[d], q_heads_by_kv={d: [d]},
-            max_seq=8, head_dim=4, dtype_bytes=4, kv_base=0, slot_tokens=4,
+            max_seq=8, head_dim=4, dtype_bytes=4, kv_base=0, kv_slot_tokens=4,
         )
         for d in (0, 1)
     }
@@ -337,11 +337,11 @@ def test_shared_redistribute_edge_merges_landing_lifetime() -> None:
     nodes = list(graph.nodes)
 
     dst_spec = PIMTensorSpec(
-        "dpu", Placement("Replicate", None), "transient", None,
+        "dpu", Placement("replicate", None), "transient",
         {0: TensorShardDetail(0, -1, 0, 8, (2, 4))}, None, dtype="float16")
     shared = RedistributeEdge(
         edge_id=7, src="src", dst="c1",
-        from_placement=Placement("Shard", 0), to_placement=Placement("Replicate", None),
+        from_placement=Placement("shard", 0), to_placement=Placement("replicate", None),
         src_spec=dst_spec, dst_spec=dst_spec, type="all_gather",
         src_loc={"device": "dpu", "dpus": [0]},
         dst_loc={"device": "dpu", "dpus": [0]},

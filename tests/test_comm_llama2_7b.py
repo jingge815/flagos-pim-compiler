@@ -14,11 +14,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from backend.dpu_sdk import dpu_alloc
 from comm.lowering import DmaEngine, all_gather, all_reduce, scatter
-from comm.plan import build_comm_plan, dma_sequence, format_comm_plan, plan_cost
+from comm.plan import build_comm_plan, dma_sequence, format_comm_plan
 from contracts.graph_meta import REDISTRIBUTE_META_KEY
 from genesim_bridge.paths import llama2_7b_model_dir
 from graph.partition import partition_graph
-from graph.spec_prop import llama_shard_config, propagate_specs
+from graph.spec_prop import propagate_specs
+from graph.strategy import llama_strategy
 from tests.test_partition import _FixedMaskLlama
 
 MODEL_DIR = llama2_7b_model_dir(required=False)
@@ -42,12 +43,14 @@ def llama2_comm_plan():
     causal_mask.masked_fill_(blocked, torch.finfo(causal_mask.dtype).min)
     gm = torch.export.export(_FixedMaskLlama(model), (input_ids, causal_mask), strict=True).module()
     partition_graph(gm)
-    shard_config = llama_shard_config(
+    shard_config = llama_strategy(
         NUM_DPUS,
+        num_stages=1,
         num_heads=cfg.num_attention_heads,
         num_kv_heads=cfg.num_key_value_heads,
         intermediate_size=cfg.intermediate_size,
         vocab_size=cfg.vocab_size,
+        num_layers=1,
     )
     edges = propagate_specs(gm, shard_config)
     entries = build_comm_plan(edges)
@@ -104,8 +107,7 @@ def test_all_reduce_entries_match_megatron_structure(llama2_comm_plan) -> None:
             ("push_from", NUM_DPUS),
             ("broadcast_to", NUM_DPUS),
         ]
-        cost = plan_cost(entry)
-        assert cost.transfers == 2 and cost.nbytes == 2 * NUM_DPUS * numel * 2
+        assert sum(seg.nbytes for seg in entry.segments) == 2 * NUM_DPUS * numel * 2
 
 
 def test_logits_all_gather_unfolds_per_row_segments(llama2_comm_plan) -> None:
@@ -144,7 +146,7 @@ def test_plan_report_and_total_cost(llama2_comm_plan) -> None:
     entries = list(entries.values())
     report = format_comm_plan(entries, max_segments=2)
     assert "all_reduce" in report and "all_gather" in report and "scatter" in report
-    total = sum(plan_cost(e).nbytes for e in entries)
+    total = sum(seg.nbytes for e in entries for seg in e.segments)
     print(f"\n通信计划表: {len(entries)} 条, 总搬运 {total / 2**20:.1f} MiB")
     print("\n".join(report.splitlines()[:6]))
     assert total > 0

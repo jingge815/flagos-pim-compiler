@@ -230,12 +230,12 @@ def lower_oplevel_to_pimir(mlir_text: str) -> str:
     genesim 量到的就不是算子编译器真正产出的 IR——成本看着正常，对的是另一份
     产物。pass 列表与 `driver._run_oplevel_triton_opt` 逐字相同。
     """
-    from opcompiler_bridge.driver import _options_hardware, _run_passes, _triton_opt
+    from opcompiler_bridge.driver import _options_hardware, _run_passes, triton_opt_path
 
     from opcompiler_bridge.pipeline import b_path_passes, with_budget
 
     return _run_passes(
-        _triton_opt(), with_budget(mlir_text, _options_hardware(mlir_text)),
+        triton_opt_path(), with_budget(mlir_text, _options_hardware(mlir_text)),
         b_path_passes(), "整算子级 pim mlir",
     )
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from math import prod
 
+from contracts.pim_tensor_spec import PARTIAL_REDUCES, PLACEMENT_KINDS
+
 
 @dataclass(frozen=True)
 class PIMHardwareConfig:
@@ -109,11 +111,10 @@ def flatten_shard_dim(shard_dim: int, rank: int) -> int:
     return 1 if shard_dim == rank - 1 else 0
 
 
-# Placement 的三档与 partial 的归约方式。名字与统一 IR 的 `Placement.kind`
-# （`contracts/pim_tensor_spec.py`）以及 FlagTree 的 `PlacementKind` /
-# `PartialReduce` 枚举逐字对应 —— 三处是一条契约，改名要一起改。
-PLACEMENT_KINDS = frozenset({"shard", "replicate", "partial"})
-PARTIAL_REDUCES = frozenset({"sum", "mean"})
+# Placement 的三档与 partial 的归约方式，真源在 `contracts/pim_tensor_spec.py`
+# （`Placement.kind`），这里 import 引用。FlagTree 侧没有同名枚举：pim pass 按
+# `#pim.placement` 属性的小写取值校验，改名要同步 `contracts/mlir_layout.py`
+# 的发射与 pass 预期。
 
 
 @dataclass(frozen=True)
@@ -226,7 +227,8 @@ class OpCompileRequest:
     mram_offset: int = 0
     align_bytes: int = 0
     # `paged_attn` 的槽几何：一个槽容纳的 token 数与元素数。只有这个算子用。
-    slot_tokens: int | None = None
+    # token 数与 CompiledModel.kv_slot_tokens 同概念同名。
+    kv_slot_tokens: int | None = None
     slot_elems: int | None = None
     # `paged_attn` 的缩放，1/sqrt(head_dim)，与主机参考同一个双精度值。
     scale: float | None = None

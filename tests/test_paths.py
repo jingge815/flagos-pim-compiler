@@ -108,16 +108,6 @@ def test_flagtree_nvidia_backend_rejects_ambiguous_python_dirs(monkeypatch, tmp_
         paths.flagtree_nvidia_backend()
 
 
-def test_optional_gml_ours_graph_defaults_to_unconfigured(monkeypatch, tmp_path) -> None:
-    _use_config(monkeypatch, tmp_path, {})
-    assert paths.gml_ours_graph(required=False) is None
-
-
-def test_gml_ours_graph_reads_paths_json(monkeypatch, tmp_path) -> None:
-    _use_config(monkeypatch, tmp_path, {"gml_ours_graph": "/customer/ours.gml"})
-    assert paths.gml_ours_graph() == Path("/customer/ours.gml")
-
-
 def test_checked_in_code_has_no_machine_absolute_paths() -> None:
     """测试和脚本里不得再写本机绝对路径，只允许出现在 paths.json。"""
     root = Path(__file__).resolve().parent.parent

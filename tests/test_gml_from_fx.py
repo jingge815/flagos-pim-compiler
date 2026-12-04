@@ -672,20 +672,20 @@ def test_seq_axis_rewrite_finds_the_axis_by_value_not_by_position() -> None:
     不是 `1x1024x4096`。
     """
     from contracts.compile_slots import DEFAULT_SLOTS as s
-    from gml_bridge.from_fx import _rewrite_seq_axis
+    from gml_bridge.from_fx import _decode_dims
 
     # 序列轴在不同下标上都要命中，换成 1 后补到四维。
-    assert _rewrite_seq_axis("1x32x16x128", 16, s) == "1x32x1x128"
-    assert _rewrite_seq_axis("1x16x4096", 16, s) == "1x1x1x4096"
-    assert _rewrite_seq_axis("1x16", 16, s) == "1x1x1x1"
+    assert _decode_dims("1x32x16x128", 16, s) == "1x32x1x128"
+    assert _decode_dims("1x16x4096", 16, s) == "1x1x1x4096"
+    assert _decode_dims("1x16", 16, s) == "1x1x1x1"
     # 换个 seq_len 导出也要命中（原来的字面量 16 在这里就失效了）。
-    assert _rewrite_seq_axis("1x32x128x128", 128, s) == "1x32x1x128"
-    assert _rewrite_seq_axis("1x128x4096", 128, s) == "1x1x1x4096"
+    assert _decode_dims("1x32x128x128", 128, s) == "1x32x1x128"
+    assert _decode_dims("1x128x4096", 128, s) == "1x1x1x4096"
     # 已经是槽位口径的 KV 全量（token 轴不是 16）不动，只补维。
-    assert _rewrite_seq_axis(f"1x32x{s.seq}x128", 16, s) == f"1x32x{s.seq}x128"
+    assert _decode_dims(f"1x32x{s.seq}x128", 16, s) == f"1x32x{s.seq}x128"
     # hidden / MLP 中间态补到四维。
-    assert _rewrite_seq_axis("1x4096", 16, s) == "1x1x1x4096"
-    assert _rewrite_seq_axis("1x11008", 16, s) == "1x1x1x11008"
+    assert _decode_dims("1x4096", 16, s) == "1x1x1x4096"
+    assert _decode_dims("1x11008", 16, s) == "1x1x1x11008"
 
 
 def test_shapeless_edge_and_non_numeric_dims_both_raise() -> None:

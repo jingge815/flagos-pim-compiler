@@ -215,7 +215,7 @@ def test_silu_numpy_mirror_uses_the_closed_form() -> None:
     """SiLU 的 numpy 镜像走闭式，与编译内核同一条公式。
 
     31 段弦线表在 32 层里累积后，整网 logits 与 torch 对不上，所以镜像
-    与编译内核都改成闭式。288 B 表仍由 synth_silu 合成并写入 GML 产物。
+    与编译内核都改成闭式；GML 产物的 288 B 表由 pwla 曲线统一合成。
     """
     import numpy as np
 

@@ -36,6 +36,7 @@ def _bind_payload(payload: dict, act_base_by_dpu: dict[int, int],
     return bound
 
 
+# 生产不调用；平移语义等价锚点，materialize 的对拍基准。
 def bind_plan(
     plan: ExecutionPlan,
     *,

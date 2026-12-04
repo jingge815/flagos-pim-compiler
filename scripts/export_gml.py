@@ -426,7 +426,7 @@ def main() -> int:
         model, args.seq_len, position_ids, dtype=torch.float32)
 
     # 融合与序列化拆开跑，中间插算子编译器：GML 的 `*_phase_N` 字段套数由它
-    # 决定，而它又要吃融合后的图。**不能调两次 export_graph**——那不幂等
+    # 决定，而它又要吃融合后的图。**融合不能跑两次**——那不幂等
     # （实测第二次会变成 206 节点而非 200）。
     fusion = fuse_for_gml(graph)
 

@@ -36,7 +36,7 @@ def _spec(kv_base: int = 1024, pool_slots: int | None = None) -> KVRegionSpec:
         head_dim=HEAD_DIM,
         dtype_bytes=DTYPE_BYTES,
         kv_base=kv_base,
-        slot_tokens=SLOT_TOKENS,
+        kv_slot_tokens=SLOT_TOKENS,
     )
     return build_kv_layout(spec, ALIGN, pool_slots=pool_slots)
 
@@ -44,7 +44,7 @@ def _spec(kv_base: int = 1024, pool_slots: int | None = None) -> KVRegionSpec:
 def test_slot_geometry_exact() -> None:
     """槽、块表缓冲和槽池的几何按公式精确计算。"""
     spec = _spec(kv_base=1024, pool_slots=6)
-    assert spec.slot_tokens == 2
+    assert spec.kv_slot_tokens == 2
     assert spec.slot_bytes == 2 * 1 * 1 * 64 == 128
     assert spec.blocks_per_request == 3
     assert spec.pool_slots == 6
@@ -122,7 +122,7 @@ def test_pool_sized_for_one_request_exhausts_on_second_long_request() -> None:
     pool = KVSlotPool(spec.pool_slots)
     first = KVBlockTable(pool)
     first.ensure(spec.blocks_per_request)
-    assert first.slots == [0, 1, 2]
+    assert first.block_ids == [0, 1, 2]
 
     second = KVBlockTable(pool)
     with pytest.raises(RuntimeError, match="耗尽"):
@@ -134,13 +134,13 @@ def test_short_prompt_allocates_only_needed_blocks() -> None:
     pool = KVSlotPool(4)
     blocks = KVBlockTable(pool)
     blocks.ensure(-(-3 // SLOT_TOKENS))
-    assert blocks.slots == [0, 1]
+    assert blocks.block_ids == [0, 1]
     blocks.ensure(2)  # 已经够用，不重复申请
-    assert blocks.slots == [0, 1]
+    assert blocks.block_ids == [0, 1]
 
     other = KVBlockTable(pool)
     other.ensure(2)  # 池里还剩 2 个槽，第二个请求能申请到
-    assert other.slots == [2, 3]
+    assert other.block_ids == [2, 3]
 
 
 def test_pool_exhaustion_and_reset_reuse() -> None:
@@ -154,14 +154,14 @@ def test_pool_exhaustion_and_reset_reuse() -> None:
 
     first.release()
     second.ensure(1)
-    assert second.slots == [0]
+    assert second.block_ids == [0]
 
     slot = RequestSlot(request_id="r", request_slot=0, blocks=KVBlockTable(KVSlotPool(2)))
     slot.blocks.ensure(2)
     slot.reset([1, 2, 3])
-    assert slot.blocks.slots == []
+    assert slot.blocks.block_ids == []
     slot.blocks.ensure(1)  # reset 归还的槽能再次申请
-    assert slot.blocks.slots
+    assert slot.blocks.block_ids
 
 
 def test_rewriting_block_table_switches_target_request() -> None:
@@ -173,18 +173,18 @@ def test_rewriting_block_table_switches_target_request() -> None:
     first.ensure(1)
     second = KVBlockTable(pool)
     second.ensure(1)
-    assert set(first.slots).isdisjoint(second.slots)
+    assert set(first.block_ids).isdisjoint(second.block_ids)
 
-    write_row(hal, spec, first.slots[0], layer=0, head=0, which="k",
+    write_row(hal, spec, first.block_ids[0], layer=0, head=0, which="k",
               row_index=0, row=np.full(HEAD_DIM, 7.0))
-    write_row(hal, spec, second.slots[0], layer=0, head=0, which="k",
+    write_row(hal, spec, second.block_ids[0], layer=0, head=0, which="k",
               row_index=0, row=np.full(HEAD_DIM, 3.0))
 
-    write_block_table(spec, hal, first.slots)
+    write_block_table(spec, hal, first.block_ids)
     assert np.array_equal(read_rows(hal, spec, 0, 0, "k", 1)[0],
                           np.full(HEAD_DIM, 7.0))
 
-    write_block_table(spec, hal, second.slots)
+    write_block_table(spec, hal, second.block_ids)
     assert np.array_equal(read_rows(hal, spec, 0, 0, "k", 1)[0],
                           np.full(HEAD_DIM, 3.0))
 

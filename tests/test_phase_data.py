@@ -25,7 +25,6 @@ from gml_bridge.phase_data import (
     dynamic_scaling,
     pack_fp16_in_high_half,
     softmax,
-    unpack_fp16_from_high_half,
 )
 from genesim_bridge.paths import gml_llama2_reference_dir
 
@@ -291,7 +290,8 @@ def test_reference_phase0_low_half_is_zero(node_id: int) -> None:
     assert raw[:2] == b"\x00\x00"
 
     source = _read(f"input_buffer_phase_0_{node_id}.bin", np.float16)
-    assert unpack_fp16_from_high_half(raw) == pytest.approx(-float(source.max()))
+    high_half = float(struct.unpack("<e", raw[2:])[0])
+    assert high_half == pytest.approx(-float(source.max()))
 
 
 def test_the_two_reduction_phases_use_different_encodings() -> None:
@@ -302,7 +302,7 @@ def test_the_two_reduction_phases_use_different_encodings() -> None:
     """
     reference = _raw("output_buffer_phase_0_18.bin")
     # 数值从参考里取，不写死：参考换一版，两边的数都跟着换，判据不变。
-    value = unpack_fp16_from_high_half(reference)
+    value = float(struct.unpack("<e", reference[2:])[0])
     high_half = pack_fp16_in_high_half(value)
     true_fp32 = struct.pack("<f", np.float32(value))
 

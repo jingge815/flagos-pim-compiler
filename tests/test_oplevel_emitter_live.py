@@ -63,14 +63,15 @@ def graphs():
     次加载导出：整图那份带 lm_head，decode block 那份把它裁掉后再导一遍，
     GML 留着给边形状那条测试（它要真实 7B 图，合成小图不改写槽位）。
     """
-    from gml_bridge.export import export_graph
+    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
+    from gml_bridge.export import fuse_for_gml, serialize_gml
     from runtime.compile import export_annotated_graph
     from scripts.export_gml import _load_model
 
     model = _load_model(1)
     position_ids = torch.arange(SEQ_LEN, dtype=torch.long).unsqueeze(0)
     gm = export_annotated_graph(model, SEQ_LEN, position_ids, dtype=torch.float32)
-    export_graph(gm)
+    fuse_for_gml(gm)
 
     report = emit_oplevel_mlir(gm)
 
@@ -94,7 +95,8 @@ def graphs():
     model.lm_head = torch.nn.Identity()
     block_gm = export_annotated_graph(model, SEQ_LEN, position_ids,
                                       dtype=torch.float32)
-    block_artifact = export_graph(block_gm)
+    block_artifact = serialize_gml(block_gm, fuse_for_gml(block_gm),
+                                   hardware=DEFAULT_HARDWARE_CONFIG)
     return (report, parse_phase_plans(proc.stdout), emit_oplevel_mlir(block_gm),
             block_artifact)
 
@@ -122,17 +124,17 @@ def test_operator_counts_match_real_graph(expanded) -> None:
     线性 DQ：q/k/v 共用、gate/up 共用，再加 o/down/lm_head 与 Q 路，共 6 条非逐头。
     """
     report, _ = expanded
-    assert len(report.by_kind("softmax")) == NUM_HEADS
-    assert len(report.by_kind("rope")) == 2
+    assert len(report.by_category("softmax")) == NUM_HEADS
+    assert len(report.by_category("rope")) == 2
     # 38 = 32 个逐头 score DQ + 6 条非逐头
-    assert len(report.by_kind("dq")) == 38
+    assert len(report.by_category("dq")) == 38
 
 
 def test_every_op_expands_to_expected_phase_count(expanded) -> None:
     """DQ 4 相、Softmax 5 相、RoPE 3 相，逐个核对，不允许有例外。"""
     report, plans = expanded
     mismatches = [
-        (op.func, op.kind, plans[op.func].count if op.func in plans else None,
+        (op.func, op.category, plans[op.func].count if op.func in plans else None,
          op.expected_phases)
         for op in report.ops
         if op.func not in plans or plans[op.func].count != op.expected_phases
@@ -143,11 +145,11 @@ def test_every_op_expands_to_expected_phase_count(expanded) -> None:
 def test_reduction_phases_land_on_the_right_unit(expanded) -> None:
     """Softmax 求 max 走 VPU；DQ 相 0 是分组归约，走池化单元。"""
     report, plans = expanded
-    for op in report.by_kind("softmax"):
-        assert plans[op.func].units() == [
+    for op in report.by_category("softmax"):
+        assert [p.unit for p in plans[op.func].phases] == [
             "vpu", "activation", "vpu", "activation", "combiner"]
-    for op in report.by_kind("dq"):
-        assert plans[op.func].units()[0] == "pooling"
+    for op in report.by_category("dq"):
+        assert plans[op.func].phases[0].unit == "pooling"
 
 
 def test_dq_group_widths_follow_tensors(expanded) -> None:
@@ -158,14 +160,14 @@ def test_dq_group_widths_follow_tensors(expanded) -> None:
     每组一个 fp16 统计量，所以 phase0 的字节数 = 组数 × 2。
     """
     report, plans = expanded
-    group_bytes = {plans[op.func].phases[0].bytes for op in report.by_kind("dq")}
+    group_bytes = {plans[op.func].phases[0].bytes for op in report.by_category("dq")}
     assert group_bytes == {512 * 2, 1376 * 2, SEQ_LEN * 2}
 
 
 def test_rope_phases_are_force_consecutive(expanded) -> None:
     """RoPE 三连必须连续执行，中间结果不落 DDR。"""
     report, plans = expanded
-    for op in report.by_kind("rope"):
+    for op in report.by_category("rope"):
         plan = plans[op.func]
         assert all(phase.force_consecutive for phase in plan.phases)
         assert [p.rotate_half for p in plan.phases] == [False, True, False]
@@ -177,11 +179,11 @@ def test_softmax_uses_absmax_free_reduction(expanded) -> None:
     混了会让 softmax 的数值稳定化用错归约。
     """
     report, plans = expanded
-    for op in report.by_kind("softmax"):
-        assert plans[op.func].kinds() == [
+    for op in report.by_category("softmax"):
+        assert [p.phase_kind for p in plans[op.func].phases] == [
             "max", "exp", "add", "reciprocal", "mul"]
-    for op in report.by_kind("dq"):
-        assert plans[op.func].phases[0].kind == "absmax"
+    for op in report.by_category("dq"):
+        assert plans[op.func].phases[0].phase_kind == "absmax"
 
 
 def _func_costs(text: str) -> dict[str, float]:
@@ -209,25 +211,23 @@ def _func_costs(text: str) -> dict[str, float]:
 def test_decode_block_mnemonic_counts_and_costs(graphs) -> None:
     """方案 7.3 的断言：decode 单层图上 Softmax 32、DQ 36、RoPE 2，且都有成本。
 
-    数的是 `ir_cost` 看到的那份文本。`pim.dynamic_quant` 在文本里有 37 条，因为
-    K 路 RoPE 的锚点同时要发 RoPE 与 DQ（`add_1__rope` 配 `add_1__dq`），最后那条
-    是挂在 RoPE 上的尾段量化——方案 1.2.4 正文写作「37（36 DQ + 1 RoPE-DQ）」，
+    数的是图块自己的算子清单。DQ 一共 37 个，因为 K 路 RoPE 的锚点同时要发
+    RoPE 与 DQ（`add_1__rope` 配 `add_1__dq`），最后那条是挂在 RoPE 上的
+    尾段量化——方案 1.2.4 正文写作「37（36 DQ + 1 RoPE-DQ）」，
     7.3 表里的 36 是不含它的独立 DQ 锚点数。
 
     每一项 flops 都必须非零：成本为 0 的算子不会报错，只会让仿真少算一段。
     """
     from genesim_bridge.flagtree_driver import lower_oplevel_to_pimir
-    from genesim_bridge.ir_cost import count_mnemonics
 
     _, _, block, _ = graphs
-    counts = count_mnemonics(block.text)
-    assert int(counts["pim.softmax"]) == NUM_HEADS
-    assert int(counts["pim.rope"]) == 2
+    assert len(block.by_category("softmax")) == NUM_HEADS
+    assert len(block.by_category("rope")) == 2
 
     # 37 条量化里只有 K 路 RoPE 的那条是尾段 DQ，其余 36 条才是独立 DQ 锚点。
-    rope_names = {op.fx_name for op in block.by_kind("rope")}
-    forward_dq = [op for op in block.by_kind("dq") if op.fx_name not in rope_names]
-    assert int(counts["pim.dynamic_quant"]) == 37
+    rope_names = {op.fx_name for op in block.by_category("rope")}
+    forward_dq = [op for op in block.by_category("dq") if op.fx_name not in rope_names]
+    assert len(block.by_category("dq")) == 37
     assert len(forward_dq) == 36
 
     costs = _func_costs(lower_oplevel_to_pimir(block.text))

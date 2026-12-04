@@ -17,7 +17,7 @@ import numpy as np
 
 from contracts import gml_names as names
 from contracts.pwla import pwla_table
-from contracts.gml_quant import INT8_MAX, INT8_MIN, lut_identity
+from contracts.gml_quant import INT8_MAX, INT8_MIN
 from gml_bridge.phase_data import (
     DQ_PHASE0_BIAS,
     DQ_PHASE1_SCALE,
@@ -179,6 +179,9 @@ def write_activation_scale(
 ) -> None:
     """写一条边上的激活 scale。
 
+    scale 与厂商字段 sf 是同一量的两种叫法，落盘文件名 `input_sf_*.bin`
+    是厂商契约不改；本仓一律叫 scale。
+
     按**消费者**编号：缓冲区代表边，编号取读它的那个节点。
 
     `scale` 可以是标量也可以是 per-group 数组——实测 DQ 节点的
@@ -188,17 +191,6 @@ def write_activation_scale(
     """
     values = np.atleast_1d(np.asarray(scale, dtype=dtype))
     files._write(names.scale(consumer_id, slot), values)
-
-
-def write_activation_zero_point(
-    files: WrittenFiles, consumer_id: int, zero_point: int = 0,
-    slot: int | None = None,
-) -> None:
-    """写零点。实物里恒为 0（对称量化），但字段必须在。"""
-    files._write(
-        names.zero_point(consumer_id, slot),
-        np.array([zero_point], dtype=np.int32),
-    )
 
 
 def write_data_buffer(
@@ -248,15 +240,6 @@ def calibration_buffer(
 def _lut(kind: str) -> np.ndarray:
     """PWLA 拟合出的 288 字节查找表（`contracts.pwla`，与厂商拟合流程一致）。"""
     return np.frombuffer(pwla_table(kind), dtype=np.uint8)
-
-
-def write_identity_lut(files: WrittenFiles, node_id: int) -> None:
-    """写一张恒等 LUT。
-
-    在采样规则确认之前只能发恒等表——它是实物里的合法值（37 个），
-    而且我们生成的与实物字节完全一致（见 26.4）。
-    """
-    files._write(names.activation_lut(node_id), lut_identity())
 
 
 def write_scaling(

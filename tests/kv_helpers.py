@@ -27,10 +27,10 @@ def read_rows(hal, spec: KVRegionSpec, layer: int, head: int,
         (spec.blocks_per_request,), np.int32)
     parts = []
     for block in range(len(block_table)):
-        start = block * spec.slot_tokens
+        start = block * spec.kv_slot_tokens
         if start >= n_tokens:
             break
-        rows = min(spec.slot_tokens, n_tokens - start)
+        rows = min(spec.kv_slot_tokens, n_tokens - start)
         slot = int(block_table[block])
         if slot < 0:
             raise RuntimeError(f"dpu{spec.dpu_id} 块表项 block={block} 未分配")

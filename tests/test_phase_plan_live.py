@@ -101,9 +101,11 @@ def test_live_dq_expands_to_four_phases() -> None:
     plan = parse_phase_plans(_expand(_DQ_INPUT))["dq"]
     assert plan.count == PHASE_COUNTS["DynamicScaling"] == 4
     # 相 1 是恒等表（÷256 在 FPSU 定标里），不是 relu。
-    assert plan.kinds() == ["absmax", "identity", "reciprocal", None]
+    assert [p.phase_kind for p in plan.phases] == [
+        "absmax", "identity", "reciprocal", None]
     # 分组归约在池化单元，两次查表在激活块，浮点转定点在 kantor 块。
-    assert plan.units() == ["pooling", "activation", "activation", "kantor"]
+    assert [p.unit for p in plan.phases] == [
+        "pooling", "activation", "activation", "kantor"]
     # 相 0 现在是池化单元的分组归约，不再用 reduce_axis 冒充分组。
     assert plan.phases[0].op == "pim.global_pool"
 
@@ -111,7 +113,8 @@ def test_live_dq_expands_to_four_phases() -> None:
 def test_live_softmax_expands_to_five_phases() -> None:
     plan = parse_phase_plans(_expand(_SOFTMAX_INPUT))["sm"]
     assert plan.count == PHASE_COUNTS["Softmax"] == 5
-    assert plan.kinds() == ["max", "exp", "add", "reciprocal", "mul"]
+    assert [p.phase_kind for p in plan.phases] == [
+        "max", "exp", "add", "reciprocal", "mul"]
 
 
 def test_live_dq_group_width_follows_tensor() -> None:

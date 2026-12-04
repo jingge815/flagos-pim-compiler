@@ -201,7 +201,7 @@ HAL 的四条语义决定了蓝图长什么样：
 | 助记符算子的 numpy 镜像 | `runtime/kernels_pim.py` |
 | HAL 语义（泳道、事件、冲突检测） | `backend/hal_numpy.py` |
 | 算子编译器调用与缓存 | `opcompiler_bridge/driver.py::compile_op` |
-| GML 导出总入口 | `gml_bridge/export.py::export_graph` / `export_llama2` |
+| GML 导出总入口 | `scripts/export_gml.py`（装配 `gml_bridge/export.py::fuse_for_gml` + `serialize_gml`） |
 | GML 六个 pass 的顺序与理由 | `gml_bridge/export.py::fuse_for_gml` |
 | GML 相位与运行时文件 | `gml_bridge/runtime_files.py` |
 | GeneSim 成本抽取 | `genesim_bridge/ir_cost.py::analyze_ir` |
@@ -241,9 +241,7 @@ vim paths.json          # 如需保留入库模板，先 cp paths.json paths.loc
   "llama2_7b_model_dir": "/path/to/Llama-2-7b-hf",
   "flagtree_prefix": "/path/to/flagTree",
   "genesim_root": "/path/to/genesim",
-  "gml_reference_dir": "/path/to/gml-reference",
-  "gml_llama2_reference_dir": "/path/to/gml-reference/llama2_w4a8_decode_block_0/parser_output",
-  "gml_ours_graph": "/path/to/our-decode-block/relay2gml_graph.gml"
+  "gml_llama2_reference_dir": "/path/to/gml-reference/llama2_w4a8_decode_block_0/parser_output"
 }
 ```
 
@@ -258,21 +256,19 @@ python -m pytest tests/ -x -q
 单元测试仍可运行。`flagtree_prefix` 供算子编译器与 Triton 环境使用，`genesim_root`
 供 GeneSim 产物读写使用。
 
-后两个 `gml_*` 是 **GML 参考产物**（GML 结构参考与 llama2 W4A8 decode block 的
-parser 输出），它不在四个安装脚本的产物里，需要单独放置。它们影响两类结构校验：
+`gml_llama2_reference_dir` 是 **GML 参考产物**（llama2 W4A8 decode block 的
+parser 输出），它不在四个安装脚本的产物里，需要单独放置。它影响两类结构校验：
 
 | 未配置时的现象 | 影响的检查 |
 | --- | --- |
 | `RuntimeError: 未配置站点路径 gml_llama2_reference_dir` | `tests/test_gml_hw_table.py`、`tests/test_runtime_files_phases.py` 等一组结构校验 |
-| 打印「无参考产物，跳过」或「无参考目录，跳过」，校验静默通过 | `scripts/export_gml.py` 的 dtype 与运行时文件参考结构检查 |
+| 打印「无参考产物，跳过」，校验静默通过 | `scripts/export_gml.py` 的 dtype 与运行时文件参考结构检查 |
 
-也就是说，**不配这两个键，测试会报错，而导出脚本会悄悄少做两项校验**——后者更隐蔽，
-建议一并配好。
-
-`gml_ours_graph` 是本机一次 decode-block 导出，给逐节点对拍用；不配则相关测试跳过。
+也就是说，**不配这个键，测试会报错，而导出脚本会悄悄少做校验**——后者更隐蔽，
+建议配好。
 
 需要临时覆盖时，可设置同名环境变量：`PYTORCH_ENV_SCRIPT`、
-`LLAMA2_7B_MODEL_DIR`、`FLAGTREE_PREFIX`、`GENESIM_ROOT`、`GML_OURS_GRAPH`。
+`LLAMA2_7B_MODEL_DIR`、`FLAGTREE_PREFIX`、`GENESIM_ROOT`、`GML_LLAMA2_REFERENCE_DIR`。
 优先级为环境变量 > `paths.local.json`（可选） > `paths.json`。PIM 硬件参数（如 `FLAGTREE_PIM_NUM_DPUS`）
 也沿用该优先级。
 查看当前生效路径与参数：

@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from profile_execution import profile_vllm  # noqa: E402
+from run_full_pipeline import tiny_llama_dir, vllm_llm_kwargs  # noqa: E402
 
 # 微型 Llama 的词表与上下文要能装下合成请求流。
 VOCAB = 256
@@ -67,25 +68,6 @@ def _genesim_trace(path: Path) -> list[dict]:
     if not prompts:
         raise ValueError(f"trace {path} 里没有可用请求")
     return prompts
-
-
-def _model_dir(root: Path, max_seq: int, hidden: int = 64,
-               layers: int = 4) -> Path:
-    """存一个微型 Llama；上下文按请求流需要取，宽/层数可放大到 4L 趋势档。"""
-    import torch
-    from transformers import LlamaConfig, LlamaForCausalLM
-
-    torch.manual_seed(0)
-    heads = max(4, hidden // 16)
-    model = LlamaForCausalLM(LlamaConfig(
-        hidden_size=hidden, intermediate_size=hidden * 2,
-        num_hidden_layers=layers, num_attention_heads=heads,
-        num_key_value_heads=heads, vocab_size=VOCAB,
-        max_position_embeddings=max_seq,
-    )).eval().half()
-    path = root / "tiny-llama"
-    model.save_pretrained(path)
-    return path
 
 
 def _token_steps(steps, req_id: str) -> tuple[list[int], list[int]]:
@@ -155,19 +137,11 @@ def _run_arm(model_dir: Path, prompts: list[dict], arm: dict,
 
         from backend.vllm_executor import PIMExecutor
 
-        llm_kwargs = {
-            "model": str(model_dir), "skip_tokenizer_init": True,
-            "dtype": "float16", "max_model_len": max_seq,
-            # 预算默认等于模型上下文：分块 prefill 预算不得超过 prefill 编译包络。
-            "max_num_batched_tokens": max_seq,
-            # 默认关前缀缓存：开着时完成请求的块成为可驱逐缓存，分配永不
-            # 失败、抢占永不触发，水位/抢占实验失去控制变量（臂可覆盖）。
-            "enable_prefix_caching": False,
-            "gpu_memory_utilization": 0.2,
-            # 抢占计数走 vllm:get_metrics，需要统计开关。
-            "disable_log_stats": False,
-            "distributed_executor_backend": PIMExecutor,
-        }
+        # 默认关前缀缓存：开着时完成请求的块成为可驱逐缓存，分配永不
+        # 失败、抢占永不触发，水位/抢占实验失去控制变量（臂可覆盖）。
+        # 抢占计数走 vllm:get_metrics，需要统计开关。
+        llm_kwargs = vllm_llm_kwargs(model_dir, max_seq, PIMExecutor,
+                                     disable_log_stats=False)
         llm_kwargs.update(arm.get("llm", {}))
         llm = LLM(**llm_kwargs)
         # 预热：把首次编译挡在指标外，与 bench_vllm_scheduling 同法。
@@ -245,8 +219,8 @@ def main() -> int:
 
     results = []
     with tempfile.TemporaryDirectory() as tmp:
-        model_dir = _model_dir(Path(tmp), max_seq, hidden=args.hidden,
-                               layers=args.layers)
+        model_dir = tiny_llama_dir(Path(tmp), max_seq=max_seq,
+                                   hidden=args.hidden, layers=args.layers)
         # 先用默认配置空跑一遍，把算子编译的磁盘缓存焐热——否则首臂要为
         # 所有臂付冷缓存，墙钟失去同批可比性。
         print("预热编译缓存 ...", flush=True)

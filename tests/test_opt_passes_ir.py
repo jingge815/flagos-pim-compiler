@@ -14,11 +14,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from opcompiler_bridge.driver import _run_passes, _triton_opt
+from opcompiler_bridge.driver import _run_passes, triton_opt_path
 
 
 def _has_pim_passes() -> bool:
-    binary = _triton_opt()
+    binary = triton_opt_path()
     if not binary.is_file():
         return False
     import subprocess
@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _opt(text: str, *passes: str) -> str:
-    return _run_passes(_triton_opt(), text, list(passes), "优化")
+    return _run_passes(triton_opt_path(), text, list(passes), "优化")
 
 
 # ---------------------------------------------------------------- A 路

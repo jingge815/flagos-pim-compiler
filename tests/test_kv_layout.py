@@ -17,7 +17,6 @@ from memory.kv_layout import (
     KVRegionSpec,
     align_up,
     build_kv_layout,
-    decode_mask,
     format_kv_layout,
     kv_bytes,
     kv_specs_from_placement,
@@ -45,7 +44,7 @@ def _spec(dpu_id: int, kv_base: int = 0, kv_heads=(0, 1), layers=(0, 1)) -> KVRe
         head_dim=HEAD_DIM,
         dtype_bytes=DTYPE_BYTES,
         kv_base=kv_base,
-        slot_tokens=SLOT_TOKENS,
+        kv_slot_tokens=SLOT_TOKENS,
     )
 
 
@@ -71,9 +70,8 @@ def _k_proj_spec(num_dpus: int, num_kv_heads: int, head_dim: int, hidden: int) -
     width = rows // num_dpus
     return PIMTensorSpec(
         device="dpu",
-        placement=Placement("Shard", 0),
+        placement=Placement("shard", 0),
         residency="pinned",
-        pinned_dpu_id=None,
         shard_map={
             d: TensorShardDetail(d, 0, d * width, (d + 1) * width, (width, hidden))
             for d in range(num_dpus)
@@ -98,14 +96,14 @@ def test_kv_bytes_lower_bound() -> None:
     # Llama-2-7B 单 DPU 的 KV 字节数。
     llama = KVRegionSpec(0, list(range(32)), [0, 1, 2, 3], {h: [h] for h in range(4)},
                          max_seq=256, head_dim=128, dtype_bytes=2, kv_base=0,
-                         slot_tokens=16)
+                         kv_slot_tokens=16)
     assert kv_bytes(llama) == 2 * 32 * 256 * 4 * 128 * 2 == 16 * 2**20
 
 
 def test_build_kv_layout_offsets_exact() -> None:
     """槽 0 内的绝对地址和块表/槽池几何。"""
     spec = build_kv_layout(_spec(0, kv_base=1024), align=64)
-    assert spec.slot_tokens == SLOT_TOKENS
+    assert spec.kv_slot_tokens == SLOT_TOKENS
     assert spec.slot_bytes == SLOT_BYTES == 1024
     assert spec.blocks_per_request == BLOCKS == 4
     assert spec.pool_slots == 4
@@ -158,13 +156,13 @@ def test_kv_specs_from_placement_mha() -> None:
     spec = _k_proj_spec(num_dpus=4, num_kv_heads=32, head_dim=128, hidden=4096)
     specs = kv_specs_from_placement(spec, layers=list(range(32)), num_kv_heads=32, num_q_heads=32,
                                     head_dim=128, max_seq=256, dtype_bytes=2, kv_base=0,
-                                    slot_tokens=8)
+                                    kv_slot_tokens=8)
     assert set(specs) == {0, 1, 2, 3}
     for d in range(4):
         assert specs[d].kv_heads == list(range(8 * d, 8 * d + 8))
         assert specs[d].q_heads_by_kv == {h: [h] for h in specs[d].kv_heads}
         assert specs[d].layers == list(range(32))
-        assert specs[d].slot_tokens == 8
+        assert specs[d].kv_slot_tokens == 8
 
 
 def test_kv_specs_from_placement_gqa() -> None:
@@ -180,7 +178,7 @@ def test_kv_specs_from_placement_gqa() -> None:
         kv_specs_from_placement(bad, layers=list(range(2)), num_kv_heads=8, num_q_heads=32,
                                 head_dim=128, max_seq=16, dtype_bytes=2, kv_base=0)
     with pytest.raises(ValueError):  # 非列切不满足"KV 按 head 切"
-        rep = PIMTensorSpec("dpu", Placement("Replicate"), "pinned", None, {}, None)
+        rep = PIMTensorSpec("dpu", Placement("replicate"), "pinned", {}, None)
         kv_specs_from_placement(rep, layers=list(range(2)), num_kv_heads=8, num_q_heads=32,
                                 head_dim=128, max_seq=16, dtype_bytes=2, kv_base=0)
 
@@ -216,7 +214,7 @@ def test_write_block_table_pads_and_validates() -> None:
 
 def test_format_kv_layout_printable() -> None:
     text = format_kv_layout(_specs())
-    assert "dpu0" in text and "slot_tokens=4" in text and "pool_slots=4" in text
+    assert "dpu0" in text and "kv_slot_tokens=4" in text and "pool_slots=4" in text
     assert "block_table_bytes=64" in text and "max_full_len_requests=1" in text
     assert "kv_heads=[0..1]" in text
 
@@ -234,17 +232,11 @@ def test_masks() -> None:
         [0, 0, 0, -np.inf, -np.inf],
     ], dtype=np.float32)
     assert np.array_equal(prefill_mask(3, 5), expected)
-    assert np.array_equal(decode_mask(2, 5),
-                          np.array([0, 0, 0, -np.inf, -np.inf], dtype=np.float32))
     assert prefill_mask(3, 5).dtype == np.float32
     with pytest.raises(ValueError, match="prompt_len"):
         prefill_mask(6, 5)
     with pytest.raises(ValueError, match="prompt_len"):
         prefill_mask(1.5, 5)
-    with pytest.raises(ValueError, match="valid_len"):
-        decode_mask(5, 5)
-    with pytest.raises(ValueError, match="valid_len"):
-        decode_mask(1.5, 5)
 
 
 # 按页表 gather 的注意力数值验证。
@@ -285,7 +277,7 @@ def test_attention_decode_matches_torch() -> None:
     for valid_len in range(5, 8):
         _write_step(hal, specs, rng, layer, valid_len, kv_ref)
         q_by_head = {h: rng.standard_normal(HEAD_DIM).astype(np.float32) for h in range(4)}
-        mask = decode_mask(valid_len, valid_len + 1)
+        mask = np.zeros(valid_len + 1, dtype=np.float32)
         scale = 1.0 / np.sqrt(HEAD_DIM)
         for dpu_id, spec in specs.items():
             for head in spec.kv_heads:

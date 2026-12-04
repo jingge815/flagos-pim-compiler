@@ -185,8 +185,8 @@ def test_block_table_windows_are_independent(parallel_setup) -> None:
     _, compiled, hardware = parallel_setup
     backend = _backend_with_weights(compiled, hardware)
     for spec in compiled.kv_specs.values():
-        write_block_table(spec, backend, [0], slot_index=0)
-        write_block_table(spec, backend, [1], slot_index=1)
+        write_block_table(spec, backend, [0], window_index=0)
+        write_block_table(spec, backend, [1], window_index=1)
         window0 = backend.read_local(
             spec.dpu_id, spec.block_table_base, (spec.blocks_per_request,), np.int32)
         window1 = backend.read_local(

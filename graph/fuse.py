@@ -101,6 +101,7 @@ def fuse_graph(gm: GraphModule) -> int:
     return fused
 
 
+# 测试对拍入口，生产不调用。
 def format_fusions(gm: GraphModule) -> str:
     """列出图里的融合结果，供人工核对。"""
     lines = []

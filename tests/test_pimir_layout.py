@@ -229,30 +229,30 @@ def test_plan_records_the_placement_decision_in_the_payload() -> None:
 
     def two_dpus(placement, shard_dim, reduce_type=None):
         return PIMTensorSpec(
-            "dpu", placement, "transient", None,
+            "dpu", placement, "transient",
             {0: TensorShardDetail(0, shard_dim, 0, 2048, (2048, 4096)),
              1: TensorShardDetail(1, shard_dim, 2048, 4096, (2048, 4096))},
             reduce_type)
 
-    sharded = two_dpus(Placement("Shard", 0), 0)
+    sharded = two_dpus(Placement("shard", 0), 0)
     assert _shard_decision_of(sharded, sharded.shard_map[0]) == \
         [0, 2, "shard", None]
 
     # 复制：每台持有完整形状，没有被切开的轴，但**要下发** —— 这是与单 DPU
     # 的区别所在。
-    repl = two_dpus(Placement("Replicate"), -1)
+    repl = two_dpus(Placement("replicate"), -1)
     assert _shard_decision_of(repl, repl.shard_map[0]) == \
         [-1, 2, "replicate", None]
 
     # 局部和：归约方式是它的全部内容，必须带出来。
-    part = two_dpus(Placement("Partial", reduce_type="sum"), -1,
+    part = two_dpus(Placement("partial", reduce_type="sum"), -1,
                     reduce_type="sum")
     assert _shard_decision_of(part, part.shard_map[0]) == \
         [-1, 2, "partial", "sum"]
 
     # 单 DPU：一个字不下发，文本与改动前逐字节相同。
     single = PIMTensorSpec(
-        "dpu", Placement("Replicate"), "transient", None,
+        "dpu", Placement("replicate"), "transient",
         {0: TensorShardDetail(0, -1, 0, 4096, (4096,))}, None)
     assert _shard_decision_of(single, single.shard_map[0]) is None, \
         "单 DPU 不给决策，下发的文本才与改动前一致"

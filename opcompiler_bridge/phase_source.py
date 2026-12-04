@@ -6,7 +6,7 @@
       → oplevel_emitter.emit_oplevel_mlir   整算子级 PIM MLIR
       → triton-opt <b_path_passes()>                顺序的真源在 pipeline.py
       → phase_plan.parse_phase_plans        {函数名: PhasePlan}
-      → 本模块按 FX 节点名重新索引          {FX 节点名: {kind: PhasePlan}}
+      → 本模块按 FX 节点名重新索引     {FX 节点名: {category: PhasePlan}}
 
 为什么也跑 `-pim-fuse-activation`：图编译器已经做过融合（`graph/fuse.py`
 等三个 pass），所以这一遍通常无事可做——它是**校验**，确认算子编译器认可
@@ -23,14 +23,13 @@ from __future__ import annotations
 
 import re
 import subprocess
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from torch.fx import GraphModule
 
 from contracts.unified_ir import STAGE_FUSED, require_stage
-from genesim_bridge.paths import flagtree_prefix
+from opcompiler_bridge.driver import _run_passes, triton_opt_path
 from opcompiler_bridge.oplevel_emitter import EmittedOp, emit_oplevel_mlir
 from opcompiler_bridge.phase_plan import PhasePlan, parse_phase_plans
 
@@ -64,16 +63,12 @@ def rtl_version_of(mlir_text: str) -> str | None:
     return match.group(1) if match else None
 
 
-class OpCompilerUnavailable(RuntimeError):
-    """算子编译器不可用（没编、或这份 triton-opt 没有 PIM pass）。"""
-
-
 @dataclass
 class PhaseSource:
     """一次算子编译的产物，按 FX 节点名索引。
 
-    一个 FX 节点可能有两个 kind：K 路 RoPE 的锚点既是 `rope` 又是 `dq`
-    （GML 的 `Llama2ActivationDQ`），所以内层还要按 kind 分。
+    一个 FX 节点可能有两个 category：K 路 RoPE 的锚点既是 `rope` 又是 `dq`
+    （GML 的 `Llama2ActivationDQ`），所以内层还要按 category 分。
     """
 
     by_node: dict[str, dict[str, PhasePlan]] = field(default_factory=dict)
@@ -86,14 +81,10 @@ class PhaseSource:
         """这次算子编译声明的 RTL 版本，取自展开后 IR 的模块属性。"""
         return rtl_version_of(self.expanded or self.mlir)
 
-    def plan(self, fx_name: str, kind: str) -> PhasePlan | None:
-        return self.by_node.get(fx_name, {}).get(kind)
+    def plan(self, fx_name: str, category: str) -> PhasePlan | None:
+        return self.by_node.get(fx_name, {}).get(category)
 
-    def phase_count(self, fx_name: str, kind: str) -> int | None:
-        plan = self.plan(fx_name, kind)
-        return None if plan is None else plan.count
-
-    def phase_value(self, fx_name: str, kind: str, phase_index: int,
+    def phase_value(self, fx_name: str, category: str, phase_index: int,
                     field_name: str) -> int | None:
         """某一相上某个硬件域的取值，算子编译器没给就返回 None。
 
@@ -101,7 +92,7 @@ class PhaseSource:
         原先整族查常量表，算子宫编译器改了值 GML 也一个字节不变、两边都不报错。
         取值时优先用这里给出的，取不到才退回常量表——表的定位是**缺省值**。
         """
-        plan = self.plan(fx_name, kind)
+        plan = self.plan(fx_name, category)
         if plan is None:
             return None
         for phase in plan.phases:
@@ -109,9 +100,9 @@ class PhaseSource:
                 return getattr(phase, field_name, None)
         return None
 
-    def op_value(self, fx_name: str, kind: str, field_name: str) -> int | None:
+    def op_value(self, fx_name: str, category: str, field_name: str) -> int | None:
         """单相算子（矩阵乘这类不展开的）身上的硬件域取值。"""
-        plan = self.plan(fx_name, kind)
+        plan = self.plan(fx_name, category)
         if plan is None:
             return None
         return plan.op_attrs.get(field_name)
@@ -119,13 +110,9 @@ class PhaseSource:
     def __str__(self) -> str:
         kinds: dict[str, int] = {}
         for op in self.ops:
-            kinds[op.kind] = kinds.get(op.kind, 0) + 1
+            kinds[op.category] = kinds.get(op.category, 0) + 1
         detail = "、".join(f"{k} {v}" for k, v in sorted(kinds.items()))
         return f"算子编译器给出 {len(self.ops)} 个算子的相位模板（{detail}）"
-
-
-def triton_opt_path() -> Path:
-    return flagtree_prefix() / "build" / "flagtree-cmake" / "bin" / "triton-opt"
 
 
 def opcompiler_available() -> bool:
@@ -142,40 +129,15 @@ def opcompiler_available() -> bool:
     return "--pim-expand-phases" in proc.stdout
 
 
-def _run_passes(mlir_text: str) -> str:
-    binary = triton_opt_path()
-    if not binary.is_file():
-        raise OpCompilerUnavailable(
-            f"找不到 triton-opt: {binary}\n"
-            "需要先在 FlagTree 里编译（bash 0-install-flagtree.sh）。"
-        )
-
-    with tempfile.NamedTemporaryFile("w", suffix=".mlir", delete=False) as handle:
-        handle.write(mlir_text)
-        path = handle.name
-    try:
-        proc = subprocess.run(
-            [str(binary), path, *PASS_PIPELINE],
-            capture_output=True, text=True,
-        )
-    finally:
-        Path(path).unlink(missing_ok=True)
-
-    if proc.returncode != 0:
-        raise OpCompilerUnavailable(
-            f"triton-opt 失败 (exit {proc.returncode}):\n{proc.stderr[:3000]}"
-        )
-    return proc.stdout
-
-
 def phase_source_from_graph(gm: GraphModule) -> PhaseSource:
     """跑一次算子编译器，返回按 FX 节点名索引的相位模板。
 
-    `gm` 必须已经跑过 `gml_bridge.export.export_graph` 的那串融合 pass。
+    `gm` 必须已经跑过 `gml_bridge.export.fuse_for_gml` 的那串融合 pass。
     """
     require_stage(gm, STAGE_FUSED, who="phase_source_from_graph")
     report = emit_oplevel_mlir(gm)
-    expanded = _run_passes(report.text)
+    expanded = _run_passes(triton_opt_path(), report.text,
+                           list(PASS_PIPELINE), "相位展开")
     plans = parse_phase_plans(expanded)
 
     by_node: dict[str, dict[str, PhasePlan]] = {}
@@ -183,7 +145,7 @@ def phase_source_from_graph(gm: GraphModule) -> PhaseSource:
         plan = plans.get(op.func)
         if plan is None:
             continue
-        by_node.setdefault(op.fx_name, {})[op.kind] = plan
+        by_node.setdefault(op.fx_name, {})[op.category] = plan
 
     return PhaseSource(by_node=by_node, ops=report.ops,
                        mlir=report.text, expanded=expanded)
@@ -194,13 +156,13 @@ class PhaseMismatch:
     """一处相位模板与静态表不符。"""
 
     fx_name: str
-    kind: str
+    category: str
     field: str
     from_opcompiler: object
     from_static_table: object
 
     def __str__(self) -> str:
-        return (f"{self.fx_name}({self.kind}).{self.field}: "
+        return (f"{self.fx_name}({self.category}).{self.field}: "
                 f"算子编译器={self.from_opcompiler!r} "
                 f"静态表={self.from_static_table!r}")
 
@@ -215,20 +177,20 @@ _NUMERIC_FIELDS = (
 )
 
 
-def _static_phases(kind: str):
-    """这个 kind 的常量表相位行；没有表返回空。"""
+def _static_phases(category: str):
+    """这个 category 的常量表相位行；没有表返回空。"""
     from contracts.gml_hw_constants import DQ_PHASES, SOFTMAX_PHASES
 
-    return {"dq": DQ_PHASES, "softmax": SOFTMAX_PHASES}.get(kind, [])
+    return {"dq": DQ_PHASES, "softmax": SOFTMAX_PHASES}.get(category, [])
 
 
-def _check_phase_numbers(fx_name, kind, plan, mismatches) -> None:
+def _check_phase_numbers(fx_name, category, plan, mismatches) -> None:
     """相位上算子编译器给了的数字，必须与常量表一致。
 
     只比算子编译器**给了**的域：None 表示那一相不发这个域，由「蒸发」那条
     检查管。两边都有值却不同，说明其中一侧退化了。
     """
-    table = _static_phases(kind)
+    table = _static_phases(category)
     for phase in plan.phases:
         if phase.index >= len(table):
             continue
@@ -240,7 +202,7 @@ def _check_phase_numbers(fx_name, kind, plan, mismatches) -> None:
             want = row[key]
             if isinstance(want, int) and got != want:
                 mismatches.append(PhaseMismatch(
-                    fx_name, kind, f"phase{phase.index}.{attr}", got, want))
+                    fx_name, category, f"phase{phase.index}.{attr}", got, want))
 
 
 def cross_check(source: PhaseSource) -> list[PhaseMismatch]:
@@ -251,7 +213,7 @@ def cross_check(source: PhaseSource) -> list[PhaseMismatch]:
     """
     from contracts.gml_quant import PHASE_COUNTS
 
-    # 静态表按 GML op_type 记相位数，这里换成 emitter 的 kind。
+    # 静态表按 GML op_type 记相位数，这里换成 emitter 的 category。
     expected_counts = {
         "dq": PHASE_COUNTS["DynamicScaling"],
         "softmax": PHASE_COUNTS["Softmax"],
@@ -259,7 +221,7 @@ def cross_check(source: PhaseSource) -> list[PhaseMismatch]:
         # 物理相位数 3 由参考产物实测确定（文档 §9.5）。
         "rope": 3,
     }
-    # 归约相的 kind：DQ 用 absmax（组内对称动态范围），Softmax 用 max。
+    # 归约相的 phase_kind：DQ 用 absmax（组内对称动态范围），Softmax 用 max。
     expected_first_reduction = {"dq": "absmax", "softmax": "max"}
     # 跨相依赖：DQ 的 scale 与倒数都由 p0 的 absmax 得出（扇出），Softmax 的
     # 归一化读 exp 与倒数和。IR 丢了 reads 也要报出来。
@@ -267,38 +229,38 @@ def cross_check(source: PhaseSource) -> list[PhaseMismatch]:
 
     mismatches: list[PhaseMismatch] = []
     for fx_name, kinds in sorted(source.by_node.items()):
-        for kind, plan in sorted(kinds.items()):
-            want = expected_counts.get(kind)
+        for category, plan in sorted(kinds.items()):
+            want = expected_counts.get(category)
             if want is not None and plan.count != want:
                 mismatches.append(PhaseMismatch(
-                    fx_name, kind, "phase_count", plan.count, want))
+                    fx_name, category, "phase_count", plan.count, want))
 
-            want_kind = expected_first_reduction.get(kind)
-            if want_kind is not None and plan.phases:
-                got = plan.phases[0].kind
-                if got != want_kind:
+            want_phase_kind = expected_first_reduction.get(category)
+            if want_phase_kind is not None and plan.phases:
+                got = plan.phases[0].phase_kind
+                if got != want_phase_kind:
                     mismatches.append(PhaseMismatch(
-                        fx_name, kind, "phase0.kind", got, want_kind))
+                        fx_name, category, "phase0.phase_kind", got, want_phase_kind))
 
             # 值字段：展开器填了的相位，既不能蒸发成 None，也不能与常量表
             # 的数字对不上——只拦 None 会让「改了窗口但 GML 不变」溜过去。
-            _check_phase_numbers(fx_name, kind, plan, mismatches)
-            reads_want = expected_reads.get(kind)
+            _check_phase_numbers(fx_name, category, plan, mismatches)
+            reads_want = expected_reads.get(category)
             if reads_want:
                 for phase in plan.phases:
                     want_reads = reads_want.get(phase.index, ())
                     if phase.reads != want_reads:
                         mismatches.append(PhaseMismatch(
-                            fx_name, kind, f"phase{phase.index}.reads",
+                            fx_name, category, f"phase{phase.index}.reads",
                             phase.reads, want_reads))
             for phase in plan.phases:
                 if phase.op == "pim.lut" and phase.flp_min is None:
                     mismatches.append(PhaseMismatch(
-                        fx_name, kind, f"phase{phase.index}.flp_min",
+                        fx_name, category, f"phase{phase.index}.flp_min",
                         None, "int"))
                 if phase.kantor_mode is None and phase.op == "pim.quantize":
                     mismatches.append(PhaseMismatch(
-                        fx_name, kind, f"phase{phase.index}.kantor_mode",
+                        fx_name, category, f"phase{phase.index}.kantor_mode",
                         None, "int"))
     return mismatches
 

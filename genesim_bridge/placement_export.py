@@ -100,7 +100,7 @@ def _graph_seq_len(gm: GraphModule) -> int:
     raise ValueError("图上没有 input_ids，无法确定导出序列长度")
 
 
-def _export_seq_len(edge, export_seq_len: int) -> int | None:
+def _edge_export_seq_len(edge, export_seq_len: int) -> int | None:
     """边是否按导出序列长度线性计字节；不是时返回 None。
 
     激活张量恰有一维等于导出序列长度，整份字节里已经乘过它一次，仿真侧
@@ -1055,35 +1055,17 @@ def _resolve_exported_moe_execution(
     return moe_execution
 
 
-def export_placement_to_genesim(
-    gm: GraphModule,
+def _pl_head(
     ir_path: Path,
-    out_ir_path: Path,
-    sidecar_path: Path,
     *,
-    dtype: str = "float16",
-    hardware: "PIMHardwareConfig | None" = None,
-    measure_kernel_tiles: bool = False,
-    dpu_to_cluster: tuple[tuple[int, int], ...] | None = None,
-    strategy: "ShardStrategy | None" = None,
-    kv_specs: "Dict[int, Any] | None" = None,
-    moe_execution: str | None = None,
-    hw_budget: Any = None,
-    compiled: Any = None,
-) -> Dict[str, Any]:
-    """更新 GEMM 的设备提示并输出 IR 文件和代表 DPU 编号。
-
-    `measure_kernel_tiles=True` 时，对每种本地分片形状真正跑一次算子编译，从
-    pim mlir 里读出 `pim-tile-to-budget` 选定的输出分块，写进 sidecar 的
-    `kernel_tile_n`。GeneSim 用它替掉 `conf/sim.yaml` 里拍下的 `tile_size`
-    常量——这一项是「算子编译器影响 GeneSim 代价」的实际载体。
-
-    默认关闭：它需要 CUDA、FlagTree 和 triton-opt，纯放置导出用不上。
-
-    `dpu_to_cluster` 来自 GeneSim 给定的切分方案（`contracts/partition_plan.py`），
-    原样写进 sidecar 顶层，让 GeneSim 按它把逻辑 DPU 落到指定的 ClusterPU 上，
-    而不是走 `dpu_id % len(cluster_keys)` 的取模换算。往返用同一份声明，编号就不会错位。
-    """
+    measure_kernel_tiles: bool,
+    hardware: "PIMHardwareConfig | None",
+    hw_budget: Any,
+    compiled: Any,
+    moe_execution: str | None,
+    dpu_to_cluster: tuple[tuple[int, int], ...] | None,
+) -> tuple[Dict[str, Any], Dict[int, Any], Dict[str, Any], Any]:
+    """读 IR、校验头部一致性并搭 sidecar 骨架；返回 ir、算子表、sidecar 与 hardware。"""
     ir = json.loads(Path(ir_path).read_text())
     num_layers = ir["num_layers"]
     if len(ir["subgraphs"]) != num_layers:
@@ -1153,7 +1135,11 @@ def export_placement_to_genesim(
         # 顶层字段而非 per-op：它描述的是"逻辑 DPU k 落在哪个 ClusterPU"，
         # 与算子无关。GeneSim 侧按它分配，缺失则退回取模换算。
         sidecar["dpu_to_cluster"] = [list(entry) for entry in dpu_to_cluster]
+    return ir, operators_by_id, sidecar, hardware
 
+
+def _pl_collectives(gm: GraphModule, ir: Dict[str, Any], sidecar: Dict[str, Any]) -> None:
+    """扫描图的 redistribute 边写 collectives 清单，并落融合激活标记。"""
     # GeneSim 只展开了 all_reduce 的收集方向。all_gather 与 scatter 在它的图上
     # 没有边，通信时延被漏计；all_reduce 再写一遍会和归约节点双计，local_slice
     # 留在 DPU 内部、不产生通信。
@@ -1184,7 +1170,7 @@ def export_placement_to_genesim(
             }
             # 键必须在：调度器把缺 seq_len 当成旧 sidecar 直接报错。不带序列
             # 维的边显式写 null，仿真侧按常量计，不会被错除。
-            entry["seq_len"] = _export_seq_len(edge, export_seq_len)
+            entry["seq_len"] = _edge_export_seq_len(edge, export_seq_len)
             if moe_provenance is not None:
                 src = node_by_name.get(edge.src)
                 tag = _expert_tag_of(moe_provenance, src) if src else None
@@ -1195,6 +1181,18 @@ def export_placement_to_genesim(
     # 融合清单只读图上的标记：没跑融合 pass 就是空，不能从 IR 形状猜。
     sidecar["fused_activations"] = _fused_activations(gm)
 
+
+def _pl_export_gemms(
+    gm: GraphModule,
+    ir: Dict[str, Any],
+    operators_by_id: Dict[int, Any],
+    sidecar: Dict[str, Any],
+    *,
+    dtype: str,
+    hardware: "PIMHardwareConfig | None",
+    measure_kernel_tiles: bool,
+) -> None:
+    """把每个 GEMM（含模型级输出头 lm_head）的放置结果写进 sidecar 与 IR。"""
     _assert_every_gemm_has_known_role(ir)
 
     # {(local_in, local_out): tile_n}。同一形状只编一次——llama2 的 224 个 GEMM
@@ -1312,6 +1310,7 @@ def export_placement_to_genesim(
             # 找回来的文件是不是同一份。
             entry["pimir_sha256"] = _file_sha256(pimir_path)
 
+    num_layers = ir["num_layers"]
     for layer in range(num_layers):
         gemm_op_ids = [
             op_id for op_id in ir["subgraphs"][layer]
@@ -1335,6 +1334,18 @@ def export_placement_to_genesim(
                 "模型级 GEMM 只允许输出头 lm_head，其余投影必须归属某一层。")
         export_gemm(op["op_id"], -1)
 
+
+def _pl_finalize(
+    ir: Dict[str, Any],
+    operators_by_id: Dict[int, Any],
+    sidecar: Dict[str, Any],
+    *,
+    hardware: "PIMHardwareConfig | None",
+    strategy: "ShardStrategy | None",
+    kv_specs: "Dict[int, Any] | None",
+    measure_kernel_tiles: bool,
+) -> None:
+    """非 GEMM 的 pimir 回填、未切算子钉死、KV 区标记与豁免清单。"""
     # 非 GEMM 的算子级节点也写 pimir_path：相位链与视图类的真实 IR 才能进
     # GeneSim 的 trace 编译。之前只有 GEMM 写，相位链那一支在生产里没人喂。
     if measure_kernel_tiles:
@@ -1349,6 +1360,55 @@ def export_placement_to_genesim(
 
     if measure_kernel_tiles:
         sidecar["pimir_exempt_ops"] = _build_pimir_exempt_ops(ir, sidecar)
+
+
+def export_placement_to_genesim(
+    gm: GraphModule,
+    ir_path: Path,
+    out_ir_path: Path,
+    sidecar_path: Path,
+    *,
+    dtype: str = "float16",
+    hardware: "PIMHardwareConfig | None" = None,
+    measure_kernel_tiles: bool = False,
+    dpu_to_cluster: tuple[tuple[int, int], ...] | None = None,
+    strategy: "ShardStrategy | None" = None,
+    kv_specs: "Dict[int, Any] | None" = None,
+    moe_execution: str | None = None,
+    hw_budget: Any = None,
+    compiled: Any = None,
+) -> Dict[str, Any]:
+    """更新 GEMM 的设备提示并输出 IR 文件和代表 DPU 编号。
+
+    `measure_kernel_tiles=True` 时，对每种本地分片形状真正跑一次算子编译，从
+    pim mlir 里读出 `pim-tile-to-budget` 选定的输出分块，写进 sidecar 的
+    `kernel_tile_n`。GeneSim 用它替掉 `conf/sim.yaml` 里拍下的 `tile_size`
+    常量——这一项是「算子编译器影响 GeneSim 代价」的实际载体。
+
+    默认关闭：它需要 CUDA、FlagTree 和 triton-opt，纯放置导出用不上。
+
+    `dpu_to_cluster` 来自 GeneSim 给定的切分方案（`contracts/partition_plan.py`），
+    原样写进 sidecar 顶层，让 GeneSim 按它把逻辑 DPU 落到指定的 ClusterPU 上，
+    而不是走 `dpu_id % len(cluster_keys)` 的取模换算。往返用同一份声明，编号就不会错位。
+    """
+    ir, operators_by_id, sidecar, hardware = _pl_head(
+        ir_path,
+        measure_kernel_tiles=measure_kernel_tiles,
+        hardware=hardware,
+        hw_budget=hw_budget,
+        compiled=compiled,
+        moe_execution=moe_execution,
+        dpu_to_cluster=dpu_to_cluster,
+    )
+    _pl_collectives(gm, ir, sidecar)
+    _pl_export_gemms(
+        gm, ir, operators_by_id, sidecar,
+        dtype=dtype, hardware=hardware,
+        measure_kernel_tiles=measure_kernel_tiles)
+    _pl_finalize(
+        ir, operators_by_id, sidecar,
+        hardware=hardware, strategy=strategy, kv_specs=kv_specs,
+        measure_kernel_tiles=measure_kernel_tiles)
 
     Path(out_ir_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_ir_path).write_text(json.dumps(ir, indent=2))

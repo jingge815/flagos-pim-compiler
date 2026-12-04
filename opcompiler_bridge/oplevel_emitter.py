@@ -10,7 +10,7 @@
     Softmax                -> pim.softmax                          5 相
     RoPE（Llama2Activation）-> pim.rope                             3 相
 
-**每个算子一个 `tt.func`**，函数名是 `<FX 节点名>__<kind>`。后缀不是装饰：
+**每个算子一个 `tt.func`**，函数名是 `<FX 节点名>__<category>`。后缀不是装饰：
 K 路 RoPE 的锚点同时带 `ROPE_META_KEY` 和 `DQ_META_KEY`（对应 GML 的
 `Llama2ActivationDQ`，实测参考产物里那个节点**同时**有 4 个相位号和
 `Llama2Activation_*` 子块），一个节点要发两个算子，不加后缀第二个会同名。
@@ -88,12 +88,12 @@ _I8 = "i8"
 class EmittedOp:
     """发射出的一个算子。
 
-    `func` 是 MLIR 函数名（= FX 节点名）；`kind` 标明算子类别，
+    `func` 是 MLIR 函数名（= FX 节点名）；`category` 标明算子大类，
     供调用方核对相位数（DQ 4 / Softmax 5 / RoPE 3 / RMSNorm 0）。
     """
 
     func: str
-    kind: str                # "dq" / "softmax" / "rope" / "normalize"
+    category: str            # "dq" / "softmax" / "rope" / "normalize"
     fx_name: str
     expected_phases: int
 
@@ -104,19 +104,20 @@ class EmitReport:
 
     text: str = ""
     ops: list[EmittedOp] = field(default_factory=list)
+    # 仅 conftest 与测试断言消费，发射流程自身不读。
     skipped: list[str] = field(default_factory=list)
 
-    def by_kind(self, kind: str) -> list[EmittedOp]:
-        return [op for op in self.ops if op.kind == kind]
+    def by_category(self, category: str) -> list[EmittedOp]:
+        return [op for op in self.ops if op.category == category]
 
     def __str__(self) -> str:
-        counts = {k: len(self.by_kind(k)) for k in ("dq", "softmax", "rope")}
+        counts = {k: len(self.by_category(k)) for k in ("dq", "softmax", "rope")}
         return (f"发射 {len(self.ops)} 个算子"
                 f"（DQ {counts['dq']}、Softmax {counts['softmax']}、"
                 f"RoPE {counts['rope']}）")
 
 
-def _shape_of(node: object) -> tuple[int, ...] | None:
+def _node_shape_of(node: object) -> tuple[int, ...] | None:
     """节点输出的静态形状。取不到就不发射——宁可少发也不要瞎猜。"""
     if not isinstance(node, FxNode):
         return None
@@ -161,7 +162,7 @@ def _emit_dq(node: FxNode) -> tuple[str, EmittedOp] | None:
     行主序下「第 r 行第 g 组」就是扁平的第 `r*32+g` 组，语义等价。
     """
     spec = node.meta[DQ_META_KEY]
-    shape = _shape_of(node)
+    shape = _node_shape_of(node)
     if shape is None:
         return None
 
@@ -179,7 +180,7 @@ def _emit_dq(node: FxNode) -> tuple[str, EmittedOp] | None:
     # 不加后缀两者同名，第二个会被去重吃掉。
     func = f"{_sanitize(node.name)}__dq"
     body = dynamic_quant_kernel(func, numel, groups, group_size)
-    return body, EmittedOp(func=func, kind="dq", fx_name=node.name,
+    return body, EmittedOp(func=func, category="dq", fx_name=node.name,
                            expected_phases=4)
 
 
@@ -191,7 +192,7 @@ def _emit_dq_for_rope(node: FxNode) -> tuple[str, EmittedOp] | None:
     `from_fx.py` 对这一段固定用 128（见它发 `Llama2ActivationDQ` 时
     `phase_fields(..., group_size=128)` 那处）。这里跟它保持一致。
     """
-    shape = _shape_of(node)
+    shape = _node_shape_of(node)
     if shape is None:
         return None
     numel = _numel(shape)
@@ -202,7 +203,7 @@ def _emit_dq_for_rope(node: FxNode) -> tuple[str, EmittedOp] | None:
 
     func = f"{_sanitize(node.name)}__dq"
     body = dynamic_quant_kernel(func, numel, groups, group_size)
-    return body, EmittedOp(func=func, kind="dq", fx_name=node.name,
+    return body, EmittedOp(func=func, category="dq", fx_name=node.name,
                            expected_phases=4)
 
 
@@ -212,7 +213,7 @@ def _emit_softmax(node: FxNode) -> tuple[str, EmittedOp] | None:
     **不能压成 `[1, rows*S]`**：softmax 沿最后一维归约，压平会让归约跨行，
     32 个头的分数混在一起。`(1,1,16,16)` -> `[16,16]` axis=1。
     """
-    shape = _shape_of(node)
+    shape = _node_shape_of(node)
     if shape is None or len(shape) < 2:
         return None
     last = shape[-1]
@@ -220,7 +221,7 @@ def _emit_softmax(node: FxNode) -> tuple[str, EmittedOp] | None:
 
     func = f"{_sanitize(node.name)}__softmax"
     body = softmax_kernel(func, rows, last)
-    return body, EmittedOp(func=func, kind="softmax", fx_name=node.name,
+    return body, EmittedOp(func=func, category="softmax", fx_name=node.name,
                            expected_phases=5)
 
 
@@ -233,9 +234,9 @@ def _emit_rope(node: FxNode) -> tuple[str, EmittedOp] | None:
     发生（32 个头共用一份 cos/sin），压平把那个轴抹掉了。
     """
     match = node.meta[ROPE_META_KEY]
-    src_shape = _shape_of(match.source)
-    cos_shape = _shape_of(match.cos)
-    sin_shape = _shape_of(match.sin)
+    src_shape = _node_shape_of(match.source)
+    cos_shape = _node_shape_of(match.cos)
+    sin_shape = _node_shape_of(match.sin)
     if src_shape is None or cos_shape is None or sin_shape is None:
         return None
     if cos_shape != sin_shape:
@@ -266,7 +267,7 @@ def _emit_rope(node: FxNode) -> tuple[str, EmittedOp] | None:
     # 两处各写一份就会让 GML 与 C 各说各话（评审第六轮问题 11）。
     body = rope_kernel(func, num_heads, src_shape[-2], src_shape[-1],
                        tail_card_value=3 if _is_second_rope(node) else 0)
-    return body, EmittedOp(func=func, kind="rope", fx_name=node.name,
+    return body, EmittedOp(func=func, category="rope", fx_name=node.name,
                            expected_phases=3)
 
 
@@ -276,7 +277,7 @@ def _emit_normalize(node: FxNode) -> tuple[str, EmittedOp] | None:
     单相算子，不产相位，发它是为了把 `vpuParams` 交给算子编译器、再读回 GML。
     压成二维保住归约轴：压平会让沿末轴的归约跨行。
     """
-    shape = _shape_of(node)
+    shape = _node_shape_of(node)
     if shape is None or len(shape) < 2:
         return None
     cols = shape[-1]
@@ -284,14 +285,14 @@ def _emit_normalize(node: FxNode) -> tuple[str, EmittedOp] | None:
 
     func = f"{_sanitize(node.name)}__normalize"
     body = normalize_kernel(func, rows, cols, cols)
-    return body, EmittedOp(func=func, kind="normalize", fx_name=node.name,
+    return body, EmittedOp(func=func, category="normalize", fx_name=node.name,
                            expected_phases=0)
 
 
 def _emit_static_matmul(node: FxNode) -> tuple[str, EmittedOp] | None:
     """静态量化矩阵乘：int8 激活乘 int8 权重，定点累加，FPSU 转回 fp16。"""
-    out_shape = _shape_of(node)
-    src_shape = _shape_of(node.args[0])
+    out_shape = _node_shape_of(node)
+    src_shape = _node_shape_of(node.args[0])
     if out_shape is None or src_shape is None:
         return None
     n = out_shape[-1]
@@ -300,7 +301,7 @@ def _emit_static_matmul(node: FxNode) -> tuple[str, EmittedOp] | None:
     body = matmul_kernel(func, m, src_shape[-1], n, elem_bits=8, out_dtype="f16",
                          nmu_mode="fixed_point", scale_mode="fixed_point",
                          fpsu_mode="fixed2float")
-    return body, EmittedOp(func=func, kind="static_matmul", fx_name=node.name,
+    return body, EmittedOp(func=func, category="static_matmul", fx_name=node.name,
                            expected_phases=0)
 
 
@@ -325,14 +326,14 @@ def _emit_fused_matmul(node: FxNode) -> tuple[str, EmittedOp] | None:
     elif "aten.mm" not in target:
         return None
 
-    out_shape = _shape_of(node)
+    out_shape = _node_shape_of(node)
     if out_shape is None or len(out_shape) < 2:
         return None
     # 压成 [M, N]：矩阵乘的前导维在目标格式里同样是压平的。
     n = out_shape[-1]
     m = _numel(out_shape) // n
     # 收缩维取激活输入的末维；取不到就不发（宁可少发也不猜）。
-    src_shape = _shape_of(node.args[0])
+    src_shape = _node_shape_of(node.args[0])
     if src_shape is None:
         return None
     k = src_shape[-1]
@@ -341,7 +342,7 @@ def _emit_fused_matmul(node: FxNode) -> tuple[str, EmittedOp] | None:
     # 文本只此一处：转调 `matmul_kernel`，否则图路径与 driver 路径会各说各话。
     # 激活发成独立 pim.lut，由算子层融合折回矩阵乘，B 路融合才有真实对象。
     body = matmul_kernel(func, m, k, n, trailing_activation=kind)
-    return body, EmittedOp(func=func, kind="fused_matmul", fx_name=node.name,
+    return body, EmittedOp(func=func, category="fused_matmul", fx_name=node.name,
                            expected_phases=0)
 
 
@@ -375,19 +376,19 @@ def _emit_unfused_activation(node: FxNode) -> tuple[str, EmittedOp] | None:
     kind = _eltwise_kind(node)
     if kind is None or not isinstance(activation, FxNode):
         return None
-    shape = _shape_of(node)
-    if shape is None or _shape_of(activation) != shape:
+    shape = _node_shape_of(node)
+    if shape is None or _node_shape_of(activation) != shape:
         return None
     # pim.eltwise 只有两个同形操作数：标量、广播与 alpha 都表达不了，不发。
     if (len(node.args) != 2 or node.kwargs.get("alpha", 1) != 1
-            or any(_shape_of(arg) != shape for arg in node.args)):
+            or any(_node_shape_of(arg) != shape for arg in node.args)):
         return None
 
     func = f"{_sanitize(node.name)}__eltwise"
     # 激活与主算子放在同一个函数里：融合按「主算子的唯一用户是 pim.lut」判定，
     # 分开两个函数就看不到这条使用关系。
     body = eltwise_kernel(func, shape, kind, trailing_activation=tail.activation)
-    return body, EmittedOp(func=func, kind="eltwise", fx_name=node.name,
+    return body, EmittedOp(func=func, category="eltwise", fx_name=node.name,
                            expected_phases=0)
 
 
@@ -406,8 +407,8 @@ def emit_oplevel_mlir(gm: GraphModule) -> EmitReport:
     """把融合后的图发射成整算子级 PIM MLIR。
 
     只发 DQ / Softmax / RoPE 三类。**要求 `gm` 已经跑过
-    `gml_bridge.export.export_graph` 的那串 pass**，否则 RoPE 还没折成单节点、
-    DQ 还没插进去。
+    `gml_bridge.export.fuse_for_gml` 的那串融合 pass**，否则 RoPE 还没折成
+    单节点、DQ 还没插进去。
 
     注意那串 pass **从不删节点**：被折叠/吸收的算子仍留在图里（打
     `ABSORBED_META_KEY`），DQ / KV-DMA / Split 由新插的 `alias` 节点承载。
@@ -431,7 +432,7 @@ def emit_oplevel_mlir(gm: GraphModule) -> EmitReport:
         # K 路身份用 `_is_second_rope` 自己判，**不看 `DQ_META_KEY`**：
         # 那个标记是 `gml_bridge.from_fx.convert()` 的副作用（它为复用 DQ 的
         # 写盘路径补上去的），依赖它就意味着 emitter 的产出取决于序列化跑过
-        # 没有 —— 实测老流程先调 export_graph 时 DQ 数是 41，改成只融合后
+        # 没有 —— 实测老流程先序列化再融合时 DQ 数是 41，改成只融合后
         # 变 40，而 40 才是对的。
         candidates: list[tuple[str, EmittedOp] | None] = []
         if ROPE_META_KEY in node.meta:
@@ -462,7 +463,7 @@ def emit_oplevel_mlir(gm: GraphModule) -> EmitReport:
                 continue
             body, op = emitted
             # 同名函数会让 MLIR 解析失败。同一节点发两个算子时，函数名
-            # 已在各 _emit_* 里按 kind 加了后缀区分。
+            # 已在各 _emit_* 里按 category 加了后缀区分。
             if op.func in seen:
                 report.skipped.append(node.name)
                 continue

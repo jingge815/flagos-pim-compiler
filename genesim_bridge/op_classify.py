@@ -478,16 +478,16 @@ PAGED_ATTN_SLOT_TOKENS = 16
 def paged_attn_geometry(head_dim: int, kv_len: int) -> tuple[int, int, int, int, float]:
     """按默认槽长推出 `pim.paged_attn` 的编译期槽几何。
 
-    返回 (cache_elems, max_blocks, slot_tokens, slot_elems, scale)，与
+    返回 (cache_elems, max_blocks, kv_slot_tokens, slot_elems, scale)，与
     `oplevel_kernel.paged_attn_kernel` 同名参数对位。块数与槽池只求覆盖这段
     KV 长度：GeneSim 的块循环次数在运行期按请求的实际历史长度绑定，IR 里的
     块数只是让 verifier 与 trace 拿到具体形状。
     """
-    slot_tokens = PAGED_ATTN_SLOT_TOKENS
-    max_blocks = max(1, -(-kv_len // slot_tokens))
-    slot_elems = slot_tokens * head_dim
+    kv_slot_tokens = PAGED_ATTN_SLOT_TOKENS
+    max_blocks = max(1, -(-kv_len // kv_slot_tokens))
+    slot_elems = kv_slot_tokens * head_dim
     cache_elems = max_blocks * slot_elems
-    return cache_elems, max_blocks, slot_tokens, slot_elems, head_dim ** -0.5
+    return cache_elems, max_blocks, kv_slot_tokens, slot_elems, head_dim ** -0.5
 
 
 def mnemonic_of(op_type: str) -> str | None:
@@ -509,6 +509,9 @@ def mnemonic_of(op_type: str) -> str | None:
     return recipe.mnemonic.removeprefix("pim.") or None
 
 
+# 与 genesim_bridge/ir_cost.py 的 _OPLEVEL_CANONICAL、scripts/run_full_pipeline.py
+# 的 _BPATH_PIMIR_SEMANTICS 三表跨仓互钉，保持分立、不加同步机制；改动任一表
+# 都要同步核对另两张与 GeneSim 侧的对应表。
 MNEMONIC_OF = {
     op_type: mnemonic
     for op_type in (

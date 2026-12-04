@@ -46,11 +46,11 @@ _READS = {"dq": {1: (0,), 2: (0,)}, "softmax": {4: (1, 3)}}
 
 
 def test_cross_check_accepts_matching_template() -> None:
-    """相位数与归约 kind 都对时，交叉校验放行。"""
+    """相位数与归约 phase_kind 都对时，交叉校验放行。"""
     source = PhaseSource(by_node={
         "dq0": {"dq": PhasePlan(func="dq0__dq", phases=[
             Phase(index=i, op="", unit="", bytes=0,
-                  kind="absmax" if i == 0 else None, reads=_READS["dq"].get(i, ()))
+                  phase_kind="absmax" if i == 0 else None, reads=_READS["dq"].get(i, ()))
             for i in range(4)
         ])},
     })
@@ -62,7 +62,7 @@ def test_cross_check_catches_wrong_phase_count() -> None:
     source = PhaseSource(by_node={
         "dq0": {"dq": PhasePlan(func="dq0__dq", phases=[
             Phase(index=i, op="", unit="", bytes=0,
-                  kind="absmax" if i == 0 else None, reads=_READS["dq"].get(i, ()))
+                  phase_kind="absmax" if i == 0 else None, reads=_READS["dq"].get(i, ()))
             for i in range(3)
         ])},
     })
@@ -78,12 +78,12 @@ def test_cross_check_catches_max_instead_of_absmax() -> None:
     source = PhaseSource(by_node={
         "dq0": {"dq": PhasePlan(func="dq0__dq", phases=[
             Phase(index=i, op="", unit="", bytes=0,
-                  kind="max" if i == 0 else None, reads=_READS["dq"].get(i, ()))
+                  phase_kind="max" if i == 0 else None, reads=_READS["dq"].get(i, ()))
             for i in range(4)
         ])},
     })
     mismatches = cross_check(source)
-    assert [m.field for m in mismatches] == ["phase0.kind"]
+    assert [m.field for m in mismatches] == ["phase0.phase_kind"]
     assert mismatches[0].from_opcompiler == "max"
 
 
@@ -92,12 +92,12 @@ def test_cross_check_reports_softmax_reduction_kind() -> None:
     source = PhaseSource(by_node={
         "sm0": {"softmax": PhasePlan(func="sm0__softmax", phases=[
             Phase(index=i, op="", unit="", bytes=0,
-                  kind="absmax" if i == 0 else None, reads=_READS["softmax"].get(i, ()))
+                  phase_kind="absmax" if i == 0 else None, reads=_READS["softmax"].get(i, ()))
             for i in range(5)
         ])},
     })
     mismatches = cross_check(source)
-    assert [m.field for m in mismatches] == ["phase0.kind"]
+    assert [m.field for m in mismatches] == ["phase0.phase_kind"]
 
 
 def test_phase_mismatch_message_names_both_sides() -> None:
@@ -120,14 +120,14 @@ def phase_source_of_real_graph():
 
     module 级：加载权重加编译要十几秒，几条测试共用一次。
     """
-    from gml_bridge.export import export_graph
+    from gml_bridge.export import fuse_for_gml
     from runtime.compile import export_annotated_graph
     from scripts.export_gml import _load_model
 
     model = _load_model(1)
     position_ids = torch.arange(SEQ_LEN, dtype=torch.long).unsqueeze(0)
     gm = export_annotated_graph(model, SEQ_LEN, position_ids, dtype=torch.float32)
-    export_graph(gm)
+    fuse_for_gml(gm)
     return phase_source_from_graph(gm)
 
 
@@ -140,7 +140,7 @@ def test_rms_norm_vpu_params_come_from_the_opcompiler(
     改了值 GML 也不会变。
     """
     source = phase_source_of_real_graph
-    norms = [op for op in source.ops if op.kind == "normalize"]
+    norms = [op for op in source.ops if op.category == "normalize"]
     assert norms, "一层里应当有 RMSNorm"
     for op in norms:
         assert source.op_value(op.fx_name, "normalize", "vpu-axis") == -1
@@ -175,7 +175,7 @@ def test_every_real_op_has_a_plan(phase_source_of_real_graph) -> None:
     # fused_matmul 是单相算子，不产相位，不参与这条检查。
     phase_ops = [op for op in source.ops if op.expected_phases > 0]
     missing = [op.func for op in phase_ops
-               if source.plan(op.fx_name, op.kind) is None]
+               if source.plan(op.fx_name, op.category) is None]
     assert missing == []
 
 
@@ -228,7 +228,7 @@ def test_cross_check_compares_phase_numbers_against_the_static_table() -> None:
     want = DQ_PHASES[1]
     phases = []
     for i in range(4):
-        kw = {"kind": "absmax"} if i == 0 else {}
+        kw = {"phase_kind": "absmax"} if i == 0 else {}
         if i == 1:
             kw.update(flp_min=int(want["flp_min_exp"]) + 1,
                       flp_max=int(want["flp_max_exp"]),
@@ -255,7 +255,8 @@ def test_rtl_version_with_a_dash_in_the_name_is_still_read() -> None:
 
 def _plan_with_reads(kind_name: str, n: int, reads: dict[int, tuple[int, ...]], first: str):
     return PhasePlan(func=f"x__{kind_name}", phases=[
-        Phase(index=i, op="", unit="", bytes=0, kind=first if i == 0 else None,
+        Phase(index=i, op="", unit="", bytes=0,
+              phase_kind=first if i == 0 else None,
               reads=reads.get(i, ()))
         for i in range(n)])
 

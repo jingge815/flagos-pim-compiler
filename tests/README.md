@@ -63,11 +63,8 @@ OMP_NUM_THREADS=16 python -m pytest tests/ -q -k "llama2_7b" -n 12
 | --- | --- | --- | --- |
 | torch/transformers 环境 | `pytorch_env_script` | 全部 | 导入即报错 |
 | 真实 Llama-2-7B（fp16，约 13 GB） | `llama2_7b_model_dir` | 所有 `*_llama2_7b.py`、`test_phase_source.py`、`test_gml_depends_on_opcompiler.py`、`test_oplevel_emitter_live.py` | 一般 SKIP；`test_gml_depends_on_opcompiler` 有 1 条会 ERROR |
-| 真实 Qwen3-8B（fp16，约 16 GB） | `qwen3_8b_model_dir` | `test_qwen3_8b_real.py` | SKIP |
 | 真实 Qwen3-30B-A3B（MoE，fp16，约 57 GB） | `qwen3_30b_model_dir`（或 `QWEN3_30B_MODEL_DIR`） | `test_qwen3_30b_real.py`、`run_full_pipeline.py --model-dir` | 用例 SKIP；全流程脚本需要显式给 `--model-dir` |
-| ResNet50 GML 参考产物 | `gml_reference_dir` | `test_gml_reference.py`、`test_gml_names.py` | SKIP |
 | llama2 decode-block 参考产物 | `gml_llama2_reference_dir` | `test_runtime_files_phases.py`、`test_gml_llama2_reference.py`、`test_gml_quant.py`、`test_gml_hw_table.py`、`test_gml_coverage.py`、**`test_gml_lut.py`**、**`test_phase_data.py`**、**`test_verify_layers.py`** | 前四个 SKIP；**后三个直接 ERROR** |
-| 本机最近一次 decode-block 导出图 | `gml_ours_graph`（当前未配置） | `test_gml_node_parity.py` | SKIP（整文件） |
 | FlagTree 源码树 | `flagtree_prefix` 下的源码目录 | `test_flagtree_ods_hygiene.py`、`test_genesim_bridge.py`（ODS 卫生）、`test_fusion_contract.py`（与 C++ 对齐） | SKIP |
 | `triton-opt` + PIM pass | `flagtree_prefix` | `test_opcompiler_ops/linear.py`、`test_pimir_layout.py`、`test_phase_plan_live.py`、`test_three_path_generation.py`、`test_ir_cost_eval.py`、`test_genesim_bridge.py`（部分） | 对应文件/用例 SKIP；提示重跑 `0-install-flagtree.sh` |
 | GeneSim 仓库与模型 IR | `genesim_root` | `test_genesim_simulation.py`、`test_genesim_bridge.py`（真实模型段）、`test_ir_cost_eval.py`（往返）、`test_placement_export.py`（ISA 解码一条） | 多数 SKIP；部分因 `required=True` 直接 ERROR |
@@ -76,7 +73,7 @@ OMP_NUM_THREADS=16 python -m pytest tests/ -q -k "llama2_7b" -n 12
 | `flag_gems` | 系统环境 | `test_genesim_bridge.py::test_autotune_drops_tiles_over_the_wram_budget` | 单条 SKIP |
 | 本机 `gcc` | 系统环境 | 所有真编译内核的用例 | `ToolchainUnavailable` |
 
-**当前机器**（2026-10-23）：`llama2_7b_model_dir`、`flagtree_prefix`、`genesim_root`、`gml_reference_dir`、`gml_llama2_reference_dir` 均已配置；`gml_ours_graph` 未配置，因此 `test_gml_node_parity.py` 整体 SKIP。PIM pass、vllm、networkx、flag_gems 均可用。
+**当前机器**（2026-10-23）：`llama2_7b_model_dir`、`flagtree_prefix`、`genesim_root`、`gml_llama2_reference_dir` 均已配置。PIM pass、vllm、networkx、flag_gems 均可用。
 
 ### 3.1 未标 slow 但很重的测试
 
@@ -151,24 +148,24 @@ OMP_NUM_THREADS=16 python -m pytest tests/ -q -k "llama2_7b" -n 12
 | --- | ---: | --- | --- | --- |
 | `test_comm_plan.py` | 15 | all_reduce/all_gather/all_to_all/scatter/local_slice 的段展开、DMA 批序列、成本模型 | 无 | `comm/plan.py`；乱序分片看 `global_range`，多维按行展开 |
 | `test_comm_lowering.py` | 9 | 通信原语在 `DmaEngine` 上的数值结果、非零 `mram_offset`、host staging | 无 | 先怀疑地址是否漏加基址、dtype、host 中转顺序 |
-| `test_comm_llama2_7b.py` | 8 | **7B** 通信计划结构（2×层数条 all_reduce、logits all_gather、scatter）与数值 | 7B | 结构不符查 `propagate_specs` 与 `llama_shard_config`；数值容差已放宽到 fp16 口径 |
+| `test_comm_llama2_7b.py` | 8 | **7B** 通信计划结构（2×层数条 all_reduce、logits all_gather、scatter）与数值 | 7B | 结构不符查 `propagate_specs` 与 `llama_strategy`；数值容差已放宽到 fp16 口径 |
 | `test_kv_layout.py` | 12 | 槽几何与 `kv_off` 精确偏移、块表补齐/越界、head 归属、注意力数值 | 无 | 偏移按手算整数核对；块表乱了查 `build_kv_layout` / `write_block_table` |
 | `test_kv_layout_llama2_7b.py` | 3 | **7B** KV 分片跟随 k/v_proj placement，槽池 16 MiB/DPU 精确布局 | 7B | `graph/spec_prop.py` 的 k_proj 切分规则或 `align` |
 | `test_kv_slots.py` | 9 | 槽几何与块表缓冲、默认池容量、块表乱序/重写补 -1、块号越界、池耗尽/复用 | 无 | `memory/kv_layout.py::build_kv_layout`、`runtime/executor.py` 的槽池 |
 | `test_mem_planner.py` | 18 | 三区 offset、跨图权重共享、激活贪心复用不别名、内核 tile 计入容量 | 无 | 最危险是「同 step 读写别名」；打印 `plan.weight/act_prefill/act_decode/total` |
 | `test_mem_planner_llama2_7b.py` | 9 | **7B** 两图内存规划、容量、地址可用、落地偏移贯通到通信 `dst_addr` | 7B | `dst_addr` 不符 = mem planner 回填与 `comm.plan` 的 itemsize/基址口径不一致 |
-| `test_slot_isolation.py` | 3 | 两请求物理槽隔离、共享块表重写切换、`pos`/`num_tokens` 端到端透传 | 无 | 块表串了查 `_write_block_table`，透传断了查 `execute_plan`/`bind_inputs` |
+| `test_slot_isolation.py` | 3 | 两请求物理槽隔离、共享块表重写切换、`pos`/`num_tokens` 端到端透传 | 无 | 块表串了查 `_write_block_table`，透传断了查 `execute_plan` 与 `ExecutionContext` |
 
 ### 4.6 后端、内核、执行计划与执行器
 
 | 文件 | 用例 | 验证内容 | 依赖 | 失败优先查 |
 | --- | ---: | --- | --- | --- |
 | `test_dpu_sdk.py` | 17 | 厂商 SDK numpy 镜像：DPU 枚举、地址空间隔离、broadcast/prepare/push 契约 | 无 | 先区分语义回归与错误文案变化（大量 `pytest.raises(match=...)`） |
-| `test_hal_numpy.py` | 20 | 异步 HAL：submit/wait/query、同 DPU 串行、DMA 快照、tasklet hazard | 无 | 时序类用例在慢机器上可能抖动；buffer 互抢查 host 路径是否加锁 |
+| `test_hal_numpy.py` | 23 | 异步 HAL：submit/wait/query、同 DPU 串行、上下文事件表隔离、tasklet hazard | 无 | 时序类用例在慢机器上可能抖动；buffer 互抢查 host 路径是否加锁 |
 | `test_kernels.py` | 20 | 白名单内核数值、tasklet 行切分、编译内核路由、多块乱序块表的按块注意力、融合 `pim.paged_attn`（单遍在线 softmax）与主机相位链两遍在 f16 末位相符、块表装不下历史时报错 | 部分需 `triton-opt` + gcc | `mask/alias/view` 红先查工具链与 `.opcompiler_cache`；路由红查 `runtime/kernels.py`；注意力红查 `_iter_kv_blocks` 是否仍按块表查槽；`paged_attn` 红先看 `record_route("paged_attn", …)` 走的是 hit 还是 fallback |
 | `test_exec_plan_gen.py` | 27 | 命令间 RAW/WAR/WAW、redistribute 落地、硬件参数、NumpyBackend 数值 | 小模型（1 条） | WAR 用例 `resolved==0` = 键不匹配导致 WAR 被丢；数值红先核对权重写入偏移 |
 | `test_runtime_compiled_coverage.py` | 24 | 哪些内核真的走到算子编译器（打桩 + 一次真编译）、编译集合清单、退回计数 | 一次真编译 | 集合断言失败需同步文档与实现；`fallback` 计数查 `runtime/kernels.py` 的 route 记录 |
-| `test_runtime_files.py` | 23 | `.bin` 字节宽度/命名、与 GML 引用交叉校验、零填充分类 | 无 | 「引用了没写盘」看文件名生成侧；「写了没引用」看 `contracts/gml_names.py` |
+| `test_runtime_files.py` | 27 | `.bin` 字节宽度/命名、与 GML 引用交叉校验、零填充分类 | 无 | 「引用了没写盘」看文件名生成侧；「写了没引用」看 `contracts/gml_names.py` |
 | `test_runtime_files_phases.py` | 18 | 新增 bin 族与 **LREF** 逐文件字节对拍 | LREF | 字节数不符查 group_size/dtype；非平局差异 = scale 算错而非舍入 |
 | `test_executor_llama2_7b.py` | 2 | **7B** 整图 prefill logits 与贪心 token 对齐单卡 PyTorch | 7B | 依次查权重分片写入、SDPA KV 偏移、kernel 镜像 |
 | `test_concurrency_llama2_7b.py` | 2 | **7B** 独立 launch 时间重叠、有 waits 的 launch 真等待 | 7B | 串行化查 DPU 线程池/异步 HAL；打印命令 `id/waits/op` |
@@ -191,7 +188,6 @@ OMP_NUM_THREADS=16 python -m pytest tests/ -q -k "llama2_7b" -n 12
 | `test_chunked_prefill.py` | 12（2 条 `slow`） | 分块 prefill：各种切法与整段逐 token 一致、主机两遍路径同样一致、交错请求互不干扰、中间段不采样、3000 token 的 64/512 切法（slow） | 小模型（slow 用 3072 长度图，约 8 分钟/用例） | 位置错先查 `prefill_chunk` 的 `pos`/`position_ids` 与 `_host_paged_attention` 的绝对位置掩码 |
 | `test_profile_execution.py` | 6 | vLLM 调度采集：效率/并发/窗口冲突、空步不计均值、中途失败不串步、stop 还原方法 | 无 | 失败先看 `scripts/profile_execution.py` 的 `_VllmProfiler` 步号过滤；并发类用例靠线程，慢机器上慎调阈值 |
 | `test_architectures.py` | 25 | 架构白名单：未知 `model_type` 列出受支持项、`rope_scaling` 与真滑窗点名拒绝、Qwen2 配置放行、GQA（4 Q 头 / 2 KV 头）的 KV 布局 / prefill 对拍 HF / 两请求 token 一致、带偏置 Qwen2 贪心生成与 HF `generate` 一致、Qwen3（qk-norm + 显式 head_dim）与 Qwen3 MoE（静态稠密模拟）贪心生成与 HF 一致、未选中专家溢出不得毒化结果（inf×0）、MoE 默认关图级分块、门控算子留主机、router/专家权重切分规则、站点键可在无权重时解析、编译器导出图 ↔ GeneSim 骨架的权重身份/形状对拍（llama/qwen3/qwen3_moe） | 小模型（GQA、Qwen2/Qwen3/Qwen3MoE 用例） | 白名单改动看 `backend/architectures.py`；GQA 切分失败先查 `llama_strategy` 的 KV 头整除约束；Qwen3 的 head_dim 不等于 hidden/heads，KV 切分按 `config.head_dim` 对齐；MoE 生成分叉先查 `backend/hal_numpy.py` 的 gate 门控跳过与跳过写零；权重对拍失败先看 IR 是否缺 lm_head/q_norm/k_norm |
-| `test_qwen3_8b_real.py` | 1 | 真实 Qwen3-8B：注册表加载 → 8 DPU 切分编译 → 贪心生成与 HF `generate` 逐 token 一致 | 真 8B 权重（`qwen3_8b_model_dir`） | 生成分叉先查 `compile.py` 的 head_dim 取值是否用了 `config.head_dim`；Tied 词嵌入（1.7B 一类小模型）目前不支持 |
 | `test_qwen3_30b_real.py` | 1 | 真实 Qwen3-30B-A3B（MoE，48 层 × 128 专家）：注册表加载（静态化）→ tp4_pp2 编译（MoE 默认关图级分块，容量三件套用 `default_site_capacity()` 的 8 DPU × 8 GiB 契约）→ 贪心生成；参考在编译后恢复 HF 原始稀疏前向，与 PIM 结果逐 token 一致 | 真 30B 权重（`qwen3_30b_model_dir`） | 编译耗时属预期（~4.7 万节点/图）；参考路径若仍是静态前向，`restore_hf_moe_forward` 的断言会先失败；容量报错打印每 DPU 所需/可用字节 |
 | `test_moe_dispatch.py` | 19 | MoE exact 派发：gate 跳过集（命中则不提交不执行、无 gate 标签不受门控、泳道键隔离、跳过写零防 inf×0=nan）、计划携带 dispatch/expert 标签、decode/prefill 的 dispatch 读选中掩码、端到端跳过数与生成对拍 HF、双请求并发一致、tiled×exact 在编译期指名拒绝；主机跳过返回零张量且收集命令不搬运、剔除装载/编译后的子图命令跳过比例；逐层 gate 归属（decode/prefill 层号连续、PP 跨段各自生效）、后端逐 dispatch 放行/拦下计数、跨仓 plan↔IR 角色对拍 | 小模型 | 跳过集为空先查 `_expert_provenance` 的层域与设备路由表 `k_e`；分叉先看被跳过命令是否写零了输出区（写零在 `backend/hal_numpy.py`） |
 | `test_moe_ep.py` | 3 | 专家并行（PP×EP）：ep_width 校验与专家单 DPU 落位、累加链 host 聚合、16 DPU 端到端对拍 HF、dpu→host 读区的 WAR 保护（K3 回归守护） | 小模型 | 多 DPU 数值漂移先查 `_emit_redistribute` 的读区登记（redist 名 + DPU 键） |
@@ -202,17 +198,13 @@ OMP_NUM_THREADS=16 python -m pytest tests/ -q -k "llama2_7b" -n 12
 | 文件 | 用例 | 验证内容 | 依赖 | 失败优先查 |
 | --- | ---: | --- | --- | --- |
 | `test_gml_writer.py` | 14 | 文本序列化：重复键、缩进、嵌套块、端口 ≥10 的键名怪癖 | 无 | `gml_bridge/writer.py`；用 `scripts/gml_structure_check.py` 定位规则 |
-| `test_gml_sharding.py` | 8 | 切分只通过形状体现，GML 中禁止设备/分片字段 | 无 | `gml_bridge/sharding.py`；GQA 用 kv 宽度而非 hidden |
-| `test_gml_names.py` | 8 | 命名规则与真实 `.bin` 双向一致（1168 个文件） | REF | 差集非空 = 命名规则漏族或参考换版 |
-| `test_gml_reference.py` | 8 | 用 ResNet50 参考产物校验五条结构规则与字段清单本身 | REF | 参考上就红说明校验器读错，查 `scripts/gml_structure_check.py` |
 | `test_gml_llama2_reference.py` | 12 | 用 llama2 decode-block 实物钉住规则、量化特征、算子缺口、边形状分布 | LREF | `DEMO` 字段是实物证据；`operator_coverage_gap` 红 = 映射表或文档未同步 |
 | `test_gml_hw_table.py` | 52 | 硬件字段由 `(op_type, phase)` 唯一决定，与参考逐格对拍 | LREF（无跳过保护） | 报错带「表里 X，实物 Y」，改 `contracts/gml_hw_table.py` |
-| `test_gml_lut.py` | 20 | LUT 288 字节布局、倒数表切线精度、与参考字节对拍 | LREF（部分无保护） | 布局红查 `contracts/gml_lut.py` 打包顺序；硬件对拍注意第 31 段为空段 |
+| `test_gml_lut.py` | 7 | LUT 288 字节布局打包与恒等表字节对拍 | LREF（部分无保护） | 布局红查 `contracts/gml_lut.py` 打包顺序；硬件对拍注意第 31 段为空段 |
 | `test_gml_quant.py` | 14 | 量化格式声明与参考交叉验证（int4 一字节一值、group=128、LUT=288B 等） | LREF | 参考版本（v1/v2）或 `contracts/gml_quant.py` 常量 |
 | `test_gml_coverage.py` | 10 | 四张字段族声明表与参考/我方产物三方一致 | LREF + 小模型 | 未声明族先加到 `contracts/gml_coverage.py`；按算子缺族看 `absent` 列表 |
-| `test_gml_export.py` | 63 | 导出入口：GML ↔ `.bin`/`IO_info.txt` 逐值自洽、scale/标定/槽位/rank | 小模型（1 条需 LREF + `gml_ours_graph`） | 先打开 `tmp_path` 下 `relay2gml_graph.gml`、`.bin`、`IO_info.txt`；分派逻辑在 `gml_bridge/export.py` |
-| `test_gml_from_fx.py` | 49 | fx 图 → GML：算子映射、融合残留、dtype/Convert/Gather、decode 裁剪、1..N 重编号 | 小模型 | 结构规则、`A` 别名、`input_count` 恒等式、`idx` 端口一致性 |
-| `test_gml_node_parity.py` | 1 | 我方 decode-block 与参考逐节点逐键对拍 | LREF + `gml_ours_graph` | 当前 `gml_ours_graph` 未配置 → SKIP；报错形如 `(op_type, 角色)[序号] 缺 [字段]` |
+| `test_gml_export.py` | 62 | 导出入口：GML ↔ `.bin`/`IO_info.txt` 逐值自洽、scale/标定/槽位/rank | 小模型 | 先打开 `tmp_path` 下 `relay2gml_graph.gml`、`.bin`、`IO_info.txt`；分派逻辑在 `gml_bridge/export.py` |
+| `test_gml_from_fx.py` | 52 | fx 图 → GML：算子映射、融合残留、dtype/Convert/Gather、decode 裁剪、1..N 重编号 | 小模型 | 结构规则、`A` 别名、`input_count` 恒等式、`idx` 端口一致性 |
 | `test_export_gml_cli.py` | 10 | `scripts/export_gml.py` 文件名、结构自检、落盘交叉校验、CLI 默认值 | 小模型 | `_check_structure` 与 `write_runtime_files`；参考配置用环境变量模拟 |
 | `test_verify_gml_artifact.py` | 13 | 校验器自身有分辨力（每条检查都有反例）、networkx 可解析 | 小模型 | 反例失败 = 检查退化成恒真；正例失败看 `Report.summary()` 的 `✗` 行 |
 | `test_verify_layers.py` | 21 | 身份/连接/残差、DQ 相位数学、Softmax 编码、归一化、零点、分组饱和度 | LREF（无跳过保护） | 正例看 `report.failed`；`-30.75` 相关是刻意设置的哨兵 |

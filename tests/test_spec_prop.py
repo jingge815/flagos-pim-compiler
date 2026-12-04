@@ -30,14 +30,13 @@ from graph.spec_prop import (
     _edge_type,
     _layer_of_node,
     format_spec_report,
-    llama_shard_config,
     propagate_specs,
 )
 from graph.strategy import ShardStrategy, llama_strategy
 from tests.test_partition import _export_random_llama
 
-REPLICATE = Placement("Replicate")
-PARTIAL_SUM = Placement("Partial", reduce_type="sum")
+REPLICATE = Placement("replicate")
+PARTIAL_SUM = Placement("partial", reduce_type="sum")
 
 
 def test_shard_dimension_change_between_dpus_is_all_to_all() -> None:
@@ -46,7 +45,7 @@ def test_shard_dimension_change_between_dpus_is_all_to_all() -> None:
     producer = graph.placeholder("producer")
     actual = PIMTensorSpec(
         DEVICE_DPU,
-        Placement("Shard", 0),
+        Placement("shard", 0),
         "transient",
         None,
         {
@@ -56,7 +55,7 @@ def test_shard_dimension_change_between_dpus_is_all_to_all() -> None:
         None,
     )
 
-    assert _edge_type(producer, actual, _Req(DEVICE_DPU, Placement("Shard", 1))) == "all_to_all"
+    assert _edge_type(producer, actual, _Req(DEVICE_DPU, Placement("shard", 1))) == "all_to_all"
 
 
 def test_same_placement_on_different_dpus_still_needs_a_redistribute_edge() -> None:
@@ -256,7 +255,7 @@ def test_propagation_clears_stale_metadata_and_reuses_stable_edge_ids() -> None:
 
 @pytest.mark.parametrize(
     "placement",
-    [Placement("Shard"), Placement("Shard", -1), Placement("Partial"), Placement("Replicate", 0)],
+    [Placement("shard"), Placement("shard", -1), Placement("partial"), Placement("replicate", 0)],
 )
 def test_invalid_dtensor_placements_are_rejected(placement: Placement) -> None:
     with pytest.raises(ValueError):
@@ -275,7 +274,7 @@ def test_appendix_a_placements() -> None:
     edges = propagate_specs(gm, _appendix_a_config())
 
     w1_spec = nodes["w1"].meta[SPEC_META_KEY]
-    assert w1_spec.placement == Placement("Shard", 0)
+    assert w1_spec.placement == Placement("shard", 0)
     assert w1_spec.residency == "pinned"
     # 分片一出生就带显式排布：行主序紧密是**数据**，不再是 `bytes_of` 的假设。
     assert w1_spec.shard_map[0] == TensorShardDetail(0, 0, 0, 3, (3, 4),
@@ -286,7 +285,7 @@ def test_appendix_a_placements() -> None:
     # 列切输出沿第 1 维分片。
     y1_spec = nodes["y1"].meta[SPEC_META_KEY]
     assert y1_spec.device == DEVICE_DPU
-    assert y1_spec.placement == Placement("Shard", 1)
+    assert y1_spec.placement == Placement("shard", 1)
     assert y1_spec.shard_map[0].local_shape == (1, 3)
     assert (y1_spec.shard_map[0].start_idx, y1_spec.shard_map[0].end_idx) == (0, 3)
     assert (y1_spec.shard_map[1].start_idx, y1_spec.shard_map[1].end_idx) == (3, 6)
@@ -375,7 +374,7 @@ def test_appendix_a_numeric_on_numpy_backend() -> None:
 def _propagate_tiny_llama():
     gm = _export_random_llama()
     partition_graph(gm)
-    config = llama_shard_config(4, num_heads=4, num_kv_heads=4, intermediate_size=176, vocab_size=32000)
+    config = llama_strategy(4, num_stages=1, num_heads=4, num_kv_heads=4, intermediate_size=176, vocab_size=32000, num_layers=1)
     edges = propagate_specs(gm, config)
     return gm, {n.name: n for n in gm.graph.nodes}, edges
 
@@ -388,10 +387,10 @@ def test_tiny_llama_weight_initial_sharding() -> None:
         spec = node.meta[SPEC_META_KEY]
         target = node.target
         if "q_proj" in target or "gate_proj" in target or "lm_head" in target:
-            assert spec.placement == Placement("Shard", 0), target
+            assert spec.placement == Placement("shard", 0), target
             assert spec.residency == "pinned"
         if "o_proj" in target or "down_proj" in target:
-            assert spec.placement == Placement("Shard", 1), target
+            assert spec.placement == Placement("shard", 1), target
         if "layernorm" in target:
             assert spec.placement == REPLICATE and spec.device == DEVICE_DPU, target
         if "embed_tokens" in target:
@@ -429,7 +428,7 @@ def test_tiny_llama_propagation_structure() -> None:
     down_weight = next(n for n in gm.graph.nodes if n.op == "get_attr" and "down_proj.weight" in n.target)
     (down_linear,) = down_weight.users
     act = down_linear.args[0]
-    assert act.meta[SPEC_META_KEY].placement == Placement("Shard", 2)
+    assert act.meta[SPEC_META_KEY].placement == Placement("shard", 2)
     assert all(e.src != act.name for e in down_linear.meta[REDISTRIBUTE_META_KEY])
 
     # 每层包含两次 all_reduce。
@@ -448,25 +447,27 @@ def test_tiny_llama_propagation_structure() -> None:
     output = next(n for n in gm.graph.nodes if n.op == "output")
     (final_edge,) = output.meta[REDISTRIBUTE_META_KEY]
     assert final_edge.type == "all_gather"
-    assert final_edge.from_placement == Placement("Shard", 2)
+    assert final_edge.from_placement == Placement("shard", 2)
 
     # 报告可打印，重复传播结果一致。
     assert "all_reduce" in format_spec_report(gm, edges, max_nodes=10)
-    assert len(propagate_specs(gm, llama_shard_config(
-        4, num_heads=4, num_kv_heads=4, intermediate_size=176, vocab_size=32000))) == len(edges)
+    assert len(propagate_specs(gm, llama_strategy(
+        4, num_stages=1, num_heads=4, num_kv_heads=4, intermediate_size=176,
+        vocab_size=32000, num_layers=1))) == len(edges)
 
 
-def test_llama_shard_config_rejects_contract_violations() -> None:
+def test_llama_strategy_rejects_contract_violations() -> None:
     """纯张量并行下 tp_width == num_dpus，契约校验的报错落在 tp_width 上。"""
-    kwargs = dict(num_heads=4, num_kv_heads=4, intermediate_size=176, vocab_size=32000)
+    kwargs = dict(num_stages=1, num_heads=4, num_kv_heads=4,
+                  intermediate_size=176, vocab_size=32000, num_layers=1)
     with pytest.raises(ValueError, match="num_dpus must be positive"):
-        llama_shard_config(0, **kwargs)
+        llama_strategy(0, **kwargs)
     with pytest.raises(ValueError, match="2 的整数次幂"):
-        llama_shard_config(3, **kwargs)
+        llama_strategy(3, **kwargs)
     with pytest.raises(ValueError, match="num_heads"):
-        llama_shard_config(8, **kwargs)  # 4 个 head 切不到 8 台
+        llama_strategy(8, **kwargs)  # 4 个 head 切不到 8 台
     with pytest.raises(ValueError, match="intermediate_size"):
-        llama_shard_config(2, **{**kwargs, "intermediate_size": 175})
+        llama_strategy(2, **{**kwargs, "intermediate_size": 175})
 
 
 def test_propagate_requires_partition_first() -> None:
@@ -553,7 +554,7 @@ def test_weight_slice_keeps_the_weight_shard() -> None:
     propagate_specs(gm, strategy)
 
     spec = part.meta[SPEC_META_KEY]
-    assert spec.placement.kind == "Shard", spec.placement
+    assert spec.placement.kind == "shard", spec.placement
     assert spec.placement.dim == 0, spec.placement
 
 
@@ -644,7 +645,7 @@ def test_weight_slice_rows_split_evenly_inside_each_span() -> None:
     # 只看沿切分轴（行）的切片，归约维切片的起点会和行切片重复。
     slices = [n for n in gm.graph.nodes
               if n.target is torch.ops.aten.slice.Tensor and int(n.args[1]) == 0
-              and n.meta[SPEC_META_KEY].placement.kind == "Shard"]
+              and n.meta[SPEC_META_KEY].placement.kind == "shard"]
     rows = {}
     for node in slices:
         start = int(node.args[2])
@@ -688,7 +689,7 @@ def test_nested_weight_slice_keeps_the_shard() -> None:
     propagate_specs(gm, strategy)
 
     spec = inner.meta[SPEC_META_KEY]
-    assert spec.placement == Placement("Shard", 0), spec.placement
+    assert spec.placement == Placement("shard", 0), spec.placement
     # 第一刀取了前 8 行，整段落在持有 [0,8) 的第一台上。
     assert _slice_ranges(inner) == {0: (0, 8)}, _slice_ranges(inner)
     for det in spec.shard_map.values():
@@ -724,7 +725,7 @@ def test_weight_slice_on_the_shard_axis_clips_to_its_span() -> None:
     propagate_specs(gm, strategy)
 
     spec = part.meta[SPEC_META_KEY]
-    assert spec.placement == Placement("Shard", 1), spec.placement
+    assert spec.placement == Placement("shard", 1), spec.placement
     assert _slice_ranges(part) == {0: (1024, 2048), 1: (2048, 3072)}
     for det in spec.shard_map.values():
         assert det.local_shape == (2048, 1024), det.local_shape
@@ -760,7 +761,7 @@ def test_tiled_row_sharded_weight_propagates() -> None:
 
     propagate_specs(gm, strategy)
 
-    assert out.meta[SPEC_META_KEY].placement.kind == "Replicate"
+    assert out.meta[SPEC_META_KEY].placement.kind == "replicate"
 
 
 def test_cat_of_aligned_column_shards_stays_sharded() -> None:
@@ -798,7 +799,7 @@ def test_cat_of_aligned_column_shards_stays_sharded() -> None:
     edges = propagate_specs(gm, strategy)
 
     spec = cat.meta[SPEC_META_KEY]
-    assert spec.placement == Placement("Shard", 2), spec.placement
+    assert spec.placement == Placement("shard", 2), spec.placement
     assert _slice_ranges(cat) == {0: (0, 6), 1: (6, 12)}, _slice_ranges(cat)
     gathered = [e for e in edges if e.dst == cat.name and e.type == "all_gather"]
     assert not gathered, f"切分对齐的拼接仍聚合了 {[e.src for e in gathered]}"
@@ -843,7 +844,7 @@ def test_two_axis_tile_propagates_without_all_gather() -> None:
     assert feature_cats, "没有沿特征维的拼接"
     for cat in feature_cats:
         spec = cat.meta[SPEC_META_KEY]
-        assert spec.placement.kind == "Shard", spec.placement
+        assert spec.placement.kind == "shard", spec.placement
         for det in spec.shard_map.values():
             assert det.start_idx >= 0, det
     gathered = [e for e in edges

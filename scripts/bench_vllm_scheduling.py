@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from profile_execution import profile_vllm  # noqa: E402
+from run_full_pipeline import tiny_llama_dir, vllm_llm_kwargs  # noqa: E402
 
 MAX_SEQ = 32
 MAX_NEW_TOKENS = 2
@@ -44,22 +45,6 @@ CONFIGS = [
 ]
 
 
-def _model_dir(root: Path) -> Path:
-    """存一个微型 Llama；上下文 64，够放下 20 token 的 prompt 与前缀。"""
-    import torch
-    from transformers import LlamaConfig, LlamaForCausalLM
-
-    torch.manual_seed(0)
-    model = LlamaForCausalLM(LlamaConfig(
-        hidden_size=64, intermediate_size=128, num_hidden_layers=4,
-        num_attention_heads=4, num_key_value_heads=4, vocab_size=256,
-        max_position_embeddings=64,
-    )).eval().half()
-    path = root / "tiny-llama"
-    model.save_pretrained(path)
-    return path
-
-
 def _run(model_dir: Path, config: dict) -> dict:
     """按一组配置跑一次生成，返回调度指标。"""
     chunked = bool(config.get("chunked", False))
@@ -73,16 +58,14 @@ def _run(model_dir: Path, config: dict) -> dict:
 
     from backend.vllm_executor import PIMExecutor
 
-    llm = LLM(
-        model=str(model_dir), skip_tokenizer_init=True, dtype="float16",
-        max_model_len=MAX_SEQ, max_num_seqs=config["max_num_seqs"],
+    llm = LLM(**vllm_llm_kwargs(
+        model_dir, MAX_SEQ, PIMExecutor,
+        max_num_seqs=config["max_num_seqs"],
         max_num_batched_tokens=config.get("batched_tokens", MAX_SEQ),
         enable_chunked_prefill=chunked,
         enable_prefix_caching=config["prefix"],
         block_size=config["block_size"],
-        gpu_memory_utilization=0.2,
-        distributed_executor_backend=PIMExecutor,
-    )
+    ))
     # 先跑一条无关 prompt，把首次执行的编译与预热挡在计时之外。
     llm.generate([{"prompt_token_ids": list(range(40, 60))}],
                  SamplingParams(max_tokens=1, temperature=0.0))
@@ -128,7 +111,7 @@ def main() -> int:
 
     results = []
     with tempfile.TemporaryDirectory() as tmp:
-        model_dir = _model_dir(Path(tmp))
+        model_dir = tiny_llama_dir(Path(tmp))
         for config in configs:
             print(f"运行 {config['name']} ...", flush=True)
             results.append(_run(model_dir, config))

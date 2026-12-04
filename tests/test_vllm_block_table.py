@@ -63,7 +63,7 @@ def test_new_request_adopts_vllm_blocks() -> None:
     """新请求直接采用 vLLM 给的块号，不做任何重映射。"""
     worker = _worker()
     worker._add_request(_new_req(blocks=(3,)))
-    assert worker.table.get("r1").blocks.slots == [3]
+    assert worker.table.get("r1").blocks.block_ids == [3]
 
 
 def test_cached_request_appends_new_blocks() -> None:
@@ -71,7 +71,7 @@ def test_cached_request_appends_new_blocks() -> None:
     worker = _worker()
     worker._add_request(_new_req(blocks=(3,)))
     worker._sync_cached(_cached(["r1"], computed=[4], new_blocks=[([7, 8],)]))
-    assert worker.table.get("r1").blocks.slots == [3, 7, 8]
+    assert worker.table.get("r1").blocks.block_ids == [3, 7, 8]
 
 
 def test_resumed_request_replaces_blocks() -> None:
@@ -83,7 +83,7 @@ def test_resumed_request_replaces_blocks() -> None:
     slot.valid_len = 4
     worker._sync_cached(_cached(
         ["r1"], computed=[0], new_blocks=[([5, 6],)], resumed={"r1"}))
-    assert slot.blocks.slots == [5, 6]
+    assert slot.blocks.block_ids == [5, 6]
     assert not slot.is_prefill_done and slot.valid_len == 0
 
 

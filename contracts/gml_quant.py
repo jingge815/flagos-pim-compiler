@@ -184,23 +184,11 @@ def dq_group_size(numel: int, *, is_attention_scores: bool,
 #   [64:104]  未初始化残留，非参数（恒等表该区全 0 仍能正常工作）-> 写 0
 #   [104:144] 填充 -> 写 0
 #
-# 生成函数在 contracts/gml_lut.py：4 张表里 3 张可自行合成
-# （恒等表字节级复现参考产物、倒数表精度反超参考产物），只有 exp 表需拷贝一次。
-# 原先「采样规则未确认所以不提供生成函数」的判断已被硬件规范推翻。
+# 表的曲线拟合在 contracts/pwla.py（pwla_table，按 PWLA_PARAMS 逐表产 288 字节）；
+# contracts/gml_lut.py 保留 LUT 打包布局与恒等表的对拍锚点实现。
 
 LUT_BYTES = 288
 LUT_ENTRY_COUNT = 144
-LUT_ENTRY_DTYPE = "float16"
-
-
-def lut_placeholder() -> bytes:
-    """结构层的占位 LUT：全零。
-
-    注意实物里**没有**全零表。139 个 LUT 的非零项数分布是
-    `{1: 37, 98: 32, 99: 1, 102: 69}`——那 37 个是「仅下标 0 为 1.0」的恒等表，
-    不是空表。所以这个占位值只能用来把结构跑通，不能当成合法产物交付。
-    """
-    return bytes(LUT_BYTES)
 
 
 def lut_identity() -> bytes:

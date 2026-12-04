@@ -131,7 +131,7 @@ def test_rope_phase_count_matches_rope_units() -> None:
     """
     plan = parse_phase_plans(_EXPANDED_ROPE)["rope_three_phases"]
     assert plan.count == 3
-    assert plan.kinds() == ["mul", "mul", "add"]
+    assert [p.phase_kind for p in plan.phases] == ["mul", "mul", "add"]
 
     distinct_blocks = {block for _, block in hw_table.ROPE_UNITS}
     mul_blocks = {b for b in distinct_blocks if not b.startswith(
@@ -151,7 +151,7 @@ def test_dq_reduction_is_a_grouped_absmax() -> None:
     字段。池化单元的分组归约才是这一步的实际硬件行为。
     """
     plan = parse_phase_plans(_EXPANDED_DQ)["dq_four_phases"]
-    assert plan.phases[0].kind == "absmax"
+    assert plan.phases[0].phase_kind == "absmax"
     assert plan.phases[0].op == "pim.global_pool"
 
 
@@ -165,7 +165,7 @@ def test_dq_kinds_match_static_table_semantics() -> None:
     p3 带 `kantor_mode=fp2int_converter`，与这里的 kind 一一对应。
     """
     plan = parse_phase_plans(_EXPANDED_DQ)["dq_four_phases"]
-    assert plan.kinds() == ["absmax", "identity", "reciprocal", None]
+    assert [p.phase_kind for p in plan.phases] == ["absmax", "identity", "reciprocal", None]
     assert plan.phases[3].op == "pim.quantize"
     assert DQ_PHASES[3]["kantor_mode"] == "fp2int_converter"
     assert DQ_PHASES[2]["activation_special_operators"] == 4
@@ -174,7 +174,7 @@ def test_dq_kinds_match_static_table_semantics() -> None:
 def test_softmax_kinds_match_static_table_semantics() -> None:
     """五相语义：max -> exp -> 求和 -> 倒数 -> 归一化。"""
     plan = parse_phase_plans(_EXPANDED_SOFTMAX)["softmax_five_phases"]
-    assert plan.kinds() == ["max", "exp", "add", "reciprocal", "mul"]
+    assert [p.phase_kind for p in plan.phases] == ["max", "exp", "add", "reciprocal", "mul"]
     # 静态表的 p3 同样是倒数那一相。
     assert SOFTMAX_PHASES[3]["activation_special_operators"] == 4
 
@@ -202,7 +202,7 @@ def test_dq_p1_parses_flp_and_activation_mode() -> None:
 
     sm = parse_phase_plans(_EXPANDED_SOFTMAX)["softmax_five_phases"]
     # 两次归约在向量单元，两次查表在激活块，末尾的归一化乘在合成块。
-    assert sm.units() == ["vpu", "activation", "vpu", "activation", "combiner"]
+    assert [p.unit for p in sm.phases] == ["vpu", "activation", "vpu", "activation", "combiner"]
     assert sm.phases[1].transpose_type == 1
     assert sm.phases[3].transpose_type == 2
 
@@ -214,7 +214,7 @@ def test_stabilization_sub_is_not_a_phase() -> None:
     """
     plan = parse_phase_plans(_EXPANDED_SOFTMAX)["softmax_five_phases"]
     assert plan.count == 5
-    assert "sub" not in [p.kind for p in plan.phases]
+    assert "sub" not in [p.phase_kind for p in plan.phases]
 
 
 def test_layout_reshape_is_not_a_phase() -> None:
@@ -297,7 +297,9 @@ module {
 """
     plan = parse_phase_plans(text)["gate_matmul"]
     assert plan.count == 0, "单相算子不能被算成相位"
-    assert plan.flp == (10, 17, 3)
+    # flp 访问器已删，直读 op_attrs（键序：min-exp、max-exp、mantisa）。
+    assert (plan.op_attrs["flp-min-exp"], plan.op_attrs.get("flp-max-exp", 0),
+            plan.op_attrs.get("flp-mantisa", 0)) == (10, 17, 3)
     # `floating_point_32` 是 32 位累加通路的模式，对应卡值 2。
     assert plan.op_attrs["fpsu-mode"] == 2
     assert plan.op_attrs["activation-mode"] == 0

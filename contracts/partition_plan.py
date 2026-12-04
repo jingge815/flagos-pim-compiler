@@ -113,19 +113,6 @@ class PartitionPlan:
                 if any(value < 0 for value in entry):
                     raise ValueError(f"dpu_to_cluster 的编号不能为负：{entry!r}")
 
-    def clusters_of_stage(self, stage: int) -> tuple[tuple[int, int], ...]:
-        """返回某个流水段的 DPU 各自落在哪个 ClusterPU。
-
-        用于核对"同段是否共用一个 Cluster"——共用则段内通信走
-        PIM_Intra_Cluster（512 GB/s），否则走 PIM_Inter_Cluster（128 GB/s）。
-        """
-        if self.dpu_to_cluster is None:
-            raise ValueError("这份方案没有 dpu_to_cluster，无法回答段内 Cluster 归属")
-        if not 0 <= stage < self.num_stages:
-            raise ValueError(f"stage={stage} 越界 [0,{self.num_stages})")
-        width = self.tp_width
-        return tuple(self.dpu_to_cluster[stage * width : (stage + 1) * width])
-
     @property
     def tp_width(self) -> int:
         """段内张量并行宽度（1 = 纯流水）。"""

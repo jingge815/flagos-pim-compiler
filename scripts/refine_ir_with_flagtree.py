@@ -73,7 +73,7 @@ def main() -> int:
     if args.ir_level != "oplevel":
         from genesim_bridge import assert_pim_passes_available, prepare_triton_env
 
-        prepare_triton_env(pim=args.ir_level == "pimir")
+        prepare_triton_env()
         if args.ir_level == "pimir":
             assert_pim_passes_available()
 
@@ -90,13 +90,13 @@ def main() -> int:
     sidecar = export_costs_to_genesim(
         ir_path=Path(args.ir),
         out_ir_path=Path(args.out_ir),
-        sidecar_path=Path(args.sidecar),
+        cost_ext_path=Path(args.sidecar),
         seq_len=args.seq_len,
         cross_validate=args.ir_level != "oplevel",
         ir_level=args.ir_level,
         local_shapes=local_shapes,
         # 融合清单只读 --fusion-from：折没折激活由图编译器决定，与形状口径无关。
-        placement_sidecar=(
+        placement_file=(
             Path(args.fusion_from) if args.fusion_from else None
         ),
     )

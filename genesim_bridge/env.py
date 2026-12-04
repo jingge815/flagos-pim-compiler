@@ -8,7 +8,7 @@ from pathlib import Path
 from .paths import describe, flagtree_nvidia_backend
 
 
-def prepare_triton_env(pim: bool = False) -> None:
+def prepare_triton_env() -> None:
     """设置 Triton 使用的 CUDA 头文件和 ``ptxas`` 路径。"""
     _add_cuda_toolchain(flagtree_nvidia_backend())
 

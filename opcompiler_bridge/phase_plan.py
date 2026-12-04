@@ -147,7 +147,7 @@ class Phase:
     op: str                 # `pim.lut` / `pim.reduce_axis` / `pim.quantize` / `pim.eltwise`
     unit: str               # `vpu` / `cstl` / `nmu`
     bytes: int              # 逻辑缓冲字节数
-    kind: str | None = None  # `absmax` / `exp` / `reciprocal` / `mul` ...
+    phase_kind: str | None = None  # `absmax` / `exp` / `reciprocal` / `mul` ...
     force_consecutive: bool = False
     rotate_half: bool = False
     flp_min: int | None = None
@@ -181,21 +181,6 @@ class PhasePlan:
     @property
     def count(self) -> int:
         return len(self.phases)
-
-    @property
-    def flp(self) -> tuple[int, int, int] | None:
-        """单相算子的 FLP 窗口，取不到返回 None。"""
-        if "flp-min-exp" not in self.op_attrs:
-            return None
-        return (self.op_attrs["flp-min-exp"],
-                self.op_attrs.get("flp-max-exp", 0),
-                self.op_attrs.get("flp-mantisa", 0))
-
-    def units(self) -> list[str]:
-        return [p.unit for p in self.phases]
-
-    def kinds(self) -> list[str | None]:
-        return [p.kind for p in self.phases]
 
 
 def parse_phase_plans(pimir_text: str) -> dict[str, PhasePlan]:
@@ -251,7 +236,7 @@ def parse_phase_plans(pimir_text: str) -> dict[str, PhasePlan]:
                 op=op_match.group(1) if op_match else "",
                 unit=unit,
                 bytes=phase_bytes,
-                kind=kind_match.group(1) if kind_match else None,
+                phase_kind=kind_match.group(1) if kind_match else None,
                 force_consecutive=consecutive,
                 rotate_half=_ROTATE_HALF in line,
                 flp_min=attrs.get("flp-min-exp"),

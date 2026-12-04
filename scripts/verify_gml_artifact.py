@@ -39,6 +39,7 @@ from contracts.gml_quant import (
     LUT_BYTES,
     WEIGHT_GROUP_SIZE,
 )
+from gml_bridge.export import _element_count
 from gml_bridge.phase_data import (
     DQ_PHASE0_BIAS,
     DQ_PHASE1_SCALE,
@@ -68,15 +69,6 @@ class Report:
         total = len(self.passed) + len(self.failed)
         print(f"\n{len(self.passed)}/{total} 项通过")
         return 1 if self.failed else 0
-
-
-def _element_count(dims: str) -> int:
-    if dims == "unknown":
-        return 0
-    count = 1
-    for part in dims.split("x"):
-        count *= int(part)
-    return count
 
 
 def check_parses_with_networkx(gml_path: Path, report: Report) -> None:

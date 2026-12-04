@@ -17,7 +17,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from genesim_bridge.paths import genesim_root
-from scripts.run_full_pipeline import limited_config, step_e_simulate
+from scripts.run_full_pipeline import prepare_simulation_config, step_e_simulate
 
 # 与流水线默认配置一致：tp2_pp4，按算子编译器实测的分块算成本。
 _CONFIG = "sim_llama2_7b_pp_tp2pp4_globalcost.yaml"
@@ -70,8 +70,8 @@ def test_default_request_count_follows_the_config() -> None:
     assert args.max_requests is None, args.max_requests
 
 
-def test_limited_config_caps_the_request_count(tmp_path: Path) -> None:
-    """默认只仿 1 个请求，覆盖 prefill 与 decode 即可。
+def test_simulation_config_can_cap_the_request_count(tmp_path: Path) -> None:
+    """收短仿真的入口是 prepare_simulation_config 的 max_requests 参数。
 
     10 个请求共 8084 个 token，仿真要二十多分钟。第 1 个请求是 726 个输入
     token、69 个输出 token，两种阶段都有。原配置不能改，genesim 仓的 yaml
@@ -79,7 +79,7 @@ def test_limited_config_caps_the_request_count(tmp_path: Path) -> None:
     """
     genesim = genesim_root()
     source = genesim / "conf" / _CONFIG
-    out = limited_config(source, tmp_path / "conf", max_requests=1)
+    out = prepare_simulation_config(source, tmp_path / "conf", max_requests=1)
     import yaml
     loaded = yaml.safe_load(out.read_text())
     assert loaded["trace"]["num_requests"] == 1

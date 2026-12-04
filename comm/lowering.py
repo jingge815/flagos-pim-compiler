@@ -238,11 +238,3 @@ def scatter(entry: CommPlanEntry, engine: DmaEngine, host_buf: np.ndarray,
     flat = np.ascontiguousarray(host_buf, dtype=entry.dtype).reshape(-1)
     _check_host_size(entry, flat, rows)
     _writeback(entry, engine, flat, rows)
-
-
-def broadcast(entry: CommPlanEntry, engine: DmaEngine, host_buf: np.ndarray,
-             rows: int | None = None) -> None:
-    """将主机数组完整复制到条目列出的各 DPU。"""
-    flat = np.ascontiguousarray(host_buf, dtype=entry.dtype).reshape(-1)
-    _check_host_size(entry, flat, rows)
-    _writeback(entry, engine, flat, rows)

@@ -223,7 +223,7 @@ def test_first_rope_also_emits_dq() -> None:
     report = emit_oplevel_mlir(_graph_with(build))
     by_node: dict[str, set[str]] = {}
     for op in report.ops:
-        by_node.setdefault(op.fx_name, set()).add(op.kind)
+        by_node.setdefault(op.fx_name, set()).add(op.category)
 
     # Q 路发 RoPE + DQ，K 路只发 RoPE（add 写 cache）。
     assert by_node["rope_q"] == {"rope", "dq"}
@@ -242,7 +242,7 @@ def test_first_rope_emits_dq() -> None:
         node.meta[ROPE_META_KEY] = RopeMatch(source=src, cos=cos, sin=sin)
 
     report = emit_oplevel_mlir(_graph_with(build))
-    assert sorted(op.kind for op in report.ops) == ["dq", "rope"]
+    assert sorted(op.category for op in report.ops) == ["dq", "rope"]
 
 
 def test_dynamic_shape_is_skipped_not_guessed() -> None:
@@ -273,7 +273,7 @@ def test_expected_phase_counts_match_reference() -> None:
         rope.meta[ROPE_META_KEY] = RopeMatch(source=src, cos=cos, sin=sin)
 
     report = emit_oplevel_mlir(_graph_with(build))
-    expected = {op.kind: op.expected_phases for op in report.ops}
+    expected = {op.category: op.expected_phases for op in report.ops}
     assert expected == {"dq": 4, "softmax": 5, "rope": 3}
 
 
@@ -304,7 +304,8 @@ def test_real_llama_b_path_fuses_every_gate_activation() -> None:
 
     from gml_bridge.export import fuse_for_gml
     from graph.partition import partition_graph
-    from opcompiler_bridge.phase_source import _run_passes, opcompiler_available
+    from opcompiler_bridge.phase_source import (
+        PASS_PIPELINE, _run_passes, opcompiler_available, triton_opt_path)
     from runtime.compile import export_annotated_graph
 
     if not opcompiler_available():
@@ -325,7 +326,8 @@ def test_real_llama_b_path_fuses_every_gate_activation() -> None:
         "发射器没有把门控激活发成独立 pim.lut，B 路融合没有对象"
     assert "activation = #pim.act_spec" not in report.text, \
         "发射端不该预先写好 activation，否则算子层融合只是空跑"
-    expanded = _run_passes(report.text)
+    expanded = _run_passes(triton_opt_path(), report.text,
+                           list(PASS_PIPELINE), "相位展开")
     matmuls = [line for line in expanded.splitlines() if "pim.matmul" in line]
     fused = expanded.count("activation = #pim.act_spec<kind = silu>")
     assert fused == layers, (fused, matmuls)

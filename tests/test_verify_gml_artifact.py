@@ -41,7 +41,9 @@ _SEQ_LEN = 16
 @pytest.fixture(scope="module")
 def artifact_dir(tmp_path_factory) -> Path:
     """产出一份正常的 GML + .bin，供各项检查作为基线。"""
-    from gml_bridge.export import export_graph, write_artifact, write_runtime_files
+    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
+    from gml_bridge.export import (
+        fuse_for_gml, serialize_gml, write_artifact, write_runtime_files)
     from runtime.compile import export_annotated_graph
 
     torch.manual_seed(0)
@@ -58,7 +60,8 @@ def artifact_dir(tmp_path_factory) -> Path:
         model, _SEQ_LEN, position_ids, dtype=torch.float32)
 
     out_dir = tmp_path_factory.mktemp("artifact")
-    artifact = export_graph(graph)
+    artifact = serialize_gml(graph, fuse_for_gml(graph),
+                             hardware=DEFAULT_HARDWARE_CONFIG)
     write_artifact(artifact, out_dir)
     write_runtime_files(artifact, out_dir, gm=graph)
     return out_dir
@@ -303,11 +306,9 @@ def slot_layout_dir(tmp_path_factory) -> Path:
     不必加载 7B 权重。落盘尺寸取 `CompileSlots`（seq=1024、nh=32、hd=128），
     不是导出图的 seq_len=16。
     """
+    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
     from gml_bridge.export import (
-        export_graph,
-        write_artifact,
-        write_runtime_files,
-    )
+        fuse_for_gml, serialize_gml, write_artifact, write_runtime_files)
     from runtime.compile import export_annotated_graph
 
     torch.manual_seed(0)
@@ -324,7 +325,8 @@ def slot_layout_dir(tmp_path_factory) -> Path:
         model, _SEQ_LEN, position_ids, dtype=torch.float32)
 
     out_dir = tmp_path_factory.mktemp("slot-layout")
-    artifact = export_graph(graph)
+    artifact = serialize_gml(graph, fuse_for_gml(graph),
+                             hardware=DEFAULT_HARDWARE_CONFIG)
     write_artifact(artifact, out_dir)
     write_runtime_files(artifact, out_dir, gm=graph)
     return out_dir

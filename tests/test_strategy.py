@@ -33,7 +33,7 @@ def test_tensor_parallel_covers_every_dpu_in_one_stage() -> None:
     for layer in range(32):
         assert strategy.dpus_of_layer(layer, 32) == tuple(range(8))
         assert strategy.stage_of_layer(layer, 32) == 0
-    assert strategy.layers_of_dpu(3, 32) == list(range(32))
+    assert strategy.layers_of_stage(0, 32) == list(range(32))
 
 
 def test_pure_pipeline_gives_each_dpu_one_stage_and_a_layer_slice() -> None:
@@ -46,8 +46,8 @@ def test_pure_pipeline_gives_each_dpu_one_stage_and_a_layer_slice() -> None:
     assert strategy.dpus_of_layer(3, 32) == (0,)
     assert strategy.dpus_of_layer(4, 32) == (1,)
     assert strategy.dpus_of_layer(31, 32) == (7,)
-    assert strategy.layers_of_dpu(0, 32) == [0, 1, 2, 3]
-    assert strategy.layers_of_dpu(7, 32) == [28, 29, 30, 31]
+    assert strategy.layers_of_stage(0, 32) == [0, 1, 2, 3]
+    assert strategy.layers_of_stage(7, 32) == [28, 29, 30, 31]
 
 
 def test_hybrid_splits_layers_across_stages_and_tensors_within() -> None:
@@ -58,8 +58,8 @@ def test_hybrid_splits_layers_across_stages_and_tensors_within() -> None:
     assert strategy.dpus_of_layer(0, 32) == (0, 1, 2, 3)
     assert strategy.dpus_of_layer(15, 32) == (0, 1, 2, 3)
     assert strategy.dpus_of_layer(16, 32) == (4, 5, 6, 7)
-    assert strategy.layers_of_dpu(2, 32) == list(range(16))
-    assert strategy.layers_of_dpu(6, 32) == list(range(16, 32))
+    assert strategy.layers_of_stage(0, 32) == list(range(16))
+    assert strategy.layers_of_stage(1, 32) == list(range(16, 32))
 
 
 @pytest.mark.parametrize("num_stages", [1, 2, 4, 8])
@@ -74,11 +74,10 @@ def test_partition_is_exact_every_dpu_and_layer_belongs_to_one_stage(num_stages:
         seen_layers.extend(strategy.layers_of_stage(stage, 32))
     assert sorted(seen_dpus) == list(range(8))  # 无重复、无遗漏
     assert sorted(seen_layers) == list(range(32))
-    # DPU 与流水段的双向映射。
+    # 每台 DPU 恰属一个流水段。
     for dpu_id in range(8):
-        stage = strategy.stage_of_dpu(dpu_id)
-        assert dpu_id in strategy.dpus_of_stage(stage)
-        assert strategy.layers_of_dpu(dpu_id, 32) == strategy.layers_of_stage(stage, 32)
+        hosts = [s for s in range(num_stages) if dpu_id in strategy.dpus_of_stage(s)]
+        assert len(hosts) == 1
 
 
 def test_physical_dpu_ids_are_grouped_in_given_order() -> None:
@@ -87,8 +86,6 @@ def test_physical_dpu_ids_are_grouped_in_given_order() -> None:
 
     assert strategy.dpus_of_stage(0) == (5, 2)
     assert strategy.dpus_of_stage(1) == (7, 3)
-    assert strategy.stage_of_dpu(2) == 0
-    assert strategy.stage_of_dpu(7) == 1
 
 
 @pytest.mark.parametrize("dpu_ids", [(), (2,), (2, 2), (2, -1)])
@@ -194,7 +191,7 @@ def test_shard_strategy_ep_width() -> None:
     assert s.tp_width == 1
     assert s.kind == "pipeline"
     assert s.dpus_of_stage(0) == (0, 1, 2, 3)  # 段宽 = 16/4 = 4，与 tp_width 解耦
-    assert s.stage_of_dpu(5) == 1
+    assert s.dpus_of_stage(1) == (4, 5, 6, 7)
     # 默认 ep_width=1：与既有行为完全一致。
     classic = ShardStrategy(name="tp4_pp2", num_dpus=8, num_stages=2)
     assert classic.tp_width == 4 and classic.dpus_of_stage(0) == (0, 1, 2, 3)

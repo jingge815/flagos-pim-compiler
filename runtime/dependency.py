@@ -41,8 +41,8 @@ def war_waits(
 def fold_waits(waits: Iterable[int], lane_of: dict[int, int | None]) -> list[int]:
     """同 DPU 只保留最后一条前驱；host 命令逐条保留。
 
-    静态计划生成（`_PlanBuilder.append`）与运行期 shadow 校验
-    （`address_waits`）共用本实现，折叠规则是唯一真源，不得另写副本。
+    静态计划生成（`_PlanBuilder.append`）用本实现，折叠规则是唯一真源，
+    不得另写副本。
     """
     last: dict[tuple, int] = {}
     for cid in waits:
@@ -51,44 +51,3 @@ def fold_waits(waits: Iterable[int], lane_of: dict[int, int | None]) -> list[int
         if cid > last.get(key, -1):
             last[key] = cid
     return sorted(last.values())
-
-
-def address_waits(commands: Iterable[Command]) -> dict[int, list[int]]:
-    """按计划顺序重算地址区间依赖（RAW/WAW/WAR），供运行期调度做 shadow 校验。
-
-    这里只覆盖由 `reads/writes` 能推出的依赖；host 闭包经 `resolve_node` 产生的
-    数据依赖仍以计划的 `waits` 为准，二者在调用方合并。
-    """
-    writers: dict[tuple, list[tuple[Access, int]]] = {}
-    readers: dict[tuple, list[tuple[Access, int]]] = {}
-    lane_of: dict[int, int | None] = {}
-    result: dict[int, list[int]] = {}
-    for cmd in commands:
-        waits = set(deps_of(cmd.reads, writers))
-        waits.update(deps_of(cmd.writes, writers))
-        for write in cmd.writes:
-            for read, cid in readers.get(write.loc, []):
-                if overlap(write, read):
-                    waits.add(cid)
-        result[cmd.id] = fold_waits(waits, lane_of)
-        for read in cmd.reads:
-            readers.setdefault(read.loc, []).append((read, cmd.id))
-        for write in cmd.writes:
-            writers.setdefault(write.loc, []).append((write, cmd.id))
-            # 新写覆盖旧值后，旧读者不再影响后续写者的 WAR 判定。
-            readers[write.loc] = [
-                (read, cid) for read, cid in readers.get(write.loc, [])
-                if not overlap(write, read)]
-        lane_of[cmd.id] = cmd.dpu_id
-    return result
-
-
-def address_wait_gaps(commands: Iterable[Command],
-                      runtime: dict[int, list[int]]) -> list[str]:
-    """返回运行期地址依赖中不在静态 `waits` 里的命令；空表示 shadow 通过。"""
-    gaps = []
-    for cmd in commands:
-        extra = set(runtime.get(cmd.id, ())) - set(cmd.waits)
-        if extra:
-            gaps.append(f"cmd {cmd.id} 的运行期地址依赖 {sorted(extra)} 不在静态 waits 里")
-    return gaps

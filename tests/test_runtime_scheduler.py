@@ -13,10 +13,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from backend.hal_numpy import Event, NumpyBackend, NumpyBackendConfig
+from backend.hal_numpy import Event, ExecutionContext, NumpyBackend, NumpyBackendConfig
 from contracts.exec_plan import Command, ExecutionPlan
 from graph.spec_prop import propagate_specs
-from runtime.dependency import address_wait_gaps, address_waits
 from runtime.executor import execute_plan
 from runtime.kernels import register_all
 from tests.test_exec_plan_gen import (
@@ -89,16 +88,6 @@ def _gate_plan() -> ExecutionPlan:
     ])
 
 
-def test_address_waits_are_a_subset_of_static_waits() -> None:
-    gm, nodes_by_key, _ = _built_appendix_a()
-    del nodes_by_key
-    edges = propagate_specs(gm, _appendix_a_config())
-    compiled, _ = _plan_and_compile(gm, edges)
-    runtime = address_waits(compiled.plan.commands)
-    assert address_wait_gaps(compiled.plan.commands, runtime) == []
-    assert any(runtime.values()), "附录 A 计划应至少有一条地址依赖"
-
-
 def test_dynamic_execution_matches_reference_on_appendix_a() -> None:
     gm, nodes_by_key, _ = _built_appendix_a()
     for node in gm.graph.nodes:
@@ -127,8 +116,10 @@ def test_dynamic_execution_matches_reference_on_appendix_a() -> None:
             backend.write_local(
                 dpu_id, w2_off,
                 w2n[:, dpu_id * 3:(dpu_id + 1) * 3].astype(np.float32))
-        execute_plan(compiled.plan, backend, values={"x": x_val.numpy()})
-        return backend.result_of(compiled.output_cmd_id)
+        ctx = ExecutionContext()
+        execute_plan(compiled.plan, backend, ctx=ctx,
+                     values={"x": x_val.numpy()})
+        return ctx.events[compiled.output_cmd_id].future.result()
 
     got = run()
     ref = torch.nn.functional.layer_norm(
@@ -145,7 +136,7 @@ def test_scheduler_submits_all_commands_in_plan_order() -> None:
     hal = _FakeHAL(gate_future)
     from runtime.scheduler import EventScheduler
 
-    scheduler = EventScheduler(_gate_plan(), hal)
+    scheduler = EventScheduler(_gate_plan(), hal, ExecutionContext())
     thread = threading.Thread(target=scheduler._loop, daemon=True)
     thread.start()
     assert hal.submitted_event.wait(1.0)
@@ -162,7 +153,7 @@ def test_submit_error_surfaces_from_wait() -> None:
 
     boom = RuntimeError("提交失败")
     hal = _FailingHAL(_done_future(), fail_at=1, exc=boom)
-    scheduler = EventScheduler(_gate_plan(), hal)
+    scheduler = EventScheduler(_gate_plan(), hal, ExecutionContext())
     with pytest.raises(RuntimeError) as excinfo:
         scheduler.run()
     assert excinfo.value is boom
@@ -175,7 +166,7 @@ def test_execution_error_surfaces_from_wait() -> None:
 
     boom = RuntimeError("内核执行失败")
     hal = _FailingHAL(_done_future(), fail_at=2, exc=boom, fail_in_future=True)
-    scheduler = EventScheduler(_gate_plan(), hal)
+    scheduler = EventScheduler(_gate_plan(), hal, ExecutionContext())
     with pytest.raises(RuntimeError) as excinfo:
         scheduler.run()
     assert excinfo.value is boom
@@ -191,7 +182,7 @@ def test_plan_with_unknown_wait_is_rejected() -> None:
         Command(1, "host_op", None, {"node": "b"}, waits=[7]),
     ])
     with pytest.raises(ValueError, match="不存在的命令"):
-        EventScheduler(bad, _FakeHAL(_done_future()))
+        EventScheduler(bad, _FakeHAL(_done_future()), ExecutionContext())
 
 
 def test_validation_cache_drops_collected_plans() -> None:
@@ -203,7 +194,7 @@ def test_validation_cache_drops_collected_plans() -> None:
 
     plan = ExecutionPlan([Command(0, "host_op", None, {"node": "a"})])
     key = id(plan)
-    EventScheduler(plan, _FakeHAL(_done_future()))
+    EventScheduler(plan, _FakeHAL(_done_future()), ExecutionContext())
     assert key in scheduler_module._VALIDATED
     del plan
     gc.collect()

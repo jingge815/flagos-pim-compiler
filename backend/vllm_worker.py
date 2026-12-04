@@ -338,7 +338,7 @@ class PIMWorker(WorkerBase):
         """每步累加指标，按 `PIM_LOG_STEPS` 的间隔打印一行。"""
         if self.stats is None:
             return
-        self.stats.record(scheduled, width=width, slots=self.table.active_slots())
+        self.stats.record(scheduled, width=width, requests=self.table.active_slots())
         if self.stats.steps % self.stats_interval == 0:
             logger.info(self.stats.format())
 
@@ -409,10 +409,10 @@ class PIMWorker(WorkerBase):
         req_ids = list(scheduler_output.num_scheduled_tokens)
         scheduled = dict(scheduler_output.num_scheduled_tokens)
         for req_id in req_ids:
-            slot = self.table.get(req_id)
+            req = self.table.get(req_id)
             # retain 恢复的请求在重放窗口内会带多 token 的「prefill」调度，
             # 这些 token 已在本机 KV 里，不算解码步违规。
-            if (slot.is_prefill_done and not slot.replay_remaining
+            if (req.is_prefill_done and not req.replay_remaining
                     and scheduled[req_id] != 1):
                 raise RuntimeError(
                     f"请求 {req_id} 解码步调度了 {scheduled[req_id]} 个 token，只支持 1 个")
@@ -460,23 +460,23 @@ class PIMWorker(WorkerBase):
             prompt_logprobs_dict={rid: None for rid in req_ids},
         )
 
-    def _add_request(self, req) -> None:
+    def _add_request(self, vllm_req) -> None:
         """注册新请求的采样状态与 vLLM 分配的块号。
 
         `num_computed_tokens` 是前缀缓存命中的长度：这段 KV 已经在共享块里，
         本请求只从它之后开始写，否则会覆盖别的请求正在用的块。
         """
-        validate_new_request(req)
-        if req.sampling_params is None:
-            raise ValueError(f"请求 {req.req_id} 没有采样参数，PIM 后端只支持生成任务")
-        config = SamplingConfig.from_vllm(req.sampling_params)
-        slot = self.table.add_request(
-            req.req_id, list(req.prompt_token_ids), eos_id=self.eos_id,
-            block_ids=list(req.block_ids[0]))
-        slot.valid_len = int(req.num_computed_tokens)
-        self._samplers[req.req_id] = RequestSampler(config)
-        self._prompt_ids[req.req_id] = list(req.prompt_token_ids)
-        self._output_ids[req.req_id] = []
+        validate_new_request(vllm_req)
+        if vllm_req.sampling_params is None:
+            raise ValueError(f"请求 {vllm_req.req_id} 没有采样参数，PIM 后端只支持生成任务")
+        config = SamplingConfig.from_vllm(vllm_req.sampling_params)
+        req = self.table.add_request(
+            vllm_req.req_id, list(vllm_req.prompt_token_ids), eos_id=self.eos_id,
+            block_ids=list(vllm_req.block_ids[0]))
+        req.valid_len = int(vllm_req.num_computed_tokens)
+        self._samplers[vllm_req.req_id] = RequestSampler(config)
+        self._prompt_ids[vllm_req.req_id] = list(vllm_req.prompt_token_ids)
+        self._output_ids[vllm_req.req_id] = []
 
     def _forget_request(self, req_id: str) -> None:
         """请求结束时清掉采样状态与影子快照；未注册过的请求号直接忽略。"""
@@ -516,103 +516,103 @@ class PIMWorker(WorkerBase):
         return LogprobsLists(token_ids, logprobs, ranks, None)
 
     def _step(
-        self, req_id: str, slot_index: int = 0, logprobs_width: int | None = None,
+        self, req_id: str, window_index: int = 0, logprobs_width: int | None = None,
         scheduled: int | None = None,
     ) -> tuple[int | None, SampleResult | None]:
-        """执行一个请求的一步，使用第 `slot_index` 号激活/块表窗口。
+        """执行一个请求的一步，使用第 `window_index` 号激活/块表窗口。
 
         prefill 未完成时只写 KV、不采样，返回 `(None, None)`：vLLM 对还在
         prefill 的请求期望空 token 列表。retain 恢复的重放窗口同理：vLLM
-        认为 computed=0 会整段重排，这些 token 已在本机 KV 里，直接吃掉
+        认为 vllm_computed=0 会整段重排，这些 token 已在本机 KV 里，直接吃掉
         调度额度、不执行也不采样。
         """
-        slot = self.table.get(req_id)
-        if slot.replay_remaining > 0:
+        req = self.table.get(req_id)
+        if req.replay_remaining > 0:
             # vLLM 的整段重排调度里，已在本机 KV 的部分直接吃掉；但重放
-            # 末行必须真正执行并采样——vLLM 在 computed 顶到 num_tokens 的
+            # 末行必须真正执行并采样——vLLM 在 vllm_computed 顶到 num_tokens 的
             # 那一步等着收 token，全吃空会让它永远排空步（死循环）。
-            eat = min(int(scheduled or 0), slot.replay_remaining)
-            slot.replay_remaining -= eat
+            eat = min(int(scheduled or 0), req.replay_remaining)
+            req.replay_remaining -= eat
             left = int(scheduled or 0) - eat
             if left > 0:
-                if slot.is_prefill_done:
-                    return self._decode_step(slot, slot_index, logprobs_width)
-                return self._prefill_step(slot, left, slot_index, logprobs_width)
+                if req.is_prefill_done:
+                    return self._decode_step(req, window_index, logprobs_width)
+                return self._prefill_step(req, left, window_index, logprobs_width)
             return None, None
-        if not slot.is_prefill_done:
-            return self._prefill_step(slot, scheduled, slot_index, logprobs_width)
-        return self._decode_step(slot, slot_index, logprobs_width)
+        if not req.is_prefill_done:
+            return self._prefill_step(req, scheduled, window_index, logprobs_width)
+        return self._decode_step(req, window_index, logprobs_width)
 
     def _prefill_step(
-        self, slot, scheduled: int | None, slot_index: int,
+        self, req, scheduled: int | None, window_index: int,
         logprobs_width: int | None,
     ) -> tuple[int | None, SampleResult | None]:
         """跑一段 prefill；本段跑完整个 prompt 才采样。"""
-        pos = slot.valid_len
-        remaining = len(slot.prompt_ids) - pos
+        pos = req.valid_len
+        remaining = len(req.prompt_ids) - pos
         if scheduled is None or scheduled > remaining:
             scheduled = remaining
-        chunk = slot.prompt_ids[pos:pos + scheduled]
+        chunk = req.prompt_ids[pos:pos + scheduled]
         logits = prefill_chunk(
-            self.compiled, self.hal, slot, chunk, pos, causal_mask_of,
-            slot_index=slot_index)
-        if slot.valid_len < len(slot.prompt_ids):
+            self.compiled, self.hal, req, chunk, pos, causal_mask_of,
+            window_index=window_index)
+        if req.valid_len < len(req.prompt_ids):
             return None, None
-        slot.is_prefill_done = True
-        token, result = self._sample(slot, logits[0, len(chunk) - 1], logprobs_width)
-        # 首个生成 token 也要记进 slot，解码步拿它当输入。
-        slot.generated.append(token)
+        req.is_prefill_done = True
+        token, result = self._sample(req, logits[0, len(chunk) - 1], logprobs_width)
+        # 首个生成 token 也要记进 req，解码步拿它当输入。
+        req.generated.append(token)
         return token, result
 
     def _decode_step(
-        self, slot, slot_index: int, logprobs_width: int | None,
+        self, req, window_index: int, logprobs_width: int | None,
     ) -> tuple[int, SampleResult]:
         """解码一个 token：把上一步的 token 喂进去，采样出下一个。"""
         captured: list[SampleResult] = []
 
         def sample_fn(logits) -> int:
-            token, result = self._sample(slot, logits, logprobs_width)
+            token, result = self._sample(req, logits, logprobs_width)
             captured.append(result)
             return token
 
         step_request(
-            self.compiled, self.hal, slot, causal_mask_of,
-            sample_fn=sample_fn, slot_index=slot_index)
+            self.compiled, self.hal, req, causal_mask_of,
+            sample_fn=sample_fn, window_index=window_index)
         return captured[-1].token_id, captured[-1]
 
-    def _sample(self, slot, logits, logprobs_width: int | None):
+    def _sample(self, req, logits, logprobs_width: int | None):
         """在主机侧采样一个 token，并记进该请求的输出序列。"""
-        result = self._samplers[slot.request_id].sample(
-            logits, self._prompt_ids[slot.request_id],
-            self._output_ids[slot.request_id], logprobs_width=logprobs_width)
-        self._output_ids[slot.request_id].append(result.token_id)
+        result = self._samplers[req.request_id].sample(
+            logits, self._prompt_ids[req.request_id],
+            self._output_ids[req.request_id], logprobs_width=logprobs_width)
+        self._output_ids[req.request_id].append(result.token_id)
         return result.token_id, result
 
     def _sync_cached(self, scheduler_output: SchedulerOutput) -> None:
         """按 vLLM 的块号刷新 cached 请求；被抢占的请求从头或从缓存长度续算。"""
         cached = scheduler_output.scheduled_cached_reqs
         for index, req_id in enumerate(cached.req_ids):
-            slot = self.table.get(req_id)
-            computed = cached.num_computed_tokens[index]
+            req = self.table.get(req_id)
+            vllm_computed = cached.num_computed_tokens[index]
             resumed = req_id in cached.resumed_req_ids
             # 抢占恢复：块被 vLLM 收回。有影子快照就把 KV 拷回新块号、跳过
             # 重算（vLLM 仍会整段重排调度，replay_remaining 把它们吃掉）；
             # 否则按它重新给的块重算，命中前缀缓存时从缓存长度接着写。
             if resumed and req_id in self._shadow:
-                self._restore_from_shadow(slot, cached, index)
+                self._restore_from_shadow(req, cached, index)
                 continue
-            # 重放窗口内本机 valid_len（影子长度）合法地高于 vLLM 的 computed，
+            # 重放窗口内本机 valid_len（影子长度）合法地高于 vLLM 的 vllm_computed，
             # 不是回退状态，不能 reset——否则 retain 被下一步悄悄撤销。
-            if (resumed or computed < slot.valid_len) and not slot.replay_remaining:
-                self.recomputed_tokens += max(0, slot.valid_len - computed)
-                slot.reset(list(cached.all_token_ids[req_id]), computed)
+            if (resumed or vllm_computed < req.valid_len) and not req.replay_remaining:
+                self.recomputed_tokens += max(0, req.valid_len - vllm_computed)
+                req.reset(list(cached.all_token_ids[req_id]), vllm_computed)
             new_blocks = cached.new_block_ids[index]
             if new_blocks:
                 # 外层元组按 KV 分组，PIM 只有一组，取第 0 组。
-                slot.blocks.adopt(list(new_blocks[0]), replace=resumed)
+                req.blocks.adopt(list(new_blocks[0]), replace=resumed)
             # 影子还没排空的恢复请求：vLLM 每步追加的新块接着承接影子尾部。
             shadow = self._shadow.get(req_id)
-            if shadow is not None and self._drain_shadow(slot, shadow):
+            if shadow is not None and self._drain_shadow(req, shadow):
                 self._shadow.pop(req_id)
 
     def _retain_victim(self, req_id: str) -> None:
@@ -625,13 +625,13 @@ class PIMWorker(WorkerBase):
         """
         if not self.retain:
             return
-        slot = self.table.get(req_id)
+        req = self.table.get(req_id)
         old = self._shadow.pop(req_id, None)
-        live = list(slot.blocks.slots)
+        live = list(req.blocks.block_ids)
         # 新快照要盖住 valid_len：当前块表 + 旧影子里还没落到新块号的尾部。
         landed = old.drained if old else 0
         tail_needed = max(
-            0, -(-slot.valid_len // self.kv_slot_tokens) - len(live))
+            0, -(-req.valid_len // self.kv_slot_tokens) - len(live))
         tail = old.blocks[landed:landed + tail_needed] if old else []
         stale = (old.blocks[:landed] + old.blocks[landed + tail_needed:]
                  if old else [])
@@ -640,35 +640,35 @@ class PIMWorker(WorkerBase):
             self._shadow_free.extend(stale)
             # 放弃 retain 时旧重放凭证随快照一并作废：恢复必须按重算复位，
             # 不能把没有快照的新块继续当已恢复 KV（否则重放吞额度、KV 缺失）。
-            slot.replay_remaining = 0
+            req.replay_remaining = 0
             return
         shadow_ids = [self._shadow_free.pop() for _ in range(len(live))]
         self._copy_kv_blocks(live, shadow_ids)
         self._shadow_free.extend(stale)
         self._shadow[req_id] = _ShadowState(
-            blocks=shadow_ids + tail, valid_len=slot.valid_len)
+            blocks=shadow_ids + tail, valid_len=req.valid_len)
 
-    def _restore_from_shadow(self, slot, cached, index: int) -> None:
+    def _restore_from_shadow(self, req, cached, index: int) -> None:
         """影子恢复：KV 拷回 vLLM 新给的块号，状态原样续跑，不重算。"""
-        shadow = self._shadow[slot.request_id]
+        shadow = self._shadow[req.request_id]
         new_blocks = cached.new_block_ids[index]
         new_ids = list(new_blocks[0]) if new_blocks else []
-        computed = cached.num_computed_tokens[index]
-        slot.prompt_ids = list(cached.all_token_ids[slot.request_id])
-        slot.blocks.adopt(new_ids, replace=True)
+        vllm_computed = cached.num_computed_tokens[index]
+        req.prompt_ids = list(cached.all_token_ids[req.request_id])
+        req.blocks.adopt(new_ids, replace=True)
         # 块表整段替换成新块号：此前拷过的目的块已失效，游标归零重拷。
         shadow.drained = 0
-        slot.valid_len = max(computed, shadow.valid_len)
-        slot.is_prefill_done = slot.valid_len >= len(
-            self._prompt_ids[slot.request_id])
-        # vLLM 认为只算了 computed 个 token，会整段重排到它的 num_tokens；
+        req.valid_len = max(vllm_computed, shadow.valid_len)
+        req.is_prefill_done = req.valid_len >= len(
+            self._prompt_ids[req.request_id])
+        # vLLM 认为只算了 vllm_computed 个 token，会整段重排到它的 num_tokens；
         # 其中低于影子长度的部分已在本机 KV，重放额度吃掉；末行由 _step
         # 真正执行并采样出下一个 token（协议与重算路径的末行一致）。
-        slot.replay_remaining = max(0, shadow.valid_len - computed)
-        if self._drain_shadow(slot, shadow):
-            self._shadow.pop(slot.request_id)
+        req.replay_remaining = max(0, shadow.valid_len - vllm_computed)
+        if self._drain_shadow(req, shadow):
+            self._shadow.pop(req.request_id)
 
-    def _drain_shadow(self, slot, shadow: _ShadowState) -> bool:
+    def _drain_shadow(self, req, shadow: _ShadowState) -> bool:
         """把影子块逐块拷进 vLLM 已给的前缀块号，返回是否已全部落位。
 
         恢复进度以 `shadow.drained` 为准：影子第 i 块只拷进块表第 i 块，
@@ -676,14 +676,14 @@ class PIMWorker(WorkerBase):
         步补块再拷）；全部影子块都拷完才回池，跨步未排空的留在影子表里。
         """
         target = min(len(shadow.blocks),
-                     -(-min(slot.valid_len, shadow.valid_len)
+                     -(-min(req.valid_len, shadow.valid_len)
                        // self.kv_slot_tokens))
-        available = len(slot.blocks.slots)
+        available = len(req.blocks.block_ids)
         end = min(target, available)
         if shadow.drained < end:
             self._copy_kv_blocks(
                 shadow.blocks[shadow.drained:end],
-                slot.blocks.slots[shadow.drained:end])
+                req.blocks.block_ids[shadow.drained:end])
             shadow.drained = end
         if shadow.drained >= len(shadow.blocks):
             self._shadow_free.extend(shadow.blocks)

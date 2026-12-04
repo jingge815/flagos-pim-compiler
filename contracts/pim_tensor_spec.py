@@ -5,23 +5,29 @@ from contracts.dtypes import validate_dtype
 from contracts.gml_quant import QuantLayout
 from contracts.mem_layout import check_elem_strides
 
+# Placement 三档取值与 partial 归约方式，全仓唯一真源；下发侧
+# （contracts/op_contract.py）与 pimir 的 #pim.placement 属性共用这一份，
+# 改名需同步 mlir_layout 发射与 FlagTree pass 的预期。
+PLACEMENT_KINDS = frozenset({"shard", "replicate", "partial"})
+PARTIAL_REDUCES = frozenset({"sum", "mean"})
+
 
 @dataclass(frozen=True)
 class Placement:
-    kind: Literal["Shard", "Replicate", "Partial"]
+    kind: Literal["shard", "replicate", "partial"]
     dim: int | None = None
     reduce_type: str | None = None
 
     def validate(self) -> None:
-        if self.kind == "Shard":
+        if self.kind == "shard":
             if self.dim is None or self.dim < 0 or self.reduce_type is not None:
-                raise ValueError("Shard placement requires a non-negative dim and no reduce_type")
-        elif self.kind == "Replicate":
+                raise ValueError("shard placement requires a non-negative dim and no reduce_type")
+        elif self.kind == "replicate":
             if self.dim is not None or self.reduce_type is not None:
-                raise ValueError("Replicate placement requires no dim or reduce_type")
-        elif self.kind == "Partial":
-            if self.dim is not None or self.reduce_type not in ("sum", "mean"):
-                raise ValueError("Partial placement requires reduce_type 'sum' or 'mean' and no dim")
+                raise ValueError("replicate placement requires no dim or reduce_type")
+        elif self.kind == "partial":
+            if self.dim is not None or self.reduce_type not in PARTIAL_REDUCES:
+                raise ValueError("partial placement requires reduce_type 'sum' or 'mean' and no dim")
         else:
             raise ValueError(f"unsupported placement kind: {self.kind}")
 
@@ -70,7 +76,6 @@ class PIMTensorSpec:
     device: Literal["host", "dpu"]
     placement: Placement
     residency: Literal["transient", "pinned"]
-    pinned_dpu_id: int | None
     shard_map: dict[int, TensorShardDetail]
     reduce_type: str | None
     # 本轮新增，**必须在末尾**：graph/spec_prop.py 的三个构造点
@@ -96,11 +101,11 @@ class PIMTensorSpec:
             if dpu_id != detail.dpu_id:
                 raise ValueError("shard_map key must match TensorShardDetail.dpu_id")
             detail.validate()
-            if self.placement.kind == "Shard":
+            if self.placement.kind == "shard":
                 if detail.shard_dim != self.placement.dim:
-                    raise ValueError("Shard detail shard_dim must match placement dim")
+                    raise ValueError("shard detail shard_dim must match placement dim")
             elif detail.shard_dim != -1:
-                raise ValueError("Replicate and Partial details must use shard_dim=-1")
+                raise ValueError("replicate and partial details must use shard_dim=-1")
 
     def _validate_dtype(self) -> None:
         """数据类型维度：类型名合法，且与量化布局相容。"""

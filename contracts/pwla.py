@@ -44,14 +44,13 @@ class PwlaParams:
     zero_start_seg: bool = False  # 第 0 段强制为零（slope=intercept=0）
     clip_start: bool = False  # 首段清零
     first_slope_one: bool = False  # 首段 slope 强制为 1（恒等表专用）
-    activation_mode: int = 0  # 0 普通，1 奇函数；只影响尾数位宽，不影响表内容
 
 
 # 每种表一行参数。新激活 = 加一行 + 一个函数。softmax 倒数与 DQ 倒数参数相同，共用 "reciprocal"。
 PWLA_PARAMS: dict[str, PwlaParams] = {
-    "identity": PwlaParams(lambda x: x, 128, 1.42e-3, 100, -4, 3, activation_mode=1, first_slope_one=True),
+    "identity": PwlaParams(lambda x: x, 128, 1.42e-3, 100, -4, 3, first_slope_one=True),
     "reciprocal": PwlaParams(lambda x: torch.reciprocal(x + 1.0e-12), 128, 8.0e-5, 100, 1, 1,
-                             two_sided=False, zero_entry=False, activation_mode=1),
+                             two_sided=False, zero_entry=False),
     "softmax_exp": PwlaParams(lambda x: torch.exp(2 * x), 64, 5e-4, 100, -5, 2,
                               two_sided=False, side="negative", zero_start_seg=True),
     "silu": PwlaParams(torch.nn.functional.silu, 128, 1.42e-3, 100, -4, 3, clip_start=True),

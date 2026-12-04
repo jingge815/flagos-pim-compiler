@@ -106,7 +106,7 @@ def _kv_bytes_per_dpu(model_config, block_size: int, pool_slots: int,
         head_dim=head_dim,
         dtype_bytes=2,
         kv_base=0,
-        slot_tokens=block_size,
+        kv_slot_tokens=block_size,
     )
     return build_kv_layout(
         spec, default_hw_budget().align, pool_slots=pool_slots,

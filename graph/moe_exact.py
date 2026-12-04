@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 import torch
@@ -51,6 +52,22 @@ def _node_args(node: Node) -> list[Node]:
     return [arg for arg in node.args if isinstance(arg, Node)]
 
 
+# 权重名（get_attr target）里的层号与专家号。
+_WEIGHT_LAYER_RE = re.compile(r"\blayers\.(\d+)\.")
+
+
+def layer_of_weight(name: str) -> int | None:
+    """从权重名提取层号；非层权重返回 None。"""
+    match = _WEIGHT_LAYER_RE.search(str(name))
+    return int(match.group(1)) if match else None
+
+
+def expert_of_weight(name: str) -> int | None:
+    """从专家权重名提取专家号；非专家权重返回 None。"""
+    match = re.search(r"\bexperts\.(\d+)\.", str(name))
+    return int(match.group(1)) if match else None
+
+
 def _gate_linear_of(nodes: list[Node], layer: int) -> Node | None:
     """本层的 router linear：实参里挂着 `mlp.gate` 权重的那个。"""
     for node in nodes:
@@ -58,8 +75,7 @@ def _gate_linear_of(nodes: list[Node], layer: int) -> Node | None:
             continue
         for arg in _node_args(node):
             if arg.op == "get_attr" and ".mlp.gate" in str(arg.target):
-                part = str(arg.target).split(".")
-                if int(part[part.index("layers") + 1]) == layer:
+                if layer_of_weight(arg.target) == layer:
                     return node
     return None
 
@@ -91,8 +107,7 @@ def _layer_of_weight_walk(node: Node) -> int | None:
             continue
         seen.add(cur)
         if cur.op == "get_attr" and ".mlp.gate" in str(cur.target):
-            part = str(cur.target).split(".")
-            return int(part[part.index("layers") + 1])
+            return layer_of_weight(cur.target)
         stack.extend(cur.all_input_nodes)
     return None
 
@@ -145,12 +160,11 @@ def moe_exact_topology(nodes: list[Node]) -> dict[int, MoELayerTopology]:
             for arg in _node_args(node):
                 if arg.op != "get_attr" or ".mlp.experts." not in str(arg.target):
                     continue
-                part = str(arg.target).split(".")
-                if int(part[part.index("layers") + 1]) != layer:
+                if layer_of_weight(arg.target) != layer:
                     continue
                 if "down_proj" not in str(arg.target):
                     continue
-                expert = int(part[part.index("experts") + 1])
+                expert = expert_of_weight(arg.target)
                 if expert in down_outs:
                     raise ValueError(
                         f"层 {layer} 专家 {expert} 出现两个 down_proj linear")

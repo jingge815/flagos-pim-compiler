@@ -421,6 +421,286 @@ def _normalize_positive_int(name: str, value):
     return _require_positive_int(name, value)
 
 
+@dataclass
+class _Llama2Capacity:
+    """定容阶段产出：并发窗口与内存计划的定容结果。"""
+
+    window_pool: int  # 激活窗口池深（地址按它规划，并发宽度另行取值）
+    num_parallel_slots: int  # 运行期并发宽度（≤ 池深与请求槽）
+    block_table_slots: int  # 块表窗口数
+    kv_pool_slots: int  # 物理 KV 槽池深
+    mem_plans: dict  # dpu_id → DPUPlan
+    act_stride: int  # 激活窗口步长（元素数）
+    block_table_bytes: int  # 单窗口块表字节数
+
+
+def _llama2_export_graphs(model, strategy, *, seq_len, batch_size, dtype,
+                          hardware, do_tiling):
+    """导出 prefill/decode 标注图，做优化、切分传播与融合标注。"""
+    from torch.export import Dim
+
+    def _export_prefill() -> GraphModule:
+        t_dim = Dim("T", min=1, max=seq_len)
+        shapes = {"input_ids": {1: t_dim}, "causal_mask": {2: t_dim, 3: t_dim},
+                  "position_ids": {1: t_dim}}
+        return export_annotated_graph(
+            model, seq_len,
+            torch.arange(seq_len, dtype=torch.long).repeat(batch_size, 1),
+            dtype=dtype, dynamic_shapes=shapes, batch_size=batch_size)
+
+    prefill_gm = _export_prefill()
+    decode_dynamic_shapes = None
+    if batch_size > 1:
+        b_dim = Dim("B", min=1, max=batch_size)
+        decode_dynamic_shapes = {
+            "input_ids": {0: b_dim},
+            "causal_mask": {0: b_dim},
+            "position_ids": {0: b_dim},
+        }
+    decode_gm = export_annotated_graph(
+        model, 1, torch.zeros(batch_size, 1, dtype=torch.long), dtype=dtype,
+        dynamic_shapes=decode_dynamic_shapes, dynamic_dim="B",
+        batch_size=batch_size,
+    )
+    # 切分传播看到的必须是优化后的图，否则分块拆出的子节点没有布局。
+    # 没有流水并行时各层在同一组 DPU 上，各层重复的形状类算子可以合并。
+    single_stage = strategy.num_stages == 1
+    for gm in (prefill_gm, decode_gm):
+        optimize_graph(gm, wram_bytes=hardware.wram_bytes_per_dpu,
+                       tp_width=strategy.tp_width, merge_shape_ops=single_stage,
+                       graph_tiling=do_tiling)
+
+    # PP×EP：专家输出落在互不相交的 DPU，先把 MoE 累加链改标 host 再传播规格。
+    if getattr(strategy, "ep_width", 1) > 1:
+        from graph.spec_prop import remark_moe_aggregation_for_ep
+        for gm in (prefill_gm, decode_gm):
+            remark_moe_aggregation_for_ep(gm)
+    prefill_edges = propagate_specs(prefill_gm, strategy)
+    decode_edges = propagate_specs(decode_gm, strategy)
+    # 融合标注要看传播出来的重分布边，所以放在 `propagate_specs` 之后。
+    for gm in (prefill_gm, decode_gm):
+        fuse_rms_norms(gm)
+
+    # 门控 silu 折进 linear，A 路编译内核按 activation 参数算。必须放在
+    # 切分传播之后：部分和的 gate 投影（行切）经 silu 会直接报错，传播
+    # 通过说明这里的 linear 输出都不是部分和。
+    fuse_linear_activation(prefill_gm, prefill_edges)
+    fuse_linear_activation(decode_gm, decode_edges)
+    return prefill_gm, decode_gm, prefill_edges, decode_edges
+
+
+def _llama2_kv_specs(cfg, strategy, prefill_gm, decode_gm, *, max_seq,
+                     kv_dtype_bytes, kv_slot_tokens, moe_execution, hardware):
+    """推导 KV 规格、收集节点并估算内核 MRAM 占用。"""
+    # Qwen3 显式声明 head_dim 且可以不等于 hidden/heads；未声明的架构（Llama、
+    # Qwen2）才按老口径推导。
+    head_dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
+    kv_specs = kv_specs_from_strategy(
+        prefill_gm,
+        strategy,
+        num_layers=cfg.num_hidden_layers,
+        num_kv_heads=cfg.num_key_value_heads,
+        num_q_heads=cfg.num_attention_heads,
+        head_dim=head_dim,
+        max_seq=max_seq,
+        dtype_bytes=kv_dtype_bytes,
+        kv_slot_tokens=kv_slot_tokens,
+    )
+
+    prefill_nodes = list(prefill_gm.graph.nodes)
+    decode_nodes = list(decode_gm.graph.nodes)
+    # exact_dispatch：每张导出图各分析一次 MoE 拓扑，内存规划按它预留
+    # 路由/紧凑/累加缓冲。
+    moe_topo_prefill: dict = {}
+    moe_topo_decode: dict = {}
+    if moe_execution:
+        from graph.moe_exact import moe_exact_topology
+        moe_topo_prefill = moe_exact_topology(prefill_nodes)
+        moe_topo_decode = moe_exact_topology(decode_nodes)
+    # 内核 tile 占的是与三区同一块 MRAM，所以容量判据要把两者相加。那份占用只有
+    # 算子编译器知道（它定分块），这里问它回传；工具链不在位时退回 0，判据只看
+    # 三区，与改动前逐字节等价。
+    kernel_mram = peak_kernel_mram_bytes(
+        prefill_nodes + decode_nodes, hardware=hardware)
+    return (kv_specs, prefill_nodes, decode_nodes,
+            moe_topo_prefill, moe_topo_decode, kernel_mram)
+
+
+def _llama2_fit_capacity(
+    strategy, kv_specs, hw, hardware, *,
+    prefill_nodes, decode_nodes, max_seq, kv_slot_tokens, num_request_slots,
+    batch_size, kv_pool_slots, num_parallel_slots, block_table_slots,
+    act_pool_slots, moe_topo_prefill, moe_topo_decode, kernel_mram,
+) -> _Llama2Capacity:
+    """自动定容：窗口池深、KV 槽池、块表窗口与内存计划的统一求解。"""
+    blocks_per_request = -(-max_seq // kv_slot_tokens)
+    auto_block_table = block_table_slots is None
+    # 激活区/块表按窗口池深规划地址，运行期并发宽度另行取值。
+    if act_pool_slots is not None:
+        window_pool = act_pool_slots
+    else:
+        env_pool = os.environ.get("PIM_ACT_POOL_SLOTS")
+        window_pool = int(env_pool) if env_pool else 8
+    auto_pool = act_pool_slots is None
+    # 可选并发参数只有 None 表示缺省：显式值的类型与下界已在入口统一校验
+    # （`or` 默认会把非法零值静默改写成编译默认，sidecar 随之外流）。
+    if num_parallel_slots is None:
+        num_parallel_slots = min(4, window_pool, num_request_slots)
+    else:
+        num_parallel_slots = min(num_parallel_slots, window_pool,
+                                 num_request_slots)
+    if auto_block_table:
+        block_table_slots = window_pool
+    if block_table_slots < window_pool:
+        raise ValueError(
+            f"block_table_slots={block_table_slots} 小于并行窗口数 {window_pool}")
+
+    def _plan(nodes, pool_slots, bt_slots, moe_topo_p=None):
+        return {
+            dpu_id: plan_dpu(dpu_id, nodes, decode_nodes, kv_specs, hw,
+                             kernel_mram_bytes=kernel_mram,
+                             kv_pool_slots=pool_slots,
+                             act_slots=1,
+                             block_table_slots=bt_slots,
+                             moe_prefill_topology=moe_topo_p,
+                             moe_decode_topology=moe_topo_decode)
+            for dpu_id in strategy.dpu_ids
+        }
+
+    def _max_slots(plans):
+        return fit_pool_slots(
+            plans, kv_specs, hw, kernel_mram_bytes=kernel_mram,
+            act_slots=window_pool, block_table_slots=block_table_slots)
+
+    # 自动定容：先用最小槽池探一次几何，再按剩余 MRAM 收窗口数、定槽数。
+    # 槽池与窗口都不改变权重占用，所以探测得到的蓝图就能反推容量。
+    # 容量由窗口池深决定（宽度不占额外激活区），只收池深。
+    if kv_pool_slots is None or auto_pool:
+        probe = _plan(prefill_nodes, blocks_per_request, block_table_slots,
+                      moe_topo_prefill)
+        if auto_pool:
+            while window_pool > 1 and _max_slots(probe) < blocks_per_request:
+                window_pool -= 1
+                if auto_block_table:
+                    block_table_slots = window_pool
+            num_parallel_slots = min(num_parallel_slots, window_pool)
+        if kv_pool_slots is None:
+            # vLLM 的块池永久留一块当 null 块，槽池比满并发容量多留一块。
+            request_capacity = num_request_slots * blocks_per_request + 1
+            fit_slots = _max_slots(probe)
+            kv_pool_slots = min(request_capacity, fit_slots)
+            if request_capacity > fit_slots:
+                # 封顶不再是静默的：并发拉满时会有请求装不下 KV，必须在编译期喊出来。
+                warnings.warn(
+                    f"KV 池自动定容封顶：请求槽 {num_request_slots} 个需 KV 池 "
+                    f"{request_capacity} 槽，按 MRAM 预算 {hw.mram_bytes} 字节"
+                    f"（已含权重/块表/激活窗口占用）只能放 {kv_pool_slots} 槽；"
+                    f"并发拉满时部分请求装不下，调大 PIM_MRAM_BYTES、"
+                    f"调小 num_request_slots 或 max_seq")
+            if kv_pool_slots <= blocks_per_request:
+                raise ValueError(
+                    f"MRAM 装不下一个满长请求：需要 {blocks_per_request} 个 KV 槽"
+                    f"再加一块空位，按当前权重、块表 ×{block_table_slots}、激活窗口 "
+                    f"×{window_pool} 只能放 {kv_pool_slots} 个；"
+                    f"调小 max_model_len、num_request_slots 或 PIM_MRAM_BYTES 不够"
+                    f"时调大 PIM_MRAM_BYTES")
+
+    # 静态 B 几何的统一不变量：合并执行占 B 份块表窗口，B 不得超过容量规划
+    # 完成后的激活窗口池、块表窗口数与声明并行窗口上限——自动收缩收小了
+    # 窗口池/并行上限后同样要复查，显式配置矛盾在这里指名失败。
+    if batch_size > min(window_pool, block_table_slots, num_parallel_slots):
+        raise ValueError(
+            f"batch_size={batch_size} 超过并发窗口上限：激活窗口池 "
+            f"{window_pool}、块表窗口 {block_table_slots}、num_parallel_slots "
+            f"{num_parallel_slots}（按 min(num_parallel_slots, 窗口池, 请求槽 "
+            f"{num_request_slots}) 收敛）。合并执行越限会破坏跨仓并发契约，"
+            "请调大 num_parallel_slots/act_pool_slots 或调小 batch_size")
+
+    mem_plans = _plan(prefill_nodes, kv_pool_slots, block_table_slots,
+                      moe_topo_prefill)
+    act_stride = fit_activation_windows(mem_plans, window_pool, hw, kernel_mram)
+
+    bt_bytes = {spec.block_table_bytes for spec in kv_specs.values()}
+    if len(bt_bytes) != 1:
+        raise ValueError(f"各 DPU 的块表字节数必须一致，got {sorted(bt_bytes)}")
+    block_table_bytes = bt_bytes.pop()
+
+    pool_slots = {spec.pool_slots for spec in kv_specs.values()}
+    if pool_slots != {kv_pool_slots}:
+        raise ValueError(
+            f"各 DPU 的物理槽数 {pool_slots} 与 kv_pool_slots={kv_pool_slots} 不一致")
+    return _Llama2Capacity(
+        window_pool=window_pool, num_parallel_slots=num_parallel_slots,
+        block_table_slots=block_table_slots, kv_pool_slots=kv_pool_slots,
+        mem_plans=mem_plans, act_stride=act_stride,
+        block_table_bytes=block_table_bytes)
+
+
+def _llama2_exec_plans(dtype, kv_specs, mem_plans, hardware, *,
+                       prefill_gm, decode_gm, prefill_nodes, decode_nodes,
+                       prefill_edges, decode_edges, moe_execution):
+    """构建 prefill/decode 两份执行计划（含设备侧 sdpa 的 KV 信息）。"""
+    np_dtype = np.dtype(np.float16 if dtype == torch.float16 else np.float32)
+
+    # 注意力不再是主机回调：那段计算搬进了设备内核
+    # （`runtime.kernels.sdpa_kernel`）。它要读的设备侧 KV 区域编译期才知道，
+    # 所以在这里算好、烘进命令 payload——三种策略连着编译时用模块级全局
+    # 会互相覆盖，前面那些 plan 再执行就用错了别人的 KV 规格。
+    from runtime.kernels import sdpa_kv_info
+
+    def sdpa_info_for(gm: GraphModule):
+        layer_of_node = sdpa_layer_map(gm)
+
+        def sdpa_info_of(node):
+            if "scaled_dot_product_attention" not in str(node.target):
+                return None
+            return sdpa_kv_info(node, kv_specs, layer_of_node, np_dtype)
+
+        return sdpa_info_of
+
+    prefill_entries = {e.edge_id: e for e in build_comm_plan(
+        prefill_edges, _shape_exprs_of(prefill_gm))}
+    pending: dict = {}
+    for plan in mem_plans.values():
+        pending.update(plan.pending_readers_prefill)
+    prefill = build_execution_plan(
+        prefill_nodes, prefill_gm, prefill_entries, pending,
+        hardware=hardware, sdpa_info_of=sdpa_info_for(prefill_gm),
+        moe_execution=moe_execution,
+        moe_buffers=({d: p.moe_prefill for d, p in mem_plans.items()}
+                     if moe_execution else None),
+    )
+
+    decode_entries = {e.edge_id: e for e in build_comm_plan(
+        decode_edges, _shape_exprs_of(decode_gm))}
+    pending_decode: dict = {}
+    for plan in mem_plans.values():
+        pending_decode.update(plan.pending_readers_decode)
+    decode = build_execution_plan(
+        decode_nodes, decode_gm, decode_entries, pending_decode,
+        hardware=hardware, sdpa_info_of=sdpa_info_for(decode_gm),
+        moe_execution=moe_execution,
+        moe_buffers=({d: p.moe_decode for d, p in mem_plans.items()}
+                     if moe_execution else None),
+    )
+    return prefill, decode
+
+
+def _llama2_window_templates(mem_plans, prefill, decode, *, act_stride,
+                             block_table_bytes, window_pool):
+    """把窗口 0 计划存成模板，其余窗口由执行器运行期物化。"""
+    act_base_by_dpu = {dpu_id: plan.act_base for dpu_id, plan in mem_plans.items()}
+    prefill_window_template = build_window_template(
+        prefill.plan,
+        act_base_by_dpu=act_base_by_dpu, act_stride=act_stride,
+        bt_stride=block_table_bytes, pool=window_pool)
+    decode_window_template = build_window_template(
+        decode.plan, act_base_by_dpu=act_base_by_dpu,
+        act_stride=act_stride, bt_stride=block_table_bytes,
+        pool=window_pool)
+    return prefill_window_template, decode_window_template
+
+
 def compile_llama2(
     model: torch.nn.Module,
     strategy: ShardStrategy,
@@ -506,246 +786,42 @@ def compile_llama2(
         raise ValueError(
             "MoE（exact_dispatch）与 graph_tiling=True 是不支持组合（分块会把 "
             "router linear 拆碎）。请改 graph_tiling=False。")
-    seq_len = prefill_seq_len
-    from torch.export import Dim
-
-    def _export_prefill() -> GraphModule:
-        t_dim = Dim("T", min=1, max=seq_len)
-        shapes = {"input_ids": {1: t_dim}, "causal_mask": {2: t_dim, 3: t_dim},
-                  "position_ids": {1: t_dim}}
-        return export_annotated_graph(
-            model, seq_len,
-            torch.arange(seq_len, dtype=torch.long).repeat(batch_size, 1),
-            dtype=dtype, dynamic_shapes=shapes, batch_size=batch_size)
-
-    prefill_gm = _export_prefill()
-    decode_dynamic_shapes = None
-    if batch_size > 1:
-        b_dim = Dim("B", min=1, max=batch_size)
-        decode_dynamic_shapes = {
-            "input_ids": {0: b_dim},
-            "causal_mask": {0: b_dim},
-            "position_ids": {0: b_dim},
-        }
-    decode_gm = export_annotated_graph(
-        model, 1, torch.zeros(batch_size, 1, dtype=torch.long), dtype=dtype,
-        dynamic_shapes=decode_dynamic_shapes, dynamic_dim="B",
-        batch_size=batch_size,
-    )
-    # 切分传播看到的必须是优化后的图，否则分块拆出的子节点没有布局。
-    # 没有流水并行时各层在同一组 DPU 上，各层重复的形状类算子可以合并。
-    single_stage = strategy.num_stages == 1
-    for gm in (prefill_gm, decode_gm):
-        optimize_graph(gm, wram_bytes=hardware.wram_bytes_per_dpu,
-                       tp_width=strategy.tp_width, merge_shape_ops=single_stage,
-                       graph_tiling=do_tiling)
-
-    # PP×EP：专家输出落在互不相交的 DPU，先把 MoE 累加链改标 host 再传播规格。
-    if getattr(strategy, "ep_width", 1) > 1:
-        from graph.spec_prop import remark_moe_aggregation_for_ep
-        for gm in (prefill_gm, decode_gm):
-            remark_moe_aggregation_for_ep(gm)
-    prefill_edges = propagate_specs(prefill_gm, strategy)
-    decode_edges = propagate_specs(decode_gm, strategy)
-    # 融合标注要看传播出来的重分布边，所以放在 `propagate_specs` 之后。
-    for gm in (prefill_gm, decode_gm):
-        fuse_rms_norms(gm)
-
-    # 门控 silu 折进 linear，A 路编译内核按 activation 参数算。必须放在
-    # 切分传播之后：部分和的 gate 投影（行切）经 silu 会直接报错，传播
-    # 通过说明这里的 linear 输出都不是部分和。
-    fuse_linear_activation(prefill_gm, prefill_edges)
-    fuse_linear_activation(decode_gm, decode_edges)
-
-    # Qwen3 显式声明 head_dim 且可以不等于 hidden/heads；未声明的架构（Llama、
-    # Qwen2）才按老口径推导。
-    head_dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
-    kv_specs = kv_specs_from_strategy(
-        prefill_gm,
-        strategy,
-        num_layers=cfg.num_hidden_layers,
-        num_kv_heads=cfg.num_key_value_heads,
-        num_q_heads=cfg.num_attention_heads,
-        head_dim=head_dim,
-        max_seq=max_seq,
-        dtype_bytes=kv_dtype_bytes,
-        slot_tokens=kv_slot_tokens,
-    )
-
-    prefill_nodes = list(prefill_gm.graph.nodes)
-    decode_nodes = list(decode_gm.graph.nodes)
-    # exact_dispatch：每张导出图各分析一次 MoE 拓扑，内存规划按它预留
-    # 路由/紧凑/累加缓冲。
-    moe_topo_prefill: dict = {}
-    moe_topo_decode: dict = {}
-    if moe_execution:
-        from graph.moe_exact import moe_exact_topology
-        moe_topo_prefill = moe_exact_topology(prefill_nodes)
-        moe_topo_decode = moe_exact_topology(decode_nodes)
-    # 内核 tile 占的是与三区同一块 MRAM，所以容量判据要把两者相加。那份占用只有
-    # 算子编译器知道（它定分块），这里问它回传；工具链不在位时退回 0，判据只看
-    # 三区，与改动前逐字节等价。
-    kernel_mram = peak_kernel_mram_bytes(
-        prefill_nodes + decode_nodes, hardware=hardware)
-    blocks_per_request = -(-max_seq // kv_slot_tokens)
-    auto_block_table = block_table_slots is None
-    # 激活区/块表按窗口池深规划地址，运行期并发宽度另行取值。
-    if act_pool_slots is not None:
-        window_pool = act_pool_slots
-    else:
-        env_pool = os.environ.get("PIM_ACT_POOL_SLOTS")
-        window_pool = int(env_pool) if env_pool else 8
-    auto_pool = act_pool_slots is None
-    # 可选并发参数只有 None 表示缺省：显式值的类型与下界已在入口统一校验
-    # （`or` 默认会把非法零值静默改写成编译默认，sidecar 随之外流）。
-    if num_parallel_slots is None:
-        parallel_slots = min(4, window_pool, num_request_slots)
-    else:
-        parallel_slots = min(num_parallel_slots, window_pool,
-                             num_request_slots)
-    if auto_block_table:
-        block_table_slots = window_pool
-    if block_table_slots < window_pool:
-        raise ValueError(
-            f"block_table_slots={block_table_slots} 小于并行窗口数 {window_pool}")
-
-    def _plan(nodes, pool_slots, bt_slots, moe_topo_p=None):
-        return {
-            dpu_id: plan_dpu(dpu_id, nodes, decode_nodes, kv_specs, hw,
-                             kernel_mram_bytes=kernel_mram,
-                             kv_pool_slots=pool_slots,
-                             act_slots=1,
-                             block_table_slots=bt_slots,
-                             moe_prefill_topology=moe_topo_p,
-                             moe_decode_topology=moe_topo_decode)
-            for dpu_id in strategy.dpu_ids
-        }
-
-    def _max_slots(plans):
-        return fit_pool_slots(
-            plans, kv_specs, hw, kernel_mram_bytes=kernel_mram,
-            act_slots=window_pool, block_table_slots=block_table_slots)
-
-    # 自动定容：先用最小槽池探一次几何，再按剩余 MRAM 收窗口数、定槽数。
-    # 槽池与窗口都不改变权重占用，所以探测得到的蓝图就能反推容量。
-    # 容量由窗口池深决定（宽度不占额外激活区），只收池深。
-    if kv_pool_slots is None or auto_pool:
-        probe = _plan(prefill_nodes, blocks_per_request, block_table_slots,
-                      moe_topo_prefill)
-        if auto_pool:
-            while window_pool > 1 and _max_slots(probe) < blocks_per_request:
-                window_pool -= 1
-                if auto_block_table:
-                    block_table_slots = window_pool
-            parallel_slots = min(parallel_slots, window_pool)
-        if kv_pool_slots is None:
-            # vLLM 的块池永久留一块当 null 块，槽池比满并发容量多留一块。
-            request_capacity = num_request_slots * blocks_per_request + 1
-            fit_slots = _max_slots(probe)
-            kv_pool_slots = min(request_capacity, fit_slots)
-            if request_capacity > fit_slots:
-                # 封顶不再是静默的：并发拉满时会有请求装不下 KV，必须在编译期喊出来。
-                warnings.warn(
-                    f"KV 池自动定容封顶：请求槽 {num_request_slots} 个需 KV 池 "
-                    f"{request_capacity} 槽，按 MRAM 预算 {hw.mram_bytes} 字节"
-                    f"（已含权重/块表/激活窗口占用）只能放 {kv_pool_slots} 槽；"
-                    f"并发拉满时部分请求装不下，调大 PIM_MRAM_BYTES、"
-                    f"调小 num_request_slots 或 max_seq")
-            if kv_pool_slots <= blocks_per_request:
-                raise ValueError(
-                    f"MRAM 装不下一个满长请求：需要 {blocks_per_request} 个 KV 槽"
-                    f"再加一块空位，按当前权重、块表 ×{block_table_slots}、激活窗口 "
-                    f"×{window_pool} 只能放 {kv_pool_slots} 个；"
-                    f"调小 max_model_len、num_request_slots 或 PIM_MRAM_BYTES 不够"
-                    f"时调大 PIM_MRAM_BYTES")
-
-    # 静态 B 几何的统一不变量：合并执行占 B 份块表窗口，B 不得超过容量规划
-    # 完成后的激活窗口池、块表窗口数与声明并行窗口上限——自动收缩收小了
-    # 窗口池/并行上限后同样要复查，显式配置矛盾在这里指名失败。
-    if batch_size > min(window_pool, block_table_slots, parallel_slots):
-        raise ValueError(
-            f"batch_size={batch_size} 超过并发窗口上限：激活窗口池 "
-            f"{window_pool}、块表窗口 {block_table_slots}、num_parallel_slots "
-            f"{parallel_slots}（按 min(num_parallel_slots, 窗口池, 请求槽 "
-            f"{num_request_slots}) 收敛）。合并执行越限会破坏跨仓并发契约，"
-            "请调大 num_parallel_slots/act_pool_slots 或调小 batch_size")
-
-    mem_plans = _plan(prefill_nodes, kv_pool_slots, block_table_slots,
-                      moe_topo_prefill)
-    act_stride = fit_activation_windows(mem_plans, window_pool, hw, kernel_mram)
-
-    bt_bytes = {spec.block_table_bytes for spec in kv_specs.values()}
-    if len(bt_bytes) != 1:
-        raise ValueError(f"各 DPU 的块表字节数必须一致，got {sorted(bt_bytes)}")
-    block_table_bytes = bt_bytes.pop()
-
-    pool_slots = {spec.pool_slots for spec in kv_specs.values()}
-    if pool_slots != {kv_pool_slots}:
-        raise ValueError(
-            f"各 DPU 的物理槽数 {pool_slots} 与 kv_pool_slots={kv_pool_slots} 不一致")
+    prefill_gm, decode_gm, prefill_edges, decode_edges = _llama2_export_graphs(
+        model, strategy, seq_len=prefill_seq_len, batch_size=batch_size,
+        dtype=dtype, hardware=hardware, do_tiling=do_tiling)
+    (kv_specs, prefill_nodes, decode_nodes,
+     moe_topo_prefill, moe_topo_decode, kernel_mram) = _llama2_kv_specs(
+        cfg, strategy, prefill_gm, decode_gm, max_seq=max_seq,
+        kv_dtype_bytes=kv_dtype_bytes, kv_slot_tokens=kv_slot_tokens,
+        moe_execution=moe_execution, hardware=hardware)
+    cap = _llama2_fit_capacity(
+        strategy, kv_specs, hw, hardware, prefill_nodes=prefill_nodes,
+        decode_nodes=decode_nodes,
+        max_seq=max_seq, kv_slot_tokens=kv_slot_tokens,
+        num_request_slots=num_request_slots, batch_size=batch_size,
+        kv_pool_slots=kv_pool_slots, num_parallel_slots=num_parallel_slots,
+        block_table_slots=block_table_slots, act_pool_slots=act_pool_slots,
+        moe_topo_prefill=moe_topo_prefill, moe_topo_decode=moe_topo_decode,
+        kernel_mram=kernel_mram)
+    window_pool = cap.window_pool
+    num_parallel_slots = cap.num_parallel_slots
+    block_table_slots = cap.block_table_slots
+    kv_pool_slots = cap.kv_pool_slots
+    mem_plans = cap.mem_plans
+    act_stride = cap.act_stride
+    block_table_bytes = cap.block_table_bytes
     # `plan_dpu` 收的是节点列表、手里没有 gm，所以阶段标记落在这里 ——
     # 所有图的 mram_offset 都已回填。
     mark_stage(prefill_gm, STAGE_PLANNED)
     mark_stage(decode_gm, STAGE_PLANNED)
-
-    np_dtype = np.dtype(np.float16 if dtype == torch.float16 else np.float32)
-
-    # 注意力不再是主机回调：那段计算搬进了设备内核
-    # （`runtime.kernels.sdpa_kernel`）。它要读的设备侧 KV 区域编译期才知道，
-    # 所以在这里算好、烘进命令 payload——三种策略连着编译时用模块级全局
-    # 会互相覆盖，前面那些 plan 再执行就用错了别人的 KV 规格。
-    from runtime.kernels import sdpa_kv_info
-
-    def sdpa_info_for(gm: GraphModule):
-        layer_of_node = sdpa_layer_map(gm)
-
-        def sdpa_info_of(node):
-            if "scaled_dot_product_attention" not in str(node.target):
-                return None
-            return sdpa_kv_info(node, kv_specs, layer_of_node, np_dtype)
-
-        return sdpa_info_of
-
-    # 编译期只留窗口 0 计划，其余窗口由执行器按模板运行期物化
-    # （runtime/materialize.py）。
-    act_base_by_dpu = {dpu_id: plan.act_base for dpu_id, plan in mem_plans.items()}
-
-    prefill_entries = {e.edge_id: e for e in build_comm_plan(
-        prefill_edges, _shape_exprs_of(prefill_gm))}
-    pending: dict = {}
-    for plan in mem_plans.values():
-        pending.update(plan.pending_readers_prefill)
-    prefill = build_execution_plan(
-        prefill_nodes, prefill_gm, prefill_entries, pending,
-        hardware=hardware, sdpa_info_of=sdpa_info_for(prefill_gm),
-        moe_execution=moe_execution,
-        moe_buffers=({d: p.moe_prefill for d, p in mem_plans.items()}
-                     if moe_execution else None),
-    )
-
-    decode_entries = {e.edge_id: e for e in build_comm_plan(
-        decode_edges, _shape_exprs_of(decode_gm))}
-    pending_decode: dict = {}
-    for plan in mem_plans.values():
-        pending_decode.update(plan.pending_readers_decode)
-    decode = build_execution_plan(
-        decode_nodes, decode_gm, decode_entries, pending_decode,
-        hardware=hardware, sdpa_info_of=sdpa_info_for(decode_gm),
-        moe_execution=moe_execution,
-        moe_buffers=({d: p.moe_decode for d, p in mem_plans.items()}
-                     if moe_execution else None),
-    )
-
-    # 把窗口 0 计划连同激活区访问的 RegionRef 符号表存成模板，
-    # 其余窗口由执行器按窗口号现算（runtime/materialize.py）。
-    prefill_window_template = build_window_template(
-        prefill.plan,
-        act_base_by_dpu=act_base_by_dpu, act_stride=act_stride,
-        bt_stride=block_table_bytes, pool=window_pool)
-    decode_window_template = build_window_template(
-        decode.plan, act_base_by_dpu=act_base_by_dpu,
-        act_stride=act_stride, bt_stride=block_table_bytes,
-        pool=window_pool)
+    prefill, decode = _llama2_exec_plans(
+        dtype, kv_specs, mem_plans, hardware, prefill_gm=prefill_gm,
+        decode_gm=decode_gm, prefill_nodes=prefill_nodes,
+        decode_nodes=decode_nodes, prefill_edges=prefill_edges,
+        decode_edges=decode_edges, moe_execution=moe_execution)
+    prefill_window_template, decode_window_template = _llama2_window_templates(
+        mem_plans, prefill, decode, act_stride=act_stride,
+        block_table_bytes=block_table_bytes, window_pool=window_pool)
 
     return CompiledModel(
         strategy=strategy,
@@ -765,7 +841,7 @@ def compile_llama2(
         prefill_seq_len=prefill_seq_len,
         batch_size=batch_size,
         decode_dynamic_batch=batch_size > 1,
-        num_parallel_slots=parallel_slots,
+        num_parallel_slots=num_parallel_slots,
         act_pool_slots=window_pool,
         act_stride=act_stride,
         block_table_bytes=block_table_bytes,

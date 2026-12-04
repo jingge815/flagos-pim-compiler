@@ -55,6 +55,8 @@ _TT_LOAD_RE = re.compile(r"(?<![\w.])tt\.(?:load|store)(?![\w.])")
 # 同一个算子有两种拼法的归一到这里：`pim.quantize`（展开前的 ODS 拼法）与
 # `pim.dynamic_quant`（方案 8.2-12 要改成的名字）是同一个算子，各记一份就会
 # 按拼法算出两个成本。
+# 与 genesim_bridge/op_classify.py 的 MNEMONIC_OF、scripts/run_full_pipeline.py
+# 的 _BPATH_PIMIR_SEMANTICS 三表跨仓互钉，保持分立、不加同步机制。
 _OPLEVEL_CANONICAL = {
     "pim.matmul": "pim.matmul",
     "pim.softmax": "pim.softmax",
@@ -557,22 +559,23 @@ def _infer_dtype(ttir: str) -> str:
     return ptrs[0] if ptrs else "f16"
 
 
-def analyze_ir(
-    text: str,
-    kernel_name: str,
-    grid: tuple,
-    arg_values: Dict[str, float],
-    ir_level: str = "ttir",
-) -> KernelCost:
-    """分析 IR 文本并返回算子级成本。"""
-    # `oplevel` 是 B 路自己的口径：IR 由 `lower_oplevel_to_pimir` 展开而来，
-    # 没有访存可显式化，所以 A 路那条「必须有 dma」的判据不适用；计费方式与
-    # `pimir` 相同。两者分开，是因为**调用方知道自己在哪条路上**，而 IR 本身
-    # 没有可靠的标记——曾经用「有没有 `tt.dot`」当代理，于是无 dot 的
-    # 逐元素内核带着坏掉的 explicit-dma 静默通过。
-    assert ir_level in ("ttir", "pimir", "oplevel"), \
-        f"未知 ir_level: {ir_level}"
-    dtype = _infer_dtype(text)
+@dataclass
+class _IrScanState:
+    """analyze_ir 逐指令扫描的累计状态。"""
+    # 诊断说明；与 KernelCost.notes 共享同一对象，汇总段续写仍落在成本上。
+    notes: List[str]
+    # 栈底帧：整段 IR 的 flops / dma_bytes 累计。
+    root: Dict[str, Any]
+    # 顶层循环趟数（嵌套层不记）。
+    top_level_trips: List[Optional[float]]
+    wram_buffers: List[WramBuffer]
+    dma_ops: int
+    dma_ops_with_layout: int
+    group_dequant_steps: int
+
+
+def _ir_scan(text: str, arg_values: Dict[str, float], ir_level: str) -> _IrScanState:
+    """逐指令扫描 IR 文本：累计 flops/dma、WRAM 缓冲与 DMA 计数。"""
     folder = _ConstFolder(arg_values)
 
     notes: List[str] = []
@@ -681,24 +684,23 @@ def analyze_ir(
 
     assert len(stack) == 1, f"IR 括号不配平，剩余 {len(stack) - 1} 帧未闭合"
 
-    grid_size = 1
-    for g in grid:
-        grid_size *= int(g)
+    return _IrScanState(
+        notes=notes, root=stack[0], top_level_trips=top_level_trips,
+        wram_buffers=wram_buffers, dma_ops=dma_ops,
+        dma_ops_with_layout=dma_ops_with_layout,
+        group_dequant_steps=group_dequant_steps)
 
-    per_program = stack[0]["flops"]
-    cost = KernelCost(
-        kernel_name=kernel_name,
-        flops=grid_size * per_program,
-        dtype=dtype,
-        element_bytes=_DTYPE_BYTES.get(dtype, 2),
-        grid=tuple(int(g) for g in grid),
-        tile_flops_per_program=per_program,
-        loop_trip_counts=top_level_trips,
-        notes=notes,
-    )
-    if ir_level == "ttir":
-        return cost
 
+def _ir_pim_summary(
+    cost: KernelCost,
+    text: str,
+    ir_level: str,
+    kernel_name: str,
+    state: _IrScanState,
+    grid_size: int,
+) -> None:
+    """pimir/oplevel 汇总段：计费核查、布局回传读回、预算与一致性 note。"""
+    notes = state.notes  # 与 cost.notes 是同一对象。
     seen = {f"pim.{name}" for name in _PIM_OP_NAME_RE.findall(text)}
     unknown = sorted(name for name in seen if name not in _KNOWN_PIM_OPS)
     if unknown:
@@ -712,11 +714,11 @@ def analyze_ir(
         notes.append(
             "没有计费规则的 pim 算子（成本按 0 计）: " + ", ".join(unbilled))
 
-    cost.mram_traffic_bytes = grid_size * stack[0]["dma_bytes"]
-    cost.wram_buffers = wram_buffers
-    cost.dma_ops = dma_ops
-    cost.dma_ops_with_layout = dma_ops_with_layout
-    cost.group_dequant_steps = group_dequant_steps
+    cost.mram_traffic_bytes = grid_size * state.root["dma_bytes"]
+    cost.wram_buffers = state.wram_buffers
+    cost.dma_ops = state.dma_ops
+    cost.dma_ops_with_layout = state.dma_ops_with_layout
+    cost.group_dequant_steps = state.group_dequant_steps
     # 布局回传走统一 IR 的载体（`LayoutFeedback`），不再各自写一遍正则：
     # tile 形状与 WRAM 用量是算子编译器的决策，成本模型是它的消费方。
     feedback = layout_feedback_of_module(text)
@@ -791,7 +793,7 @@ def analyze_ir(
     # 静默通过。B 路（整算子级）压根没有访存，两个都不命中，不会被误卡。
     if ir_level != "oplevel" and (
             _TT_LOAD_RE.search(text) or _DOT_RE.search(text)):
-        assert dma_ops, (
+        assert state.dma_ops, (
             f"{kernel_name} 的 pim mlir 里还有没显式化的 tt.load/tt.store 或 "
             f"tt.dot，却没有 pim.dma_*：pass 可能没生效")
     # 在结果中记录超过 WRAM 预算的分块。判据走回传载体自己的属性，
@@ -801,27 +803,45 @@ def analyze_ir(
             f"WRAM 超预算: 用了 {cost.wram_bytes_used} B / 预算 "
             f"{cost.wram_bytes_budget} B（FlagTree 当前只 warning、不重切 tile）"
         )
+
+
+def analyze_ir(
+    text: str,
+    kernel_name: str,
+    grid: tuple,
+    arg_values: Dict[str, float],
+    ir_level: str = "ttir",
+) -> KernelCost:
+    """分析 IR 文本并返回算子级成本。"""
+    # `oplevel` 是 B 路自己的口径：IR 由 `lower_oplevel_to_pimir` 展开而来，
+    # 没有访存可显式化，所以 A 路那条「必须有 dma」的判据不适用；计费方式与
+    # `pimir` 相同。两者分开，是因为**调用方知道自己在哪条路上**，而 IR 本身
+    # 没有可靠的标记——曾经用「有没有 `tt.dot`」当代理，于是无 dot 的
+    # 逐元素内核带着坏掉的 explicit-dma 静默通过。
+    assert ir_level in ("ttir", "pimir", "oplevel"), \
+        f"未知 ir_level: {ir_level}"
+    state = _ir_scan(text, arg_values, ir_level)
+    dtype = _infer_dtype(text)
+
+    grid_size = 1
+    for g in grid:
+        grid_size *= int(g)
+
+    per_program = state.root["flops"]
+    cost = KernelCost(
+        kernel_name=kernel_name,
+        flops=grid_size * per_program,
+        dtype=dtype,
+        element_bytes=_DTYPE_BYTES.get(dtype, 2),
+        grid=tuple(int(g) for g in grid),
+        tile_flops_per_program=per_program,
+        loop_trip_counts=state.top_level_trips,
+        notes=state.notes,
+    )
+    if ir_level == "ttir":
+        return cost
+
+    _ir_pim_summary(cost, text, ir_level, kernel_name, state, grid_size)
     return cost
-
-
-def count_mnemonics(text: str) -> Dict[str, float]:
-    """数一份**整算子级** IR 里各 mnemonic 出现了几次。
-
-    必须在 `lower_oplevel_to_pimir` **之前**数：展开之后 `pim.softmax` 已经变成
-    `pim.reduce_axis` / `pim.eltwise` / `pim.lut` 的相位链，`pim.rope` 同理，
-    再数就一个都数不到，而"数到 0"看起来和"这个算子没发出来"一模一样。
-
-    一行的算子名有别名（`pim.quantize` 与 `pim.dynamic_quant`），计数也走
-    `_OPLEVEL_CANONICAL`，与计费同一份口径。视图类另有 `pim.view` 一栏汇总。
-    """
-    ops_re = _mnemonic_re(_OPLEVEL_CANONICAL)
-    counts: Dict[str, float] = {}
-    for raw in text.splitlines():
-        for name in ops_re.findall(raw):
-            key = _OPLEVEL_CANONICAL[name]
-            counts[key] = counts.get(key, 0.0) + 1.0
-        if _MOVEMENT_RE.search(raw) or _KV_WRITE_RE.search(raw):
-            counts["pim.view"] = counts.get("pim.view", 0.0) + 1.0
-    return counts
 
 

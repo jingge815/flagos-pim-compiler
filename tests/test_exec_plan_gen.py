@@ -12,7 +12,7 @@ from torch.fx import Graph, GraphModule
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
+from backend.hal_numpy import ExecutionContext, NumpyBackend, NumpyBackendConfig
 from comm.plan import build_comm_plan
 from graph.partition import partition_graph
 from graph.spec_prop import propagate_specs
@@ -203,13 +203,12 @@ def test_execute_plan_matches_torch_reference() -> None:
         backend.write_local(dpu_id, w2_off, w2n[:, dpu_id * 3:(dpu_id + 1) * 3].astype(np.float32))
 
     x_val = torch.randn(1, 4)
-    backend.bind_inputs({"x": x_val.numpy()})
-    events = {}
+    ctx = ExecutionContext(values={"x": x_val.numpy()})
     for cmd in compiled.plan.commands:
         for w in cmd.waits:
-            backend.wait(events[w])
-        events[cmd.id] = backend.submit(cmd)
-    result = backend.wait(events[compiled.output_cmd_id])
+            backend.wait(ctx.events[w])
+        ctx.events[cmd.id] = backend.submit(cmd, ctx)
+    result = backend.wait(ctx.events[compiled.output_cmd_id])
 
     ref = torch.nn.functional.layer_norm(
         torch.nn.functional.linear(torch.nn.functional.linear(x_val, gm.w1), gm.w2),
@@ -458,8 +457,8 @@ def _sharded_spec():
         1: TensorShardDetail(dpu_id=1, shard_dim=1, start_idx=4, end_idx=8,
                              local_shape=(1, 4)),
     }
-    spec = PIMTensorSpec(device="dpu", placement=Placement("Shard", dim=1),
-                         residency="transient", pinned_dpu_id=None,
+    spec = PIMTensorSpec(device="dpu", placement=Placement("shard", dim=1),
+                         residency="transient",
                          shard_map=details, reduce_type=None, dtype="float16")
     return spec, details[0]
 
@@ -659,13 +658,12 @@ def test_tiled_col_sharded_linear_matches_torch() -> None:
     for dpu_id in (0, 1):
         assert sorted(seen[dpu_id]) == sorted(expected), seen[dpu_id]
 
-    backend.bind_inputs({"x": activation.numpy().astype(np.float16)})
-    events = {}
+    ctx = ExecutionContext(values={"x": activation.numpy().astype(np.float16)})
     for cmd in compiled.plan.commands:
         for wait in cmd.waits:
-            backend.wait(events[wait])
-        events[cmd.id] = backend.submit(cmd)
-    result = np.array(backend.wait(events[compiled.output_cmd_id]))
+            backend.wait(ctx.events[wait])
+        ctx.events[cmd.id] = backend.submit(cmd, ctx)
+    result = np.array(backend.wait(ctx.events[compiled.output_cmd_id]))
 
     ref = reference.detach().numpy()
     assert np.allclose(result.astype(np.float32), ref, atol=1e-2)
@@ -730,13 +728,12 @@ def test_cat_joins_only_the_segments_of_its_own_row() -> None:
         offset = plans[dpu_id].weight["gate_proj_weight"]
         half = stored.shape[0] // 2
         backend.write_local(dpu_id, offset, stored[dpu_id * half:(dpu_id + 1) * half])
-    backend.bind_inputs({"x": activation.numpy().astype(np.float16)})
-    events = {}
+    ctx = ExecutionContext(values={"x": activation.numpy().astype(np.float16)})
     for cmd in compiled.plan.commands:
         for wait in cmd.waits:
-            backend.wait(events[wait])
-        events[cmd.id] = backend.submit(cmd)
-    result = np.array(backend.wait(events[compiled.output_cmd_id]))
+            backend.wait(ctx.events[wait])
+        ctx.events[cmd.id] = backend.submit(cmd, ctx)
+    result = np.array(backend.wait(ctx.events[compiled.output_cmd_id]))
     assert np.allclose(result.astype(np.float32), reference.detach().numpy(), atol=1e-2)
 
 
@@ -897,14 +894,13 @@ def test_cat_of_partial_sums_reads_the_reduced_buffer() -> None:
     # 权重切片若被标成常驻，会写到权重自己的偏移上，第二遍读到的是被盖过的行。
     for step in range(2):
         x_val = torch.randn(1, 8)
-        backend.bind_inputs({"x": x_val.numpy()})
-        backend.reset_events()
-        events = {}
+        # 每遍一个新 ctx：事件表随 ctx 走，重放不串上一遍的命令编号。
+        ctx = ExecutionContext(values={"x": x_val.numpy()})
         for cmd in compiled.plan.commands:
             for wait in cmd.waits:
-                backend.wait(events[wait])
-            events[cmd.id] = backend.submit(cmd)
-        result = backend.wait(events[compiled.output_cmd_id])
+                backend.wait(ctx.events[wait])
+            ctx.events[cmd.id] = backend.submit(cmd, ctx)
+        result = backend.wait(ctx.events[compiled.output_cmd_id])
         ref = torch.nn.functional.linear(x_val, weight).numpy()
         # 编译出的 concat 内核按 float16 搬数据，容差取 float16 的精度。
         assert np.allclose(result, ref, atol=1e-2, rtol=1e-3), (step, result, ref)
@@ -948,14 +944,12 @@ def _run_single_linear(weight_name: str, mode: str, x_shape, w_shape, budget: in
         backend.write_local(dpu_id, plans[dpu_id].weight[weight_name],
                             np.ascontiguousarray(wn[tuple(index)]))
     x_val = torch.randn(*x_shape).to(torch.float16)
-    backend.bind_inputs({"x": x_val.numpy()})
-    backend.reset_events()
-    events = {}
+    ctx = ExecutionContext(values={"x": x_val.numpy()})
     for cmd in compiled.plan.commands:
         for wait in cmd.waits:
-            backend.wait(events[wait])
-        events[cmd.id] = backend.submit(cmd)
-    result = backend.wait(events[compiled.output_cmd_id])
+            backend.wait(ctx.events[wait])
+        ctx.events[cmd.id] = backend.submit(cmd, ctx)
+    result = backend.wait(ctx.events[compiled.output_cmd_id])
     ref = torch.nn.functional.linear(x_val.float(), weight.float()).numpy()
     return tiled, gm, result, ref
 
@@ -1030,14 +1024,13 @@ def test_fused_elementwise_host_op_binds_numpy_input() -> None:
     backend = NumpyBackend(NumpyBackendConfig(
         num_dpus=2, mram_bytes_per_dpu=1 << 16))
     register_all(backend)
-    backend.bind_inputs({"x": x_val.numpy()})
-    events = {}
+    ctx = ExecutionContext(values={"x": x_val.numpy()})
     for cmd in compiled.plan.commands:
         for wait in cmd.waits:
-            backend.wait(events[wait])
-        events[cmd.id] = backend.submit(cmd)
+            backend.wait(ctx.events[wait])
+        ctx.events[cmd.id] = backend.submit(cmd, ctx)
     # 主机节点的结果是 torch 张量；np.array 会让 numpy 2 报 copy 关键字弃用告警。
-    result = np.asarray(backend.wait(events[compiled.output_cmd_id]))
+    result = np.asarray(backend.wait(ctx.events[compiled.output_cmd_id]))
     ref = np.tanh(-x_val.numpy())
     assert np.allclose(result, ref, atol=1e-6), np.abs(result - ref).max()
 
@@ -1098,13 +1091,12 @@ def test_linear_silu_executes_end_to_end(compiled) -> None:
         for dpu_id in (0, 1):
             backend.write_local(dpu_id, plans[dpu_id].weight[name],
                                 stored[dpu_id * 64:(dpu_id + 1) * 64])
-    backend.bind_inputs({"x": activation.numpy().astype(np.float16)})
-    events = {}
+    ctx = ExecutionContext(values={"x": activation.numpy().astype(np.float16)})
     for cmd in compiled_plan.plan.commands:
         for wait in cmd.waits:
-            backend.wait(events[wait])
-        events[cmd.id] = backend.submit(cmd)
-    result = np.array(backend.wait(events[compiled_plan.output_cmd_id]))
+            backend.wait(ctx.events[wait])
+        ctx.events[cmd.id] = backend.submit(cmd, ctx)
+    result = np.array(backend.wait(ctx.events[compiled_plan.output_cmd_id]))
     err = np.abs(result.astype(np.float32) - reference.numpy()).max()
     assert np.allclose(result.astype(np.float32), reference.numpy(),
                        atol=5e-2, rtol=1e-2), err
@@ -1174,13 +1166,12 @@ def test_fused_tail_activation_with_gathered_output(act, second_linear) -> None:
             backend.write_local(dpu_id, plans[dpu_id].weight[name],
                                 stored[dpu_id * half:(dpu_id + 1) * half])
     x = torch.randn(2, 64)
-    backend.bind_inputs({"x": x.numpy().astype(np.float16)})
-    events = {}
+    ctx = ExecutionContext(values={"x": x.numpy().astype(np.float16)})
     for cmd in compiled_plan.plan.commands:
         for wait in cmd.waits:
-            backend.wait(events[wait])
-        events[cmd.id] = backend.submit(cmd)
-    result = np.array(backend.wait(events[compiled_plan.output_cmd_id]))
+            backend.wait(ctx.events[wait])
+        ctx.events[cmd.id] = backend.submit(cmd, ctx)
+    result = np.array(backend.wait(ctx.events[compiled_plan.output_cmd_id]))
     xh = x.half().float()
     ref = act(torch.nn.functional.linear(xh, weights["w1"].half().float()))
     if second_linear:

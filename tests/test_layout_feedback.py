@@ -272,11 +272,12 @@ def test_the_gml_feedback_comes_from_the_a_path(monkeypatch) -> None:
     serialize_gml(gm, FusionReport(0, 0, 0), hardware=hw)
     assert seen.get("called"), "GML 入口没有走 A 路探测，回传生产方是空的"
 
-    # 真实入口是 export_graph：scripts/export_gml.py 走它，不传 hardware。
-    # 它不探测，回传就到不了产物。
+    # 真实入口是 fuse_for_gml + serialize_gml：scripts/export_gml.py 用默认硬件
+    # 配置调它；不传 hardware，回传就到不了产物。
+    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
     from contracts.unified_ir import STAGE_PARTITIONED, mark_stage
-    from gml_bridge.export import export_graph
+    from gml_bridge.export import fuse_for_gml
     mark_stage(gm, STAGE_PARTITIONED)
     seen.clear()
-    export_graph(gm)
-    assert seen.get("called"), "export_graph 没有走 A 路探测，真实导出收集不到回传"
+    serialize_gml(gm, fuse_for_gml(gm), hardware=DEFAULT_HARDWARE_CONFIG)
+    assert seen.get("called"), "真实导出没有走 A 路探测，收集不到回传"

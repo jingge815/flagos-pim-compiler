@@ -209,7 +209,9 @@ def test_kv_region_holds_only_this_stage_layers(compiled_by_strategy) -> None:
         strategy = compiled.strategy
         per_stage = NUM_LAYERS // strategy.num_stages
         for dpu_id, spec in compiled.kv_specs.items():
-            assert spec.layers == strategy.layers_of_dpu(dpu_id, NUM_LAYERS), name
+            stage = next(s for s in range(strategy.num_stages)
+                         if dpu_id in strategy.dpus_of_stage(s))
+            assert spec.layers == strategy.layers_of_stage(stage, NUM_LAYERS), name
             assert len(spec.layers) == per_stage, name
         # 所有流水段覆盖全部层。
         covered = {
@@ -237,7 +239,7 @@ def test_kv_bytes_per_dpu_are_invariant_across_strategies(compiled_by_strategy) 
 
 def _weight_bytes_by_kind(compiled) -> dict[str, int]:
     """全机 DPU 侧权重字节数，按 placement 类别分开统计（fp16，2 字节/元素）。"""
-    totals = {"Shard": 0, "Replicate": 0}
+    totals = {"shard": 0, "replicate": 0}
     for node in compiled.prefill_gm.graph.nodes:
         if node.op != "get_attr":
             continue
@@ -256,10 +258,10 @@ def test_sharded_weight_bytes_are_invariant_while_replication_shrinks(
     shard_totals = {}
     for name, compiled in compiled_by_strategy.items():
         kinds = _weight_bytes_by_kind(compiled)
-        shard_totals[name] = kinds["Shard"]
+        shard_totals[name] = kinds["shard"]
         # 复制字节数等于单份大小乘张量并行宽度。
-        per_copy = kinds["Replicate"] // compiled.strategy.tp_width
-        assert kinds["Replicate"] == per_copy * compiled.strategy.tp_width, name
+        per_copy = kinds["replicate"] // compiled.strategy.tp_width
+        assert kinds["replicate"] == per_copy * compiled.strategy.tp_width, name
 
     assert len(set(shard_totals.values())) == 1, f"被切权重的总量随策略变化了: {shard_totals}"
 
@@ -269,7 +271,7 @@ def test_replicated_weight_bytes_scale_with_tp_width(compiled_by_strategy) -> No
     per_copy_bytes = set()
     for compiled in compiled_by_strategy.values():
         kinds = _weight_bytes_by_kind(compiled)
-        per_copy_bytes.add(kinds["Replicate"] // compiled.strategy.tp_width)
+        per_copy_bytes.add(kinds["replicate"] // compiled.strategy.tp_width)
 
     # 各策略的单份复制权重大小相同。
     assert len(per_copy_bytes) == 1, f"单份 Replicate 权重量不一致: {per_copy_bytes}"

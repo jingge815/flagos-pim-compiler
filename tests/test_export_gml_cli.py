@@ -52,7 +52,9 @@ def _small_model() -> LlamaForCausalLM:
 @pytest.fixture(scope="module")
 def exported(tmp_path_factory):
     """走 CLI 用的同一条装配路径，产出图与运行时文件。"""
-    from gml_bridge.export import export_graph, write_artifact, write_runtime_files
+    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
+    from gml_bridge.export import (
+        fuse_for_gml, serialize_gml, write_artifact, write_runtime_files)
     from runtime.compile import export_annotated_graph
 
     position_ids = torch.arange(_SEQ_LEN, dtype=torch.long).unsqueeze(0)
@@ -60,7 +62,8 @@ def exported(tmp_path_factory):
         _small_model(), _SEQ_LEN, position_ids, dtype=torch.float32)
 
     out_dir = tmp_path_factory.mktemp("gml")
-    artifact = export_graph(graph)
+    artifact = serialize_gml(graph, fuse_for_gml(graph),
+                             hardware=DEFAULT_HARDWARE_CONFIG)
     gml_path = write_artifact(artifact, out_dir)
     files = write_runtime_files(artifact, out_dir, gm=graph)
     return artifact, gml_path, files, out_dir
@@ -122,13 +125,15 @@ def test_skipping_weights_is_caught_by_cross_validation(tmp_path) -> None:
 
     宁可在这里报错，也不要产出对方解析时才炸的悬空引用。
     """
-    from gml_bridge.export import export_graph, write_runtime_files
+    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
+    from gml_bridge.export import fuse_for_gml, serialize_gml, write_runtime_files
     from runtime.compile import export_annotated_graph
 
     position_ids = torch.arange(_SEQ_LEN, dtype=torch.long).unsqueeze(0)
     graph = export_annotated_graph(
         _small_model(), _SEQ_LEN, position_ids, dtype=torch.float32)
-    artifact = export_graph(graph)
+    artifact = serialize_gml(graph, fuse_for_gml(graph),
+                             hardware=DEFAULT_HARDWARE_CONFIG)
 
     with pytest.raises(ValueError, match="GML 引用了但没写盘"):
         write_runtime_files(artifact, tmp_path / "out", gm=None)

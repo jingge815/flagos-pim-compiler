@@ -81,23 +81,6 @@ def resolve_moe_execution(cfg, requested: str | None = None) -> str:
     return EXACT_DISPATCH
 
 
-def _moe_layer_of(node: Node, marker: str) -> int | None:
-    """沿上游找第一个含 marker 的 get_attr 权重，返回所属层号。"""
-    seen, stack = set(), [node]
-    while stack:
-        cur = stack.pop()
-        if cur in seen:
-            continue
-        seen.add(cur)
-        if cur.op == "get_attr" and marker in str(cur.target):
-            part = str(cur.target).split(".")
-            return int(part[part.index("layers") + 1])
-        # 用 all_input_nodes 而不是只扫 args：分块后的 `cat([a, b], dim)` 把
-        # 上游包在列表里，扫位置实参会整段跳过，层号就找不到了。
-        stack.extend(cur.all_input_nodes)
-    return None
-
-
 def _expert_of_weight(node: Node) -> tuple[int, int] | None:
     """专家权重 get_attr 的 (layer, expert)；形如 layers.L.mlp.experts.E.*。"""
     if node.op != "get_attr" or ".mlp.experts." not in str(node.target):
@@ -446,8 +429,8 @@ def _shard_decision_of(spec, detail) -> list | None:
     """命令所处理张量的跨 DPU **放置**决策，交给算子编译器写进 pimir。
 
     三档都带出来，不只带切分那一档：`spec.placement.kind` 是统一 IR 里本来就有
-    的信息（`Shard` / `Replicate` / `Partial`），早先这里只看 `detail.shard_dim`，
-    于是 Replicate 与 Partial 被压成同一个 None —— PIMMLIR 侧因此分不清「复制」
+    的信息（`shard` / `replicate` / `partial`），早先这里只看 `detail.shard_dim`，
+    于是 replicate 与 partial 被压成同一个 None —— PIMMLIR 侧因此分不清「复制」
     与「单 DPU」，而这两者的归约与容量口径并不相同（partial 每台持有一份全形状的
     局部和、要跨 DPU 归约才完整）。
 
@@ -456,13 +439,13 @@ def _shard_decision_of(spec, detail) -> list | None:
     num_dpus = len(spec.shard_map)
     if num_dpus <= 1:
         return None
-    kind = str(getattr(spec.placement, "kind", "Shard")).lower()
+    kind = spec.placement.kind
     if kind == "shard":
         if detail.shard_dim < 0:
             # placement 说按维切，分片却没记维号 —— 两者必须自洽，静默按
             # 「没切」处理会把决策悄悄丢掉。
             raise ValueError(
-                f"placement 是 Shard 但分片没有 shard_dim：{detail}")
+                f"placement 是 shard 但分片没有 shard_dim：{detail}")
         return DpuShard(dim=detail.shard_dim, num_dpus=num_dpus,
                         kind="shard").to_payload()
     if kind == "partial":
@@ -581,7 +564,7 @@ def _weight_slice_local_bounds(node: Node, dpu_id: int) -> tuple[int, int] | Non
     dim = int(node.args[1]) if len(node.args) > 1 else 0
     if dim < 0:
         dim += src.meta["val"].ndim
-    if spec.placement.kind != "Shard" or spec.placement.dim != dim:
+    if spec.placement.kind != "shard" or spec.placement.dim != dim:
         return None
     detail = spec.shard_map[dpu_id]
     start = node.args[2] if len(node.args) > 2 and node.args[2] is not None else 0
@@ -682,11 +665,7 @@ def _dma_engine(hal, cmd) -> DmaEngine:
 
 
 def _shape_env_of(hal) -> dict[str, int]:
-    env = getattr(hal, "bound_shape_env", None)
-    if env is not None:
-        return dict(env)
-    tokens = hal.bound_shape_tokens
-    return {"T": int(tokens)} if tokens is not None else {}
+    return dict(hal.bound_shape_env)
 
 
 def _clamped_rows(hal, entry: CommPlanEntry) -> int | None:
@@ -865,30 +844,33 @@ def _fused_activation_of(node: Node) -> str | None:
     return str(tail.activation)
 
 
-def build_execution_plan(
-    nodes: list[Node],
-    gm_root,
-    comm_entries: dict[int, CommPlanEntry],
-    pending_readers: dict[tuple, list[str]],
-    *,
-    hardware: PIMHardwareConfig,
-    host_handler_of: HostHandlerFn | None = None,
-    sdpa_info_of: "Callable[[Node], dict | None] | None" = None,
-    num_tasklets: int = 4,
-    placed_elem_bytes=None,
-    moe_execution: str = "",
-    moe_buffers: dict | None = None,
-) -> CompiledPlan:
-    """从图、通信计划和内存依赖构建按拓扑顺序执行的命令计划。
+@dataclass
+class _EmitState:
+    """build_execution_plan 的发射簿记：主循环与各发射函数共享。"""
 
-    `moe_execution="exact_dispatch"` 时走精确行数发射：按 `moe_exact_topology`
-    抑制 dense 尾链，专家链改读紧凑缓冲，行级命令按 `moe_buffers`（plan_dpu
-    预规划的 MoE 路由缓冲）定地址；非 MoE 模型传空串，不碰这些参数。
-    """
-    if hardware.num_tasklets != num_tasklets:
-        raise ValueError(
-            f"hardware.num_tasklets ({hardware.num_tasklets}) must match num_tasklets ({num_tasklets})"
-        )
+    builder: _PlanBuilder
+    by_name: dict  # 节点名 → 节点
+    output_cmd_id: int  # 图输出读的命令号，output 节点回填
+    emitted_edges: set  # 已发射的 redistribute 边号（同边只发一次）
+    exact: bool  # MoE exact_dispatch 开关，非空 moe_execution 即 True
+    exact_topo: dict  # 层号 → MoELayerTopology
+    exact_suppress: set  # exact 下整支退役的尾链节点名
+    chain_redirect: dict  # 链上 xs 读者名 → (层号, 专家号)
+    gathers_done: set  # 已发 gather 的 (层, 专家, dpu)
+    chain_readers_done: set  # 已发射的链读者名
+    acc_land_of: dict  # 尾链主机节点名 → acc 落地层号
+    down_out_of: dict  # down_proj 输出名 → (层号, 专家号)
+    routing_layers: dict  # 路由 scatter 节点名 → 层号
+    xs_access_by_layer: dict  # 层号 → dpu → xs 访问
+    dispatch_by_layer: dict  # 层号 → 本层 dispatch host_op 命令号
+    provenance: dict  # 节点名 → 专家归属
+    skip_zero_nodes: set  # 跳过时需写零的节点名
+    moe_buffers: dict | None  # dpu → plan_dpu 预规划的 MoE 路由缓冲
+
+
+def _emit_state_of(nodes, gm_root, pending_readers, *, moe_execution,
+                   moe_buffers, placed_elem_bytes) -> _EmitState:
+    """构造发射簿记；exact 时做 MoE 拓扑分析并填充重定向表。"""
     builder = _PlanBuilder(gm_root, pending_readers)
     by_name = {n.name: n for n in nodes}
     output_cmd_id = -1
@@ -936,6 +918,342 @@ def build_execution_plan(
     # 只有输出会跨出专家子图的命令才需要在跳过时写零；子图内部的读者会
     # 一起被跳过，给每条命令都清零只是把省下的调度成本又花了回去。
     skip_zero_nodes = _skip_zero_nodes(nodes, provenance)
+    return _EmitState(
+        builder=builder, by_name=by_name, output_cmd_id=output_cmd_id,
+        emitted_edges=emitted_edges, exact=exact, exact_topo=exact_topo,
+        exact_suppress=exact_suppress, chain_redirect=chain_redirect,
+        gathers_done=gathers_done, chain_readers_done=chain_readers_done,
+        acc_land_of=acc_land_of, down_out_of=down_out_of,
+        routing_layers=routing_layers, xs_access_by_layer=xs_access_by_layer,
+        dispatch_by_layer=dispatch_by_layer, provenance=provenance,
+        skip_zero_nodes=skip_zero_nodes, moe_buffers=moe_buffers)
+
+
+def _emit_chain_gather(state: _EmitState, node: Node, dpu_id: int, redirect,
+                       num_tasklets: int) -> None:
+    """exact：链上 xs 读者改读紧凑缓冲前，先保证该专家的 gather 已发射。"""
+    layer_r, expert_r = redirect
+    key = (layer_r, expert_r, dpu_id)
+    if key not in state.gathers_done:
+        # 共享紧凑缓冲的硬前提：前序专家的链读者已全部发射，
+        # 否则 WAR 边会静默缺失（war_waits 对未发射读者跳过）、
+        # gather 提前覆写还在读的紧凑缓冲——建模序破坏直接抛。
+        pending_prev = [
+            n for p, names in state.exact_topo[layer_r].xs_readers.items()
+            if p < expert_r for n in names
+            if n not in state.chain_readers_done]
+        if pending_prev:
+            raise ValueError(
+                f"专家链节点序交错（层 {layer_r}）："
+                f"{node.name} 先于前序专家读者 {pending_prev}，"
+                "紧凑缓冲共享不成立")
+        state.gathers_done.add(key)
+        _emit_moe_gather(
+            state.builder, state.exact_topo[layer_r], expert_r, dpu_id,
+            state.moe_buffers[dpu_id], state.xs_access_by_layer[layer_r],
+            state.dispatch_by_layer[layer_r],
+            num_tasklets=num_tasklets)
+
+
+def _collect_shard_reads(state: _EmitState, node: Node, dpu_id: int,
+                         flat_args, redirect, landing_by_src,
+                         placed_elem_bytes) -> list:
+    """按节点参数顺序收集本分片的输入地址；专家链改读紧凑/落地缓冲。"""
+    reads: list[Access] = []
+    for arg in flat_args:
+        if not isinstance(arg, Node):
+            continue
+        if (redirect is not None
+                and arg.name == state.exact_topo[redirect[0]].xs):
+            compact = state.moe_buffers[dpu_id][
+                f"moe:compact:{redirect[0]}:{redirect[1]}"]
+            reads.append(Access(
+                ("dpu", dpu_id), compact.offset, compact.nbytes))
+            continue
+        if state.exact and arg.name in state.acc_land_of:
+            # 出口投影读尾链主机节点的，改读 acc 落地缓冲
+            # （归约写回的完整 (T, h)）。
+            land = state.moe_buffers[dpu_id][
+                f"moe:acc_land:{state.acc_land_of[arg.name]}"]
+            reads.append(Access(
+                ("dpu", dpu_id), land.offset, land.nbytes))
+            continue
+        if arg.name in landing_by_src and dpu_id in landing_by_src[arg.name].dst_loc.get("dpus", []):
+            # 有落地边时读落地规格，`cat` 也一样：部分和归约后的值在
+            # 落地缓冲里，源缓冲是归约前的。只有对齐或堆叠的切分 cat
+            # 没有落地边，那时走下面按源规格读、不持有的段跳过。
+            detail = landing_by_src[arg.name].dst_spec.shard_map[dpu_id]
+            nbytes = dtype_bytes(landing_by_src[arg.name].dtype)
+            for dim in detail.local_shape:
+                nbytes *= dim
+            reads.append(Access(("dpu", dpu_id), detail.mram_offset, nbytes))
+            continue
+        arg_spec = arg.meta.get(SPEC_META_KEY)
+        if (arg_spec is not None and arg_spec.device == DEVICE_DPU
+                and dpu_id in arg_spec.shard_map):
+            reads.append(_node_access(arg, dpu_id, _placed_width(
+                arg, placed_elem_bytes)))
+    return reads
+
+
+def _collect_shard_arg_meta(node: Node, dpu_id: int, flat_args, spec,
+                            landing_by_src, fusion):
+    """逐实参收集 kinds/shapes/dtypes/表达式/切分决策，两组列表逐位对齐。"""
+    # 按节点参数顺序记录形状、dtype 和字面量参数。
+    # `arg_dtypes` 逐参记输入 dtype，不能只有输出 dtype：
+    # `to.dtype` 的 f16→f32 会按 f32 去读 f16 的缓冲，整块读错。
+    arg_kinds = []
+    arg_shapes = []
+    arg_dtypes = []
+    # 逐实参形状表达式与 arg_shapes 同点位构建（None 占位、cat
+    # 未持有段同步跳过），两组列表逐位对齐是运行期绑定的前提。
+    arg_shape_exprs: list = []
+    arg_elem_exprs: list = []
+    arg_decisions: list[tuple] = []
+    # 字面量形状实参（view/reshape 的第二实参等）在折叠时留下了
+    # 逐元素表达式；按非 Node 实参的顺序与 flat_args 对齐。
+    literal_exprs = []
+    if fusion is None and node.meta.get(ARG_EXPR_META_KEY):
+        ann = node.meta[ARG_EXPR_META_KEY]
+        for index, arg in enumerate(node.args):
+            if not isinstance(arg, Node):
+                literal_exprs.append(
+                    ann[index] if index < len(ann) else None)
+    # 权重切片的起止是全局下标，每台的本地权重只是全局的一段。
+    # 下发前换算成本地区间并夹到本地长度，否则每台都用全局下标
+    # 切自己的本地权重，越界的被夹成空、没越界的读到别人的行。
+    slice_bounds = _weight_slice_local_bounds(node, dpu_id)
+    for index, arg in enumerate(flat_args):
+        if not isinstance(arg, Node):
+            if slice_bounds is not None and index in (2, 3):
+                arg = slice_bounds[index - 2]
+            arg_kinds.append(arg)
+            arg_shapes.append(None)
+            arg_dtypes.append(None)
+            arg_shape_exprs.append(None)
+            arg_elem_exprs.append(
+                literal_exprs.pop(0) if literal_exprs else None)
+            continue
+        held = arg.meta.get(SPEC_META_KEY)
+        if (held is not None and held.placement.kind == "partial"
+                and dpu_id not in held.shard_map):
+            # 部分和只落在部分台上，这台的贡献是 0。
+            arg_kinds.append(0.0)
+            arg_shapes.append(None)
+            arg_dtypes.append(None)
+            arg_shape_exprs.append(None)
+            arg_elem_exprs.append(None)
+            continue
+        arg_kinds.append("tensor")
+        arg_elem_exprs.append(None)
+        if (arg.name in landing_by_src
+                and dpu_id in landing_by_src[arg.name].dst_loc.get("dpus", [])):
+            arg_spec_here = landing_by_src[arg.name].dst_spec
+        else:
+            arg_spec_here = arg.meta[SPEC_META_KEY]
+        # 拼接的某段这台并不持有：那段的列在别的台上，这里跳过，
+        # 只拼这台自己的列。reads 那边本来就按持有者过滤，两边一致。
+        if (node.target is torch.ops.aten.cat.default
+                and dpu_id not in arg_spec_here.shard_map):
+            arg_kinds.pop()
+            arg_elem_exprs.pop()
+            continue
+        arg_detail = arg_spec_here.shard_map[dpu_id]
+        arg_shapes.append(arg_detail.local_shape)
+        arg_shape_exprs.append(
+            _expr_dicts(arg.meta.get(SHAPE_EXPR_META_KEY)))
+        arg_dtypes.append(arg.meta[SPEC_META_KEY].dtype)
+        # 形状与切分决策取同一个 spec：发射侧按「同形状 ⇒ 同切分」
+        # 把编码一起贴上去，这里留下逐实参的决策供出口断言核对。
+        decision = _shard_decision_of(arg_spec_here, arg_detail)
+        # 只落在部分台上的部分和，缺的台贡献 0，归约跨的仍是输出那些台。
+        if (arg_spec_here.placement.kind == spec.placement.kind == "partial"
+                and set(arg_spec_here.shard_map) < set(spec.shard_map)):
+            decision = _shard_decision_of(spec, spec.shard_map[dpu_id])
+        arg_decisions.append(
+            (arg.name, arg_detail.local_shape, decision))
+    return (arg_kinds, arg_shapes, arg_dtypes, arg_shape_exprs,
+            arg_elem_exprs, arg_decisions)
+
+
+def _emit_dpu_shard(state: _EmitState, node: Node, spec, fusion, dpu_id: int,
+                    flat_args, redirect, landing_by_src, *, hardware,
+                    num_tasklets, placed_elem_bytes, sdpa_info_of) -> None:
+    """发射单个 DPU 上本节点的命令：reads、payload、expert 标签与 MoE 散写。"""
+    # exact：本节点在专家链上时，xs 实参改读该专家的紧凑缓冲
+    # （gather 写的，行数 = k_e）；形状与 xs 相同，payload 不变。
+    if redirect is not None:
+        _emit_chain_gather(state, node, dpu_id, redirect, num_tasklets)
+    reads = _collect_shard_reads(
+        state, node, dpu_id, flat_args, redirect, landing_by_src,
+        placed_elem_bytes)
+    write = _node_access(node, dpu_id, _placed_width(
+        node, placed_elem_bytes))
+    waits = _deps_of(reads, state.builder.writers)
+    waits += _war_waits(write.loc, write.offset,
+                        state.builder.pending_readers, state.builder.reader_cmds)
+    (arg_kinds, arg_shapes, arg_dtypes, arg_shape_exprs,
+     arg_elem_exprs, arg_decisions) = _collect_shard_arg_meta(
+        node, dpu_id, flat_args, spec, landing_by_src, fusion)
+    out_detail = spec.shard_map[dpu_id]
+    _assert_same_shape_args_share_the_decision(
+        node, dpu_id, arg_decisions, spec, out_detail)
+    payload = {
+        "kernel": RMS_NORM_KERNEL if fusion is not None else str(node.target),
+        "node": node.name,
+        # 折进主算子的尾部激活：A 路编译内核按它带 ACTIVATION
+        # 常量，numpy 镜像按它补上激活再写回。
+        "activation": _fused_activation_of(node),
+        "arg_kinds": arg_kinds, "arg_shapes": arg_shapes,
+        "arg_dtypes": arg_dtypes,
+        "dtype": spec.dtype,
+        "out_shape": out_detail.local_shape,
+        "hardware": hardware.to_payload(),
+        # 跨 DPU 放置决策（三档），下发时落成 pimir 的
+        # `#pim.placement` 与 `dpusPerDevice`。单 DPU 不给，
+        # 文本与改动前逐字节一致。
+        "shard": _shard_decision_of(spec, out_detail),
+        # 排布（Memory Layout 第 3 层）。与切分决策取自同一个
+        # `out_detail`：两者描述同一块结果张量，分头取值会算出
+        # 描述另一块张量的 `order`。
+        "elem_strides": list(out_detail.elem_strides),
+        # 地址与对齐（Memory Layout 第 2、4 层），与排布取自同一个分片。
+        "mram_offset": out_detail.mram_offset,
+        "align_bytes": out_detail.align_bytes,
+    }
+    if fusion is not None:
+        payload["epsilon"] = fusion.epsilon
+    # 动态形状（D2）：节点带符号表达式时随命令下发，供运行期按
+    # 实际 T 绑定形状；静态导出没有这个 meta，payload 保持原样。
+    out_expr = node.meta.get(SHAPE_EXPR_META_KEY)
+    if out_expr is not None or any(
+            arg.meta.get(SHAPE_EXPR_META_KEY) is not None
+            for arg in flat_args if isinstance(arg, Node)):
+        payload["arg_shape_exprs"] = arg_shape_exprs
+        payload["out_shape_expr"] = _expr_dicts(out_expr)
+    encoded = [_encode_arg_expr(expr) for expr in arg_elem_exprs]
+    if any(entry is not None for entry in encoded):
+        payload["arg_elem_exprs"] = encoded
+    # 注意力要读的设备侧 KV 区域，编译期才知道，在这里烘进命令——
+    # 内核自己拿不到 `kv_specs`，而用模块级全局会在多个策略之间
+    # 互相覆盖（实测三种策略连着编译时后面的把前面的盖掉）。
+    if sdpa_info_of is not None:
+        info = sdpa_info_of(node)
+        if info is not None:
+            payload["sdpa"] = info
+    # MoE exact 派发：专家子图里的每条命令都打上 (gate, expert) 标签，
+    # 并把 dispatch 加进 waits——运行期先看跳过集再决定发不发内核。
+    expert = _expert_tag_of(state.provenance, node)
+    if expert is not None and expert[0] in state.dispatch_by_layer:
+        payload["gate"] = state.dispatch_by_layer[expert[0]]
+        payload["expert"] = expert[1]
+        waits = waits + [payload["gate"]]
+        if node.name in state.skip_zero_nodes:
+            payload["skip_zero"] = True
+    cmd = state.builder.append(
+        "launch", dpu_id, payload,
+        reads, [write], waits,
+        num_tasklets=num_tasklets,
+    )
+    # 登记本节点为输入地址读者；链读者名另记，供 gather 的交错防护。
+    state.builder.register_reader(node.name, dpu_id, cmd.id)
+    if redirect is not None:
+        state.chain_readers_done.add(node.name)
+    # exact：down_proj 输出落地即加权散写进 acc；本层最后一个
+    # 专家收尾时发 acc 跨 DPU 归约，写回落地缓冲供出口投影读。
+    down = state.down_out_of.get(node.name)
+    if down is not None:
+        _emit_moe_scatter_add(
+            state.builder, state.exact_topo[down[0]], down[1], dpu_id,
+            state.moe_buffers[dpu_id], write,
+            tuple(spec.shard_map[dpu_id].local_shape),
+            state.dispatch_by_layer[down[0]], num_tasklets=num_tasklets)
+
+
+def _emit_dpu_node(state: _EmitState, node: Node, *, hardware,
+                   num_tasklets, placed_elem_bytes, sdpa_info_of) -> None:
+    """发射设备侧节点的命令：校验分片后逐 DPU 发射，MoE 尾层补归约。"""
+    spec = node.meta[SPEC_META_KEY]
+    # 校验张量分片对应有效的 DPU 地址。
+    if not spec.shard_map or len(spec.shard_map) > hardware.num_dpus:
+        raise ValueError(
+            f"{node.name} shard count ({len(spec.shard_map)}) must be in "
+            f"[1, hardware.num_dpus={hardware.num_dpus}]"
+        )
+    if any(not 0 <= dpu_id < hardware.num_dpus for dpu_id in spec.shard_map):
+        raise ValueError(
+            f"{node.name} shard_map 含越界 dpu_id: {sorted(spec.shard_map)}，"
+            f"hardware.num_dpus={hardware.num_dpus}"
+        )
+    landing_by_src = {
+        e.src: e for e in node.meta.get(REDISTRIBUTE_META_KEY, [])
+        if e.dst_loc.get("device") == DEVICE_DPU
+    }
+    # 融合锚点的实参是链首输入和缩放权重，不是它自己那两个操作数。
+    fusion = node.meta.get(RMS_NORM_META_KEY)
+    for dpu_id in spec.shard_map:
+        # 按节点参数顺序收集输入地址。`cat` 的第一个实参是**张量
+        # 列表**，要摊平——不摊平它整段被跳过，内核一个输入都读不到。
+        flat_args = ([fusion.eaten[0].args[0], fusion.weight_node]
+                     if fusion is not None else _flatten_node_args(node.args))
+        # exact：本节点在专家链上时，xs 实参改读该专家的紧凑缓冲
+        # （gather 写的，行数 = k_e）；形状与 xs 相同，payload 不变。
+        redirect = state.chain_redirect.get(node.name) if state.exact else None
+        _emit_dpu_shard(
+            state, node, spec, fusion, dpu_id, flat_args, redirect,
+            landing_by_src, hardware=hardware, num_tasklets=num_tasklets,
+            placed_elem_bytes=placed_elem_bytes, sdpa_info_of=sdpa_info_of)
+    if node.name in state.down_out_of:
+        layer, expert = state.down_out_of[node.name]
+        if expert == max(state.exact_topo[layer].down_outs):
+            _emit_moe_acc_reduce(
+                state.builder, state.exact_topo[layer], state.moe_buffers,
+                dpus=sorted(state.xs_access_by_layer[layer]))
+
+
+def _emit_host_and_moe(state: _EmitState, node: Node,
+                       host_handler_of) -> None:
+    """生成主机计算命令，MoE 路由落地后紧跟 dispatch v2。"""
+    cmd = _emit_host_op(state.builder, node, host_handler_of)
+    state.builder.register_reader(node.name, None, cmd.id)
+    # MoE 路由权重 scatter 落地后紧跟 dispatch v2：算每专家 k_e/idx/w
+    # 并写设备路由表；选中掩码 scatter 只是它的上游输入。
+    if state.exact and node.name in state.routing_layers:
+        topo = state.exact_topo[state.routing_layers[node.name]]
+        state.dispatch_by_layer[topo.layer] = _emit_moe_exact_dispatch(
+            state.builder, topo,
+            mask_cmd_id=state.builder.host_value_of[topo.mask_scatter],
+            routing_cmd_id=cmd.id, buffers_by_dpu=state.moe_buffers,
+            xs_access_of=state.xs_access_by_layer[topo.layer])
+
+
+def build_execution_plan(
+    nodes: list[Node],
+    gm_root,
+    comm_entries: dict[int, CommPlanEntry],
+    pending_readers: dict[tuple, list[str]],
+    *,
+    hardware: PIMHardwareConfig,
+    host_handler_of: HostHandlerFn | None = None,
+    sdpa_info_of: "Callable[[Node], dict | None] | None" = None,
+    num_tasklets: int = 4,
+    placed_elem_bytes=None,
+    moe_execution: str = "",
+    moe_buffers: dict | None = None,
+) -> CompiledPlan:
+    """从图、通信计划和内存依赖构建按拓扑顺序执行的命令计划。
+
+    `moe_execution="exact_dispatch"` 时走精确行数发射：按 `moe_exact_topology`
+    抑制 dense 尾链，专家链改读紧凑缓冲，行级命令按 `moe_buffers`（plan_dpu
+    预规划的 MoE 路由缓冲）定地址；非 MoE 模型传空串，不碰这些参数。
+    """
+    if hardware.num_tasklets != num_tasklets:
+        raise ValueError(
+            f"hardware.num_tasklets ({hardware.num_tasklets}) must match num_tasklets ({num_tasklets})"
+        )
+    state = _emit_state_of(
+        nodes, gm_root, pending_readers, moe_execution=moe_execution,
+        moe_buffers=moe_buffers, placed_elem_bytes=placed_elem_bytes)
     for node in nodes:
         if node.op in ("placeholder", "get_attr"):
             continue
@@ -944,27 +1262,29 @@ def build_execution_plan(
             continue
         # exact：尾链节点（where 闭包、融合累加）整支退役——数值由行级
         # scatter + acc 归约替代，消费者和它们的 redistribute 边一起作废。
-        if node.name in exact_suppress:
+        if node.name in state.exact_suppress:
             continue
 
         # 处理节点输入的重分布。同一条边挂在每个消费者上（spec_prop 去重），
         # 命令只发一次：重复发会在后面的消费者处重读源分片，而源缓冲彼时
         # 已被复用覆盖，读到的全是垃圾。
         for edge in node.meta.get(REDISTRIBUTE_META_KEY, []):
-            if edge.edge_id in emitted_edges:
+            if edge.edge_id in state.emitted_edges:
                 continue
-            emitted_edges.add(edge.edge_id)
-            if edge.src in exact_suppress:
+            state.emitted_edges.add(edge.edge_id)
+            if edge.src in state.exact_suppress:
                 continue
             _emit_redistribute(
-                builder, edge, comm_entries[edge.edge_id], by_name[edge.src],
-                dispatch_by_layer, provenance)
+                state.builder, edge, comm_entries[edge.edge_id],
+                state.by_name[edge.src], state.dispatch_by_layer,
+                state.provenance)
 
         if node.op == "output":
             # 图输出使用最后一次写入 host 的命令结果。
             (out_arg,) = node.args
             src = out_arg[0] if isinstance(out_arg, (list, tuple)) else out_arg
-            output_cmd_id = builder.host_value_of.get(src.name, output_cmd_id)
+            state.output_cmd_id = state.builder.host_value_of.get(
+                src.name, state.output_cmd_id)
             continue
 
         # 已折进锚点的算子不再发命令，只留锚点那一条。
@@ -972,257 +1292,15 @@ def build_execution_plan(
             continue
 
         if node.meta.get(DEVICE_META_KEY) == DEVICE_DPU:
-            spec = node.meta[SPEC_META_KEY]
-            # 校验张量分片对应有效的 DPU 地址。
-            if not spec.shard_map or len(spec.shard_map) > hardware.num_dpus:
-                raise ValueError(
-                    f"{node.name} shard count ({len(spec.shard_map)}) must be in "
-                    f"[1, hardware.num_dpus={hardware.num_dpus}]"
-                )
-            if any(not 0 <= dpu_id < hardware.num_dpus for dpu_id in spec.shard_map):
-                raise ValueError(
-                    f"{node.name} shard_map 含越界 dpu_id: {sorted(spec.shard_map)}，"
-                    f"hardware.num_dpus={hardware.num_dpus}"
-                )
-            landing_by_src = {
-                e.src: e for e in node.meta.get(REDISTRIBUTE_META_KEY, [])
-                if e.dst_loc.get("device") == DEVICE_DPU
-            }
-            # 融合锚点的实参是链首输入和缩放权重，不是它自己那两个操作数。
-            fusion = node.meta.get(RMS_NORM_META_KEY)
-            for dpu_id in spec.shard_map:
-                # 按节点参数顺序收集输入地址。`cat` 的第一个实参是**张量
-                # 列表**，要摊平——不摊平它整段被跳过，内核一个输入都读不到。
-                flat_args = ([fusion.eaten[0].args[0], fusion.weight_node]
-                             if fusion is not None else _flatten_node_args(node.args))
-                reads: list[Access] = []
-                # exact：本节点在专家链上时，xs 实参改读该专家的紧凑缓冲
-                # （gather 写的，行数 = k_e）；形状与 xs 相同，payload 不变。
-                redirect = chain_redirect.get(node.name) if exact else None
-                if redirect is not None:
-                    layer_r, expert_r = redirect
-                    key = (layer_r, expert_r, dpu_id)
-                    if key not in gathers_done:
-                        # 共享紧凑缓冲的硬前提：前序专家的链读者已全部发射，
-                        # 否则 WAR 边会静默缺失（war_waits 对未发射读者跳过）、
-                        # gather 提前覆写还在读的紧凑缓冲——建模序破坏直接抛。
-                        pending_prev = [
-                            n for p, names in exact_topo[layer_r].xs_readers.items()
-                            if p < expert_r for n in names
-                            if n not in chain_readers_done]
-                        if pending_prev:
-                            raise ValueError(
-                                f"专家链节点序交错（层 {layer_r}）："
-                                f"{node.name} 先于前序专家读者 {pending_prev}，"
-                                "紧凑缓冲共享不成立")
-                        gathers_done.add(key)
-                        _emit_moe_gather(
-                            builder, exact_topo[layer_r], expert_r, dpu_id,
-                            moe_buffers[dpu_id], xs_access_by_layer[layer_r],
-                            dispatch_by_layer[layer_r],
-                            num_tasklets=num_tasklets)
-                for arg in flat_args:
-                    if not isinstance(arg, Node):
-                        continue
-                    if (redirect is not None
-                            and arg.name == exact_topo[redirect[0]].xs):
-                        compact = moe_buffers[dpu_id][
-                            f"moe:compact:{redirect[0]}:{redirect[1]}"]
-                        reads.append(Access(
-                            ("dpu", dpu_id), compact.offset, compact.nbytes))
-                        continue
-                    if exact and arg.name in acc_land_of:
-                        # 出口投影读尾链主机节点的，改读 acc 落地缓冲
-                        # （归约写回的完整 (T, h)）。
-                        land = moe_buffers[dpu_id][
-                            f"moe:acc_land:{acc_land_of[arg.name]}"]
-                        reads.append(Access(
-                            ("dpu", dpu_id), land.offset, land.nbytes))
-                        continue
-                    if arg.name in landing_by_src and dpu_id in landing_by_src[arg.name].dst_loc.get("dpus", []):
-                        # 有落地边时读落地规格，`cat` 也一样：部分和归约后的值在
-                        # 落地缓冲里，源缓冲是归约前的。只有对齐或堆叠的切分 cat
-                        # 没有落地边，那时走下面按源规格读、不持有的段跳过。
-                        detail = landing_by_src[arg.name].dst_spec.shard_map[dpu_id]
-                        nbytes = dtype_bytes(landing_by_src[arg.name].dtype)
-                        for dim in detail.local_shape:
-                            nbytes *= dim
-                        reads.append(Access(("dpu", dpu_id), detail.mram_offset, nbytes))
-                        continue
-                    arg_spec = arg.meta.get(SPEC_META_KEY)
-                    if (arg_spec is not None and arg_spec.device == DEVICE_DPU
-                            and dpu_id in arg_spec.shard_map):
-                        reads.append(_node_access(arg, dpu_id, _placed_width(
-                            arg, placed_elem_bytes)))
-                write = _node_access(node, dpu_id, _placed_width(
-                    node, placed_elem_bytes))
-                waits = _deps_of(reads, builder.writers)
-                waits += _war_waits(write.loc, write.offset, pending_readers, builder.reader_cmds)
-                # 按节点参数顺序记录形状、dtype 和字面量参数。
-                # `arg_dtypes` 逐参记输入 dtype，不能只有输出 dtype：
-                # `to.dtype` 的 f16→f32 会按 f32 去读 f16 的缓冲，整块读错。
-                arg_kinds = []
-                arg_shapes = []
-                arg_dtypes = []
-                # 逐实参形状表达式与 arg_shapes 同点位构建（None 占位、cat
-                # 未持有段同步跳过），两组列表逐位对齐是运行期绑定的前提。
-                arg_shape_exprs: list = []
-                arg_elem_exprs: list = []
-                arg_decisions: list[tuple] = []
-                # 字面量形状实参（view/reshape 的第二实参等）在折叠时留下了
-                # 逐元素表达式；按非 Node 实参的顺序与 flat_args 对齐。
-                literal_exprs = []
-                if fusion is None and node.meta.get(ARG_EXPR_META_KEY):
-                    ann = node.meta[ARG_EXPR_META_KEY]
-                    for index, arg in enumerate(node.args):
-                        if not isinstance(arg, Node):
-                            literal_exprs.append(
-                                ann[index] if index < len(ann) else None)
-                # 权重切片的起止是全局下标，每台的本地权重只是全局的一段。
-                # 下发前换算成本地区间并夹到本地长度，否则每台都用全局下标
-                # 切自己的本地权重，越界的被夹成空、没越界的读到别人的行。
-                slice_bounds = _weight_slice_local_bounds(node, dpu_id)
-                for index, arg in enumerate(flat_args):
-                    if not isinstance(arg, Node):
-                        if slice_bounds is not None and index in (2, 3):
-                            arg = slice_bounds[index - 2]
-                        arg_kinds.append(arg)
-                        arg_shapes.append(None)
-                        arg_dtypes.append(None)
-                        arg_shape_exprs.append(None)
-                        arg_elem_exprs.append(
-                            literal_exprs.pop(0) if literal_exprs else None)
-                        continue
-                    held = arg.meta.get(SPEC_META_KEY)
-                    if (held is not None and held.placement.kind == "Partial"
-                            and dpu_id not in held.shard_map):
-                        # 部分和只落在部分台上，这台的贡献是 0。
-                        arg_kinds.append(0.0)
-                        arg_shapes.append(None)
-                        arg_dtypes.append(None)
-                        arg_shape_exprs.append(None)
-                        arg_elem_exprs.append(None)
-                        continue
-                    arg_kinds.append("tensor")
-                    arg_elem_exprs.append(None)
-                    if (arg.name in landing_by_src
-                            and dpu_id in landing_by_src[arg.name].dst_loc.get("dpus", [])):
-                        arg_spec_here = landing_by_src[arg.name].dst_spec
-                    else:
-                        arg_spec_here = arg.meta[SPEC_META_KEY]
-                    # 拼接的某段这台并不持有：那段的列在别的台上，这里跳过，
-                    # 只拼这台自己的列。reads 那边本来就按持有者过滤，两边一致。
-                    if (node.target is torch.ops.aten.cat.default
-                            and dpu_id not in arg_spec_here.shard_map):
-                        arg_kinds.pop()
-                        arg_elem_exprs.pop()
-                        continue
-                    arg_detail = arg_spec_here.shard_map[dpu_id]
-                    arg_shapes.append(arg_detail.local_shape)
-                    arg_shape_exprs.append(
-                        _expr_dicts(arg.meta.get(SHAPE_EXPR_META_KEY)))
-                    arg_dtypes.append(arg.meta[SPEC_META_KEY].dtype)
-                    # 形状与切分决策取同一个 spec：发射侧按「同形状 ⇒ 同切分」
-                    # 把编码一起贴上去，这里留下逐实参的决策供出口断言核对。
-                    decision = _shard_decision_of(arg_spec_here, arg_detail)
-                    # 只落在部分台上的部分和，缺的台贡献 0，归约跨的仍是输出那些台。
-                    if (arg_spec_here.placement.kind == spec.placement.kind == "Partial"
-                            and set(arg_spec_here.shard_map) < set(spec.shard_map)):
-                        decision = _shard_decision_of(spec, spec.shard_map[dpu_id])
-                    arg_decisions.append(
-                        (arg.name, arg_detail.local_shape, decision))
-                out_detail = spec.shard_map[dpu_id]
-                _assert_same_shape_args_share_the_decision(
-                    node, dpu_id, arg_decisions, spec, out_detail)
-                payload = {
-                    "kernel": RMS_NORM_KERNEL if fusion is not None else str(node.target),
-                    "node": node.name,
-                    # 折进主算子的尾部激活：A 路编译内核按它带 ACTIVATION
-                    # 常量，numpy 镜像按它补上激活再写回。
-                    "activation": _fused_activation_of(node),
-                    "arg_kinds": arg_kinds, "arg_shapes": arg_shapes,
-                    "arg_dtypes": arg_dtypes,
-                    "dtype": spec.dtype,
-                    "out_shape": out_detail.local_shape,
-                    "hardware": hardware.to_payload(),
-                    # 跨 DPU 放置决策（三档），下发时落成 pimir 的
-                    # `#pim.placement` 与 `dpusPerDevice`。单 DPU 不给，
-                    # 文本与改动前逐字节一致。
-                    "shard": _shard_decision_of(spec, out_detail),
-                    # 排布（Memory Layout 第 3 层）。与切分决策取自同一个
-                    # `out_detail`：两者描述同一块结果张量，分头取值会算出
-                    # 描述另一块张量的 `order`。
-                    "elem_strides": list(out_detail.elem_strides),
-                    # 地址与对齐（Memory Layout 第 2、4 层），与排布取自同一个分片。
-                    "mram_offset": out_detail.mram_offset,
-                    "align_bytes": out_detail.align_bytes,
-                }
-                if fusion is not None:
-                    payload["epsilon"] = fusion.epsilon
-                # 动态形状（D2）：节点带符号表达式时随命令下发，供运行期按
-                # 实际 T 绑定形状；静态导出没有这个 meta，payload 保持原样。
-                out_expr = node.meta.get(SHAPE_EXPR_META_KEY)
-                if out_expr is not None or any(
-                        arg.meta.get(SHAPE_EXPR_META_KEY) is not None
-                        for arg in flat_args if isinstance(arg, Node)):
-                    payload["arg_shape_exprs"] = arg_shape_exprs
-                    payload["out_shape_expr"] = _expr_dicts(out_expr)
-                encoded = [_encode_arg_expr(expr) for expr in arg_elem_exprs]
-                if any(entry is not None for entry in encoded):
-                    payload["arg_elem_exprs"] = encoded
-                # 注意力要读的设备侧 KV 区域，编译期才知道，在这里烘进命令——
-                # 内核自己拿不到 `kv_specs`，而用模块级全局会在多个策略之间
-                # 互相覆盖（实测三种策略连着编译时后面的把前面的盖掉）。
-                if sdpa_info_of is not None:
-                    info = sdpa_info_of(node)
-                    if info is not None:
-                        payload["sdpa"] = info
-                # MoE exact 派发：专家子图里的每条命令都打上 (gate, expert) 标签，
-                # 并把 dispatch 加进 waits——运行期先看跳过集再决定发不发内核。
-                expert = _expert_tag_of(provenance, node)
-                if expert is not None and expert[0] in dispatch_by_layer:
-                    payload["gate"] = dispatch_by_layer[expert[0]]
-                    payload["expert"] = expert[1]
-                    waits = waits + [payload["gate"]]
-                    if node.name in skip_zero_nodes:
-                        payload["skip_zero"] = True
-                cmd = builder.append(
-                    "launch", dpu_id, payload,
-                    reads, [write], waits,
-                    num_tasklets=num_tasklets,
-                )
-                # 登记本节点为输入地址读者；链读者名另记，供 gather 的交错防护。
-                builder.register_reader(node.name, dpu_id, cmd.id)
-                if redirect is not None:
-                    chain_readers_done.add(node.name)
-                # exact：down_proj 输出落地即加权散写进 acc；本层最后一个
-                # 专家收尾时发 acc 跨 DPU 归约，写回落地缓冲供出口投影读。
-                down = down_out_of.get(node.name)
-                if down is not None:
-                    _emit_moe_scatter_add(
-                        builder, exact_topo[down[0]], down[1], dpu_id,
-                        moe_buffers[dpu_id], write,
-                        tuple(spec.shard_map[dpu_id].local_shape),
-                        dispatch_by_layer[down[0]], num_tasklets=num_tasklets)
-            if node.name in down_out_of:
-                layer, expert = down_out_of[node.name]
-                if expert == max(exact_topo[layer].down_outs):
-                    _emit_moe_acc_reduce(
-                        builder, exact_topo[layer], moe_buffers,
-                        dpus=sorted(xs_access_by_layer[layer]))
+            _emit_dpu_node(state, node, hardware=hardware,
+                           num_tasklets=num_tasklets,
+                           placed_elem_bytes=placed_elem_bytes,
+                           sdpa_info_of=sdpa_info_of)
             continue
 
         # 生成主机计算命令。
-        cmd = _emit_host_op(builder, node, host_handler_of)
-        builder.register_reader(node.name, None, cmd.id)
-        # MoE 路由权重 scatter 落地后紧跟 dispatch v2：算每专家 k_e/idx/w
-        # 并写设备路由表；选中掩码 scatter 只是它的上游输入。
-        if exact and node.name in routing_layers:
-            topo = exact_topo[routing_layers[node.name]]
-            dispatch_by_layer[topo.layer] = _emit_moe_exact_dispatch(
-                builder, topo,
-                mask_cmd_id=builder.host_value_of[topo.mask_scatter],
-                routing_cmd_id=cmd.id, buffers_by_dpu=moe_buffers,
-                xs_access_of=xs_access_by_layer[topo.layer])
+        _emit_host_and_moe(state, node, host_handler_of)
 
-    return CompiledPlan(plan=ExecutionPlan(commands=builder.commands), output_cmd_id=output_cmd_id)
+    return CompiledPlan(
+        plan=ExecutionPlan(commands=state.builder.commands),
+        output_cmd_id=state.output_cmd_id)

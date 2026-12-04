@@ -167,15 +167,6 @@ class NumpyBackend:
         # 数据写进各自不相交的目标区域——区间审计看不见，数值上却是真腐蚀。
         # host op 在伪硬件上本就当 DMA 引擎语义处理，串行化不改行为。
         self._host_lock = Lock()
-        self._bound_values: dict[str, object] = {}
-        self._bound_pos: int | None = None
-        self._bound_num_tokens: int | None = None
-        self._bound_batch_size: int | None = None
-        self._bound_envelope_shapes: bool = False
-
-    def reset_events(self) -> None:
-        """清空本次执行的命令事件表，保留各 DPU 的执行顺序。"""
-        self._events_by_id = {}
 
     def events_table(self, ctx: ExecutionContext | None = None) -> dict[int, Event]:
         """返回本次执行使用的事件表：无上下文时用全局表，否则用请求上下文。"""
@@ -185,9 +176,6 @@ class NumpyBackend:
     def dpu_set(self) -> DpuSet:
         """底层 SDK 集合：通信库（comm/lowering.py）经此与 HAL 共享同一伪硬件。"""
         return self._dpu_set
-
-    def register_plan(self, plan: object) -> None:
-        self._plan = plan
 
     def register_kernel(self, name: str, fn: Callable[["NumpyBackend", int, Command], None]) -> None:
         self._kernels.register(name, fn)
@@ -214,11 +202,6 @@ class NumpyBackend:
         _, dpu = self._dpu_set.dpu(dpu_id)._member()
         return dpu.mram.ctypes.data
 
-    def wram_ptr(self, dpu_id: int) -> int:
-        """返回指定 DPU 的 WRAM 起始地址，供已编译内核直接访问。"""
-        _, dpu = self._dpu_set.dpu(dpu_id)._member()
-        return dpu.wram.ctypes.data
-
     def record_access(self, tasklet_id: int, loc: Literal["wram", "mram"],
                        offset: int, length: int, is_write: bool) -> None:
         """多 tasklet kernel 每次访问 WRAM/MRAM 前调用，交给当前 launch 命令的
@@ -234,6 +217,7 @@ class NumpyBackend:
     ) -> np.ndarray:
         return self.copy_from_dpu(dpu_id, offset, shape, dtype)
 
+    # 厂商 SDK 接口完整性保留位，生产与测试均未调用。
     def push_xfer(self, transfers: list[tuple[int, int, np.ndarray]]) -> None:
         for dpu_id, offset, data in transfers:
             self.copy_to_dpu(dpu_id, offset, data)
@@ -280,36 +264,6 @@ class NumpyBackend:
                 "dpu",
                 self._submit_on_dpu(int(cmd.dpu_id), lane_key, deps, ctx,
                                     run_with_tracker),
-            )
-        elif cmd.op == "dma_in":
-            data = np.ascontiguousarray(np.asarray(cmd.payload["data"])).copy()
-            event = Event(
-                "dma",
-                self._submit_on_dpu(
-                    int(cmd.dpu_id),
-                    lane_key,
-                    deps,
-                    ctx,
-                    self.copy_to_dpu,
-                    int(cmd.dpu_id),
-                    int(cmd.payload["offset"]),
-                    data,
-                ),
-            )
-        elif cmd.op == "dma_out":
-            event = Event(
-                "dma",
-                self._submit_on_dpu(
-                    int(cmd.dpu_id),
-                    lane_key,
-                    deps,
-                    ctx,
-                    self.copy_from_dpu,
-                    int(cmd.dpu_id),
-                    int(cmd.payload["offset"]),
-                    tuple(cmd.payload["shape"]),
-                    np.dtype(cmd.payload["dtype"]),
-                ),
             )
         elif cmd.dpu_id is None:
             event = Event("host", self._pool.submit(self._run_host_or_dma, cmd, deps, ctx))
@@ -452,68 +406,43 @@ class NumpyBackend:
     def wait(self, event: Event, timeout: float | None = None) -> object:
         return event.future.result(timeout=timeout)
 
+    # 厂商 SDK 接口完整性保留位，生产与测试均未调用。
     def query(self, event: Event) -> bool:
         return event.future.done()
 
-    def bind_inputs(self, values: dict[str, object], *, pos: int | None = None,
-                    num_tokens: int | None = None, batch_size: int | None = None,
-                    envelope_shapes: bool = False) -> None:
-        """绑定本次计划执行的占位符值、KV 位置和实际形状。
-
-        `envelope_shapes` 为真时按编译包络执行；否则 `num_tokens` 和
-        `batch_size` 分别提供符号 T、B 的运行期取值。
-        """
-        self._bound_values = values
-        self._bound_pos = pos
-        self._bound_num_tokens = num_tokens
-        self._bound_batch_size = batch_size
-        self._bound_envelope_shapes = envelope_shapes
-
     def bound_value(self, name: str) -> object:
         """取本次绑定的某个 placeholder 值（`exec_plan_gen._resolve_value` 用）。"""
-        ctx = self._current_context()
-        if ctx is not None:
-            return ctx.values[name]
-        return self._bound_values[name]
+        return self._current_context().values[name]
 
     def bound_flag(self, name: str) -> bool:
         """本次绑定里附加的布尔开关；没设置就是 False。
 
         用来下发「图上的掩码就是标准因果掩码」这类编译期看不出来的事实。
         """
-        ctx = self._current_context()
-        values = ctx.values if ctx is not None else self._bound_values
+        values = self._current_context().values
         return bool((values or {}).get(name, False))
 
     @property
     def bound_pos(self) -> "int | np.ndarray | None":
-        """取本次 `bind_inputs` 绑定的 `pos`（KV/SDPA handler 读写位置用）。"""
-        ctx = self._current_context()
-        return ctx.pos if ctx is not None else self._bound_pos
+        """取本次绑定的 `pos`（KV/SDPA handler 读写位置用）。"""
+        return self._current_context().pos
 
     @property
     def bound_num_tokens(self) -> int | None:
-        """取本次 `bind_inputs` 绑定的真实 token 数（限制 KV 写入行数）。"""
-        ctx = self._current_context()
-        return ctx.num_tokens if ctx is not None else self._bound_num_tokens
+        """取本次绑定的真实 token 数（限制 KV 写入行数）。"""
+        return self._current_context().num_tokens
 
     @property
     def bound_shape_env(self) -> dict[str, int]:
         """本次执行的符号形状取值；包络执行时为空。"""
         ctx = self._current_context()
-        if ctx is not None:
-            if ctx.envelope_shapes:
-                return {}
-            tokens, batch = ctx.num_tokens, ctx.batch_size
-        else:
-            if self._bound_envelope_shapes:
-                return {}
-            tokens, batch = self._bound_num_tokens, self._bound_batch_size
+        if ctx.envelope_shapes:
+            return {}
         env = {}
-        if tokens is not None:
-            env["T"] = int(tokens)
-        if batch is not None:
-            env["B"] = int(batch)
+        if ctx.num_tokens is not None:
+            env["T"] = int(ctx.num_tokens)
+        if ctx.batch_size is not None:
+            env["B"] = int(ctx.batch_size)
         return env
 
     @property

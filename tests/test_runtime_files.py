@@ -16,13 +16,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from contracts import gml_names as names
-from contracts.gml_quant import LUT_BYTES, WEIGHT_GROUP_SIZE
+from contracts.gml_quant import WEIGHT_GROUP_SIZE
 from gml_bridge.runtime_files import (
     WrittenFiles,
     verify_against_graph,
     write_activation_scale,
-    write_activation_zero_point,
-    write_identity_lut,
     write_scaling,
     write_weight,
 )
@@ -76,25 +74,6 @@ def test_scalar_buffers_are_two_bytes(files) -> None:
     assert (files.directory / names.scale(8)).stat().st_size == 2
 
 
-def test_zero_point_is_int32(files) -> None:
-    """zp 是 int32，实物里 4 字节且恒为 0（对称量化）。"""
-    write_activation_zero_point(files, 8)
-    path = files.directory / names.zero_point(8)
-
-    assert path.stat().st_size == 4
-    assert np.fromfile(path, dtype=np.int32)[0] == 0
-
-
-def test_identity_lut_is_written_at_full_size(files) -> None:
-    write_identity_lut(files, 8)
-    path = files.directory / names.activation_lut(8)
-
-    assert path.stat().st_size == LUT_BYTES
-    table = np.fromfile(path, dtype=np.float16)
-    assert np.nonzero(table)[0].tolist() == [0]
-    assert float(table[0]) == 1.0
-
-
 def test_scaling_stores_the_operator_scale(files) -> None:
     """Scaling 存算子自身的数学缩放，attention 就是 1/√d（见文档 19 节）。"""
     write_scaling(files, 8, 128 ** -0.5)
@@ -136,22 +115,15 @@ def test_cross_validation_catches_an_orphan_file(files) -> None:
 
 def test_total_bytes_is_tracked(files) -> None:
     write_weight(files, 8, _quantized((256, 128)))
-    write_identity_lut(files, 8)
+    write_activation_scale(files, 8, 0.1)
 
-    # 权重 32768 + scale 512 + LUT 288
-    assert files.total_bytes == 256 * 128 + (256 * 128 // 128) * 2 + LUT_BYTES
+    # 权重 32768 + 权重 scale 512 + 激活 scale 标量 2
+    assert files.total_bytes == 256 * 128 + (256 * 128 // 128) * 2 + 2
 
 
 # ---- 零填充分类（设计 3.3）----------------------------------------------
 # 判定原则：恒 0 是硬件语义的（zp、bias、post_shift）保留；表示「没算」的
 # （激活、scale、RoPE 系数）改为吃标定数据。参考产物逐族实测为判据。
-
-
-def test_zero_point_stays_all_zero(files) -> None:
-    """对称量化的 zp 恒 0，不能被标定改动误伤（E4）。"""
-    write_activation_zero_point(files, 8)
-    raw = np.fromfile(files.directory / names.zero_point(8), dtype=np.int32)
-    assert raw.tolist() == [0]
 
 
 def test_phase_output_buffer_holds_the_quantized_result(files) -> None:

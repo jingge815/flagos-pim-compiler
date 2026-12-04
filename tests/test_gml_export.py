@@ -19,8 +19,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from contracts import gml_names as names
 from gml_bridge.export import (
     GML_VERSION,
-    export_llama2,
     format_summary,
+    fuse_for_gml,
+    serialize_gml,
     write_artifact,
     write_io_info,
     write_runtime_files,
@@ -40,6 +41,7 @@ _SEQ_LEN = 16
 @pytest.fixture(scope="module")
 def graph_and_artifact():
     """导出图与产物一起返回：写盘要用 gm 取 f32 权重。"""
+    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
     from runtime.compile import export_annotated_graph
 
     torch.manual_seed(0)
@@ -47,9 +49,8 @@ def graph_and_artifact():
     position_ids = torch.arange(_SEQ_LEN, dtype=torch.long).unsqueeze(0)
     gm = export_annotated_graph(
         model, _SEQ_LEN, position_ids, dtype=torch.float32)
-    from gml_bridge.export import export_graph
-
-    return gm, export_graph(gm)
+    return gm, serialize_gml(gm, fuse_for_gml(gm),
+                             hardware=DEFAULT_HARDWARE_CONFIG)
 
 
 def _model():
@@ -71,8 +72,16 @@ def _model():
 
 @pytest.fixture(scope="module")
 def artifact():
+    from contracts.op_contract import DEFAULT_HARDWARE_CONFIG
+    from runtime.compile import export_annotated_graph
+
     torch.manual_seed(0)
-    return export_llama2(_model(), seq_len=_SEQ_LEN, dtype=torch.float32)
+    model = _model()
+    position_ids = torch.arange(_SEQ_LEN, dtype=torch.long).unsqueeze(0)
+    gm = export_annotated_graph(
+        model, _SEQ_LEN, position_ids, dtype=torch.float32)
+    return serialize_gml(gm, fuse_for_gml(gm),
+                         hardware=DEFAULT_HARDWARE_CONFIG)
 
 
 def test_two_layer_model_yields_a_non_trivial_graph(artifact) -> None:
@@ -431,40 +440,6 @@ def test_runtime_files_include_io_info(graph_and_artifact, tmp_path) -> None:
     assert path.is_file(), "IO_info.txt 必须落盘"
     payload = path.read_text()
     assert "inputs" in payload and "outputs" in payload
-
-
-def test_k_path_split_input_is_transposed_cache_plane() -> None:
-    """K 路 Split 的输入边必须是 Kᵀ 平面 `1x32x128x1024`，不能是未转置的缓存。
-
-    参考：KV_Cache_DMA → Transpose → Split，入边 `1x32x128x1024`。
-    我方把转置折进 Split 时，入边曾是 `1x32x1024x128`。元素数相同，
-    尺寸检查看不见。这条比的是产物上那条边的 dims。
-    """
-    from genesim_bridge.paths import gml_llama2_reference_dir, gml_ours_graph
-    from scripts.gml_structure_check import field
-
-    ref_dir = gml_llama2_reference_dir(required=False)
-    if ref_dir is None or not (ref_dir / "relay2gml_graph.gml").is_file():
-        pytest.skip("缺少 llama2 GML 参考产物")
-    ours_path = gml_ours_graph(required=False)
-    if ours_path is None or not ours_path.is_file():
-        pytest.skip("没有现成的 decode-block 导出，跳过产物对拍")
-
-    def k_split_in_dims(text: str) -> list[str]:
-        nodes = {field(b, "id"): field(b, "op_type") for b in parse_blocks(text, "node")}
-        dims = []
-        for b in parse_blocks(text, "edge"):
-            src, dst = field(b, "source"), field(b, "target")
-            if nodes.get(dst) == "Split" and nodes.get(src) in ("Transpose", "KV_Cache_DMA"):
-                dims.append(field(b, "dims"))
-        return dims
-
-    ref = k_split_in_dims((ref_dir / "relay2gml_graph.gml").read_text())
-    ours = k_split_in_dims(ours_path.read_text())
-    assert "1x32x128x1024" in ref, f"参考 K 路 Split 入边变了: {ref}"
-    assert "1x32x128x1024" in ours, (
-        f"K 路 Split 入边不是 Kᵀ 平面: {ours}。"
-        "元素数相同的 1x32x1024x128 不够——那是未转置的缓存平面")
 
 
 def test_dq_source_returns_nonzero_calibration_activation(graph_and_artifact) -> None:
