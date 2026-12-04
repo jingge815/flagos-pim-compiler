@@ -3,7 +3,7 @@
 
 接线纪律复用主链（run_full_pipeline）的约定，不另造一套：sidecar/IR/trace
 全绝对路径、每档独立 results 与 pim_traces 目录、max_inflight 不超 sidecar
-驻留宽（负例档故意超，验 C3-C5 报错路径）。指标只采可信维度——墙钟、峰值
+驻留宽（负例档故意超，验 C3/C4 报错路径）。指标只采可信维度——墙钟、峰值
 RSS、请求/合并计数、契约判据；仿真绝对延迟与吞吐不进报告。
 
 用法（先 source paths.json 里的 pytorch_env_script）：
@@ -91,7 +91,6 @@ class Job:
     group: str
     sidecar: Path
     trace: TraceSpec
-    microbatch: int = 1
     inflight: int = 8
     expect: str = "pass"             # pass | fail
     fail_pattern: str = ""           # expect=fail 时必须在日志里命中的报错片段
@@ -110,7 +109,7 @@ def ragged_trace(n: int) -> TraceSpec:
 
 
 def build_jobs(quick: bool) -> list[Job]:
-    """档位表：p0 基线计时，p1 规模线性，p2 微批+负例，p3 重载长跑。"""
+    """档位表：p0 基线计时，p1 规模线性，p2 包络+负例，p3 重载长跑。"""
     n_p1 = (10, 40, 160) if quick else (40, 160, 640)
     n_p2 = 10 if quick else 160
     n_p3 = 40 if quick else 640
@@ -123,19 +122,13 @@ def build_jobs(quick: bool) -> list[Job]:
             note="B=1 宽并发，规模线性度") for n in n_p1
     ]
     jobs += [
-        Job(f"p2_m{m}", "p2", SIDECAR_A, std_trace(n_p2), microbatch=m,
-            note=f"m 扫描（exec_limit=8）") for m in (1, 2, 4, 8)
-    ] + [
-        Job("p2_m8_ragged", "p2", SIDECAR_A, ragged_trace(n_p2), microbatch=8,
+        Job("p2_ragged_merge", "p2", SIDECAR_A, ragged_trace(n_p2),
             note="长短混流下的合并计费"),
-        Job("p2_ragged_n80", "p2", SIDECAR_A, ragged_trace(80), microbatch=8,
+        Job("p2_ragged_n80", "p2", SIDECAR_A, ragged_trace(80),
             note="ragged 中点（定标曲线形状）"),
-        Job("p2_m4_decmix", "p2", SIDECAR_A,
-            TraceSpec(num_requests=n_p2, decode_ratio=0.3), microbatch=4,
+        Job("p2_decmix", "p2", SIDECAR_A,
+            TraceSpec(num_requests=n_p2, decode_ratio=0.3),
             note="30% decode-only 混流"),
-        Job("neg_c5_m16", "p2", SIDECAR_A, std_trace(10), microbatch=16,
-            expect="fail", fail_pattern="microbatch 合并宽度超出编译期并发蓝图",
-            note="C5：m 超编译合并宽"),
         Job("neg_c3_if32", "p2", SIDECAR_A, std_trace(40), inflight=32,
             expect="fail", fail_pattern="仿真并发超出编译期并发蓝图",
             note="C3：inflight 超驻留宽"),
@@ -146,19 +139,19 @@ def build_jobs(quick: bool) -> list[Job]:
             note="C4：单请求 80 token 超包络"),
     ]
     jobs += [
-        Job("p3_heavy_m8", "p3", SIDECAR_C, ragged_trace(n_p3),
-            microbatch=8, inflight=64, timeout_s=90 * 60,
-            note="重载长跑：B=8/64 槽/m=8/ragged"),
+        Job("p3_heavy", "p3", SIDECAR_C, ragged_trace(n_p3),
+            inflight=64, timeout_s=90 * 60,
+            note="重载长跑：B=8/64 槽/ragged"),
         # MoE exact dispatch：30B 真权重，算子量是 llama 的 11 倍，档位缩小。
-        Job("p4_probe_n10", "p4", SIDECAR_D, std_trace(10), microbatch=8,
+        Job("p4_probe_n10", "p4", SIDECAR_D, std_trace(10),
             timeout_s=20 * 60, note="MoE exact 探针定锚"),
-        Job("p4_m8_n40", "p4", SIDECAR_D, std_trace(40), microbatch=8,
+        Job("p4_n40", "p4", SIDECAR_D, std_trace(40),
             timeout_s=60 * 60, note="MoE exact 规模档"),
-        Job("p4_ragged_n10", "p4", SIDECAR_D, ragged_trace(10), microbatch=8,
+        Job("p4_ragged_n10", "p4", SIDECAR_D, ragged_trace(10),
             timeout_s=60 * 60, note="MoE exact ragged 混流（3h 仍超，边界档）"),
         Job("p4_ragged_lite", "p4", SIDECAR_D,
             TraceSpec(num_requests=10, avg_input_len=8, avg_output_len=12),
-            microbatch=8, timeout_s=150 * 60,
+            timeout_s=150 * 60,
             note="MoE exact 轻量 ragged（out~12 控 token 量）"),
     ]
     return jobs
@@ -203,7 +196,6 @@ def write_config(job: Job, trace_path: Path, run_dir: Path) -> Path:
     sched = cfg["scheduler"]
     sched["compiler_placement_file"] = str(job.sidecar)
     sched["require_compiler_pimir"] = True
-    sched["execution_microbatch_size"] = job.microbatch
     sched["max_inflight_requests"] = job.inflight
     cfg["output"]["results_dir"] = str(results_dir)
     cfg["output"]["log_file"] = str(results_dir / "genesim.log")
@@ -248,23 +240,20 @@ def assert_summary(job: Job, run_dir: Path) -> dict:
         "completed==N": s.get("completed_requests") == n,
     }
     # 合并判据按 sidecar 声明的 batch_size 分支：B>1 时 v4 物理组（补到 B
-    # 行、影子行计费）无条件生效，m 只是张量合并的语义开关；B=1 时两者
-    # 都不得发生。
+    # 行、影子行计费）无条件生效；B=1 时不得发生。
     sidecar_bs = int(json.loads(job.sidecar.read_text())
                      .get("concurrency", {}).get("batch_size", 1))
     # MoE exact 走「物理组整批服务」分支，不进张量合并计数（merged 恒 0，
-    # 计费守恒由 exact 分支的内联断言保证）；合并计数判据只对 dense 有意义。
-    moe = (s.get("model") or {}).get("moe")
-    if moe:
+    # 计费守恒由 exact 分支的内联断言保证）；dense 产物 moe.execution 为空，
+    # 走下面的 B 分支；合并计数判据只对 dense 有意义。
+    moe_exec = ((s.get("model") or {}).get("moe") or {}).get("execution", "")
+    if moe_exec:
         checks["moe.execution==exact_dispatch"] = (
-            moe.get("execution") == "exact_dispatch")
+            moe_exec == "exact_dispatch")
     elif sidecar_bs > 1:
         checks["B>1 有物理组合并"] = s.get("merged_op_events", 0) > 0
-        checks["张量合并开关==m>1"] = s.get(
-            "cross_request_tensor_batching") == (job.microbatch > 1)
     else:
         checks["B=1 零合并事件"] = s.get("merged_op_events", 0) == 0
-        checks["B=1 张量合并关"] = s.get("cross_request_tensor_batching") is False
     failed = [k for k, ok in checks.items() if not ok]
     if failed:
         raise StepFailed(f"summary 判据未过：{failed}；summary={s}")
@@ -323,7 +312,7 @@ def row_of(job: Job, **extra) -> dict:
     row = {
         "run_id": job.run_id, "group": job.group,
         "sidecar": job.sidecar.parent.name,
-        "N": job.trace.num_requests, "m": job.microbatch,
+        "N": job.trace.num_requests,
         "inflight": job.inflight, "note": job.note,
     }
     row.update(extra)
@@ -338,13 +327,13 @@ def write_report(runs_root: Path) -> Path:
     rows = list({r["run_id"]: r for r in rows}.values())
     lines = ["# 多 batch 压测结果（GeneSim 载体）", "",
              "可信维度：墙钟/峰值 RSS/计数/契约判据。仿真绝对延迟不在此表。", ""]
-    header = ("| 运行 | sidecar | N | m | inflight | 判定 | 墙钟s | RSSMB | "
+    header = ("| 运行 | sidecar | N | inflight | 判定 | 墙钟s | RSSMB | "
               "合并事件 | 省掉执行 | 峰值inflight | 备注 |")
     lines.append(header)
-    lines.append("|" + "---|" * 12)
+    lines.append("|" + "---|" * 11)
     for r in rows:
         lines.append(
-            f"| {r['run_id']} | {r['sidecar']} | {r['N']} | {r['m']} | "
+            f"| {r['run_id']} | {r['sidecar']} | {r['N']} | "
             f"{r['inflight']} | {r['verdict']} | {r.get('wall_s', '')} | "
             f"{r.get('rss_mb', '')} | {r.get('merged_op_events', '')} | "
             f"{r.get('merged_req_execs', '')} | "
@@ -373,7 +362,7 @@ def main() -> None:
     jobs = build_jobs(args.quick)
     if args.list:
         for j in jobs:
-            print(f"{j.group:3s} {j.run_id:18s} m={j.microbatch} "
+            print(f"{j.group:3s} {j.run_id:18s} "
                   f"if={j.inflight} N={j.trace.num_requests} "
                   f"{j.expect:4s} {j.note}")
         return
