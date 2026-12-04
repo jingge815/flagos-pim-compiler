@@ -319,6 +319,21 @@ def row_of(job: Job, **extra) -> dict:
     return row
 
 
+# 2026-12-04 删 m 旋钮的档案收口记录。REPORT.md 每次整体重写，退役与
+# 改名说明必须在 write_report 里生成，手写会被下次重出吞掉。
+ARCHIVE_NOTES = (
+    "",
+    "## 档位退役与改名（2026-12-04，删 m 旋钮收口）",
+    "",
+    "- 退役并删除目录：p2_m1、p2_m2、p2_m4、p2_m8（m 扫描四档，tok/s 全落 "
+    "625.97–629.92 同带，证明旋钮只改记账不改行为）、neg_c5_m16（C5 检查"
+    "随 m 删除退役，拒绝路径由 C3/C4 单测与负例档守护）。",
+    "- 档名去 m 词元：p2_m8_ragged→p2_ragged_merge、p2_m4_decmix→"
+    "p2_decmix、p3_heavy_m8→p3_heavy、p4_m8_n40→p4_n40，场景覆盖不变。",
+    "- 存档 conf.yaml 全量去除 m 配置键。",
+)
+
+
 def write_report(runs_root: Path) -> Path:
     """把 results.jsonl 汇成 markdown 表（只含可信列）。"""
     rows = [json.loads(line) for line in
@@ -338,6 +353,7 @@ def write_report(runs_root: Path) -> Path:
             f"{r.get('rss_mb', '')} | {r.get('merged_op_events', '')} | "
             f"{r.get('merged_req_execs', '')} | "
             f"{r.get('observed_inflight', '')} | {r['note']} |")
+    lines.extend(ARCHIVE_NOTES)
     out = runs_root / "REPORT.md"
     out.write_text("\n".join(lines) + "\n")
     return out
