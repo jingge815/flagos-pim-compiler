@@ -40,7 +40,7 @@ class CommandRecord:
     """一条命令的执行记录。"""
 
     cmd_id: int
-    op: str                # "launch" / "dma_in" / "dma_out" / "host"
+    op: str                # "launch" / "host"（host 执行器路径还会记 "dma" 活动标签）
     dpu_id: int | None     # host 命令为 None
     lane: int              # 请求窗口编号（ExecutionContext.lane_key）
     start: float           # perf_counter 秒
@@ -55,8 +55,6 @@ class CommandRecord:
     def kind(self) -> str:
         if self.op == "launch":
             return "kernel"
-        if self.op in ("dma_in", "dma_out"):
-            return "dma"
         return "host"
 
 

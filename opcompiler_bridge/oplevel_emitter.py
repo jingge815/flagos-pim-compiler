@@ -313,8 +313,8 @@ def _emit_fused_matmul(node: FxNode) -> tuple[str, EmittedOp] | None:
     activation 计数核对：折完后带 activation 的矩阵乘数应等于图层融合数。
     """
     tail = node.meta[FUSED_TAIL_META_KEY]
-    kind = str(tail.activation).lower()
-    if kind not in _ACTIVATION_KINDS or tail.pool is not None:
+    variant = str(tail.activation).lower()
+    if variant not in _ACTIVATION_KINDS or tail.pool is not None:
         return None
     # pim.matmul 只有 x、w 两个操作数：带 bias 的 linear 与 addmm 表达不了，不发。
     # bias 可以按位置或关键字传入，显式写 None 的也算没有 bias。
@@ -341,7 +341,7 @@ def _emit_fused_matmul(node: FxNode) -> tuple[str, EmittedOp] | None:
     func = f"{_sanitize(node.name)}__matmul"
     # 文本只此一处：转调 `matmul_kernel`，否则图路径与 driver 路径会各说各话。
     # 激活发成独立 pim.lut，由算子层融合折回矩阵乘，B 路融合才有真实对象。
-    body = matmul_kernel(func, m, k, n, trailing_activation=kind)
+    body = matmul_kernel(func, m, k, n, trailing_activation=variant)
     return body, EmittedOp(func=func, category="fused_matmul", fx_name=node.name,
                            expected_phases=0)
 

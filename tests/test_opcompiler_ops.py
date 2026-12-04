@@ -550,7 +550,7 @@ def test_eltwise_mul_compiles() -> None:
     字段能选出 `mul`——这条路根本表达不出乘法，编出来的却是加法，数值全错。
     """
     fn, result = _compile_shapes("eltwise", [[2, 4], [2, 4]], dtype="float16",
-                                 kind="mul")
+                                 variant="mul")
     assert "kind = #pim.eltwise<mul>" in result.pimir, result.pimir
     rng = np.random.default_rng(31)
     a = rng.standard_normal((2, 4)).astype(np.float16)

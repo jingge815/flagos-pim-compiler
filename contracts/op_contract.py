@@ -208,10 +208,11 @@ class OpCompileRequest:
     tail_card_value: int = 0
     # 权值次正规保护倍数，必须是 2 的幂。1 表示不补偿。
     sf_multiplier: int = 1
-    # `eltwise` 的运算种类（`add` / `mul` / `sub`）。门控乘与 RoPE 乘都是
+    # `eltwise` 的运算变体（`add` / `mul` / `sub`）。门控乘与 RoPE 乘都是
     # `mul`，与残差加的 `add` 走同一个 mnemonic——没有这一位，降级侧只能
-    # 猜一个，而猜错的后果是数值全错、形状与接口都对。
-    kind: str | None = None
+    # 猜一个，而猜错的后果是数值全错、形状与接口都对。叫 variant 不叫
+    # kind：kind 是 placement 档位（DpuShard.kind）的词，同词双义读不动。
+    variant: str | None = None
     # `convert` 的目标元素类型（`float16` / `float32` / `int8`）。`dtype` 是
     # **输入**的存储类型，换类型这件事只有这一位说得出来；原来把它写死在
     # 降级侧，于是 f16→f32 也会被编成 f16→i8。

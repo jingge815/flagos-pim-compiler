@@ -145,6 +145,15 @@ def test_export_chain_naming() -> None:
     params = inspect.signature(eltwise_kernel).parameters
     assert "variant" in params and "kind" not in params, (
         "eltwise_kernel 的运算变体形参应叫 variant")
+    from contracts.op_contract import OpCompileRequest
+    req_fields = {f.name for f in dataclasses.fields(OpCompileRequest)}
+    assert "variant" in req_fields and "kind" not in req_fields, (
+        "OpCompileRequest 的运算变体字段应叫 variant（裸 kind 与 placement "
+        "档位义的 DpuShard.kind 构成同包同名多义）")
+    driver_text = (_ROOT / "opcompiler_bridge" / "driver.py").read_text(
+        encoding="utf-8")
+    assert "request.kind" not in driver_text, (
+        "driver.py 仍读 request.kind，运算变体应经 request.variant")
     cost_sig = inspect.signature(export_costs_to_genesim).parameters
     assert "cost_ext_path" in cost_sig and "sidecar_path" not in cost_sig, (
         "export_costs_to_genesim 的成本附件形参应叫 cost_ext_path")
@@ -251,6 +260,10 @@ def test_r5_deletions_gone() -> None:
     hal_text = (_ROOT / "backend" / "hal_numpy.py").read_text(encoding="utf-8")
     assert '"dma_in"' not in hal_text and '"dma_out"' not in hal_text, (
         "hal_numpy.py 仍有 dma_in/dma_out 分支")
+    for rel in ("contracts/exec_plan.py", "scripts/profile_execution.py"):
+        dm_text = (_ROOT / rel).read_text(encoding="utf-8")
+        assert '"dma_in"' not in dm_text and '"dma_out"' not in dm_text, (
+            f"{rel} 仍登记已无发射方的 dma 命令类型（发射分支 U7 已删）")
     pwla_text = (_ROOT / "contracts" / "pwla.py").read_text(encoding="utf-8")
     assert "activation_mode" not in pwla_text, (
         "pwla.py 仍有无读取方的预留字段 activation_mode")
@@ -305,6 +318,13 @@ def test_r6_duplicates_gone() -> None:
     for helper in ("def tiny_llama_dir(", "def vllm_llm_kwargs(",
                    "def synthetic_trace_command("):
         assert helper in pipeline_text, f"run_full_pipeline.py 缺样板助手 {helper}"
+    ceva_text = (_ROOT / "gml_bridge" / "ceva.py").read_text(encoding="utf-8")
+    assert "def _sha256" not in ceva_text, (
+        "ceva.py 的文件哈希应改用 placement_export 的 file_sha256")
+    assert "from genesim_bridge.placement_export import file_sha256" in ceva_text, (
+        "ceva.py 应 import 统一的 file_sha256")
+    assert "from genesim_bridge.placement_export import file_sha256" in pipeline_text, (
+        "run_full_pipeline.py 的路径哈希应改用 file_sha256")
     for rel, banned in (
         ("scripts/bench_vllm_scheduling.py",
          ("def _model_dir(", "LlamaForCausalLM", "distributed_executor_backend")),

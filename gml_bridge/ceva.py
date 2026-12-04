@@ -29,6 +29,7 @@ from contracts.compile_slots import CompileSlots
 from contracts.dtypes import dtype_bytes
 from contracts.mem_layout import align_up
 from genesim_bridge.paths import ceva_embedding, flagtree_source
+from genesim_bridge.placement_export import file_sha256
 
 RUNTIME_DIR = Path("parser_output") / "tvmgen_default_nprm_main_0" / "runtime_files"
 GML_NAME = "relay2gml_graph.gml"
@@ -213,14 +214,6 @@ def _file_fields(fields: dict, prefix: str = ""):
             yield path, val
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _parse_io_info(text: str) -> dict:
     """`IO_info.txt` 是含 numpy 标量 repr 的 Python 字面量，换成纯数字后按字面量解析。"""
     plain = re.sub(r"array\(([^,()]+), dtype=\w+\)", r"\1", text)
@@ -274,7 +267,7 @@ def write_generated_files(artifact, gm, out_dir: Path, scales) -> list[dict]:
     for name in sorted(artifact.buffer_names):
         path = Path(out_dir) / name
         manifest.append({"path": name, "size_bytes": path.stat().st_size,
-                         "sha256": _sha256(path), "role": "generated", "source": None})
+                         "sha256": file_sha256(path), "role": "generated", "source": None})
     return manifest
 
 
@@ -824,7 +817,7 @@ def export_ceva_graph(model, spec: CevaGraphSpec, out_dir: Path, *,
                          f"多 {sorted(written - referenced)[:3]}")
     for name in (GML_NAME, "IO_info.txt"):
         files.append({"path": name, "size_bytes": (out_dir / name).stat().st_size,
-                      "sha256": _sha256(out_dir / name), "role": "generated",
+                      "sha256": file_sha256(out_dir / name), "role": "generated",
                       "source": None})
     return {"stage": spec.stage, "layer_id": spec.layer_id, "files": files}
 
@@ -1088,7 +1081,7 @@ def derive_window_variants(out_dir: Path, directory: Path,
         records.append({"window": window, "directory": str(variant),
                         "act_shift": window * geometry.act_stride,
                         "bt_shift": window * geometry.bt_stride,
-                        "gml_sha256": _sha256(out_dir / variant / GML_NAME)})
+                        "gml_sha256": file_sha256(out_dir / variant / GML_NAME)})
     return records
 
 

@@ -75,6 +75,7 @@ from genesim_bridge.ir_fingerprint import (
     assert_ir_fingerprint, fingerprint_ir, fusion_signature)
 from genesim_bridge.paths import (ceva_reference_dir, ceva_workspace, genesim_models_dir,
                                   genesim_root, llama2_7b_model_dir)
+from genesim_bridge.placement_export import file_sha256
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1555,6 +1556,8 @@ def audit_sidecar_coverage(
                 unreadable.append(op_id)
                 continue
             cached = (
+                # data 还要喂 _pimir_unit_facts，就地在内存哈希避免双读；
+                # 只算哈希的位点统一走 file_sha256。
                 hashlib.sha256(data).hexdigest(),
                 _pimir_unit_facts(data.decode("utf-8", "ignore")),
             )
@@ -2357,13 +2360,13 @@ def stale_pimir_entries(ops: Dict[str, Dict[str, Any]]) -> list[str]:
                 f"op{op_id} 的 sidecar 条目没有 pimir_path：无法确认它与当前"
                 "算子编译产物是一套，请重新导出。")
         try:
-            data = Path(path_text).read_bytes()
+            digest_now = file_sha256(Path(path_text))
         except OSError as exc:
             raise StepFailed(
                 f"op{op_id} 的 pimir_path 读不到：{path_text}"
                 f"（{exc.strerror or exc}）：sidecar 与算子编译产物不是一套，"
                 "请重新导出。") from exc
-        if hashlib.sha256(data).hexdigest() != entry.get("pimir_sha256"):
+        if digest_now != entry.get("pimir_sha256"):
             stale.append(op_id)
     return stale
 

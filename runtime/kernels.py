@@ -321,7 +321,7 @@ def compiled_linear_kernel(hal, dpu_id: int, cmd) -> None:
     )
 
 
-def _compiled_eltwise(kind: str, shape: tuple[int, ...], *,
+def _compiled_eltwise(variant: str, shape: tuple[int, ...], *,
                       dtype: str = "float16", ctx: _OpContext | None = None):
     """按形状编一个逐元素算子（带缓存）；工具链不在位时返回 None。
 
@@ -329,11 +329,11 @@ def _compiled_eltwise(kind: str, shape: tuple[int, ...], *,
     「编译内核与镜像一致」这条判据在编译失败时也通过。
     fp16 与 fp32 各有一种内核形态，缓存键带上类型，两种不能混用。
     """
-    key = (ctx, "eltwise", kind, shape, dtype)
+    key = (ctx, "eltwise", variant, shape, dtype)
     from contracts.op_contract import OpCompileRequest
     return _compiled_kernel(key, lambda: OpCompileRequest(
         op="eltwise", arg_shapes=[shape, shape],
-        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=dtype, kind=kind,
+        hardware=(ctx or DEFAULT_OPS_CONTEXT).hardware, dtype=dtype, variant=variant,
         shard=(ctx or DEFAULT_OPS_CONTEXT).shard,
         elem_strides=(ctx or DEFAULT_OPS_CONTEXT).elem_strides,
         mram_offset=(ctx or DEFAULT_OPS_CONTEXT).mram_offset,
@@ -355,7 +355,7 @@ def _align_broadcast(x, y, out_shape: tuple[int, ...], dtype):
     return expand(x), expand(y)
 
 
-def _eltwise(kind: str, numpy_op):
+def _eltwise(variant: str, numpy_op):
     """逐元素二元算子：先广播到输出形状，再按输出类型走编译内核。
 
     编译内核只覆盖两槽同形（`driver.py` 的契约），所以广播在进内核前展开。
@@ -374,7 +374,7 @@ def _eltwise(kind: str, numpy_op):
         ctx = _ctx_of(cmd)
         if not truncated and dtype in ("float16", "float32"):
             left, right = _align_broadcast(x, y, out_shape, dtype)
-            fn = _compiled_eltwise(kind, out_shape, dtype=dtype, ctx=ctx)
+            fn = _compiled_eltwise(variant, out_shape, dtype=dtype, ctx=ctx)
             if fn is not None:
                 record_route("eltwise", "hit")
                 out = np.zeros(out_shape, dtype=dtype)

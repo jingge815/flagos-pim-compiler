@@ -622,7 +622,7 @@ def _attach_bpath_pimir(operators_by_id, sidecar, ir, hardware=None) -> None:
             "op_type": op["op_type"], "device_hint": "pim", "shards": [],
         })
         entry["pimir_path"] = cache[key]
-        entry["pimir_sha256"] = _file_sha256(cache[key])
+        entry["pimir_sha256"] = file_sha256(cache[key])
         # 编译单位回传给仿真侧：token 数与每台 DPU 的形状模板。模板保留 IR
         # 的符号维（Tq/Tp+Tq），消费方才能区分 token 维、历史维与特征维；
         # 历史维固化成 128 会被运行期绑定形状误判成本地宽。
@@ -685,8 +685,8 @@ def count_sidecar_classes(sidecar) -> tuple[int, int, dict]:
     return gemm_count, bpath_count, by_dpu
 
 
-def _file_sha256(path: str) -> str:
-    """算一个文件的 sha256，用于给 sidecar 记下 pim mlir 的内容身份。
+def file_sha256(path) -> str:
+    """算一个文件的 sha256，全仓唯一的文件哈希实现（ceva 与流水线脚本共用）。
 
     GeneSim 侧把它放进 trace 缓存签名：只有内容变了才重编 trace，换机器导致
     路径变化不会触发无谓的全量重编。
@@ -1308,7 +1308,7 @@ def _pl_export_gemms(
             # 真实存在这样的碰撞（同为 out=2048 in=4096 tile_n=512，但
             # num-dpus/num-tasklets/dma-align 不同）。也便于换机器后核对
             # 找回来的文件是不是同一份。
-            entry["pimir_sha256"] = _file_sha256(pimir_path)
+            entry["pimir_sha256"] = file_sha256(pimir_path)
 
     num_layers = ir["num_layers"]
     for layer in range(num_layers):

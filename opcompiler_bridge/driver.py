@@ -156,7 +156,7 @@ def _cache_key(request: OpCompileRequest) -> str:
     payload = (
         f"{request.op}:{request.arg_shapes}:{request.dtype}:"
         f"{request.num_tasklets}:{request.group_size}:{request.activation}:"
-        f"{request.kind}:{request.tail_card_value}:{request.sf_multiplier}:"
+        f"{request.variant}:{request.tail_card_value}:{request.sf_multiplier}:"
         f"{request.out_dtype}:"
         f"{request.hardware.to_payload()}:"
         # `shard` 必须在内：它改变下发文本（多 DPU 时加硬件属性与
@@ -609,13 +609,13 @@ def _mlir_eltwise(request: OpCompileRequest) -> str:
         raise ValueError(
             f"eltwise 两槽同形；收到 {request.arg_shapes!r}。广播形态没有"
             f"编译内核——广播索引要按两个形状算，不是一层循环能覆盖的")
-    # 运算种类由请求给。缺省是 `add`（残差加那条路径的既有行为），
+    # 运算变体由请求给。缺省是 `add`（残差加那条路径的既有行为），
     # 但 `mul` 必须能表达——门控乘与 RoPE 乘都在图上。
-    kind = request.kind or "add"
-    if kind not in ("add", "mul", "sub"):
+    variant = request.variant or "add"
+    if variant not in ("add", "mul", "sub"):
         raise ValueError(
-            f"eltwise 只覆盖 add / mul / sub，收到 kind={kind!r}")
-    body = eltwise_kernel("kernel", tuple(request.arg_shapes[0]), kind,
+            f"eltwise 只覆盖 add / mul / sub，收到 variant={variant!r}")
+    body = eltwise_kernel("kernel", tuple(request.arg_shapes[0]), variant,
                           _CONTRACT_DTYPES[request.dtype])
     return _module_text(body, request)
 

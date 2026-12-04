@@ -172,7 +172,7 @@ OMP_NUM_THREADS=16 python -m pytest tests/ -q -k "llama2_7b" -n 12
 | `test_multi_request_decode.py` | 4 | 多请求并发解码与单路一致、`slot_tokens=2` 与整段一致、槽复用、容量溢出报错 | 小模型 | 块表映射错或共享缓冲未按请求重写 |
 | `test_activation_windows.py` | 7 | 每请求激活窗口的统一 `act_stride`、窗口不重叠、超预算报错 | 无 | 步长算错查 `memory/mem_planner.fit_activation_windows` |
 | `test_exec_binding.py` | 6 | `bind_plan` 只平移激活地址与块表基址、窗口 0 返回原计划、`mram_offset` 不动 | 无 | 内核缓存失效先查是否误平移了 `mram_offset` |
-| `test_parallel_requests.py` | 8 | 两/四请求并发的 token 与串行一致、混合 prefill/decode、确定性 | 小模型 | 激活窗口或块表窗口越界先查 `slot_index` 传递 |
+| `test_parallel_requests.py` | 8 | 两/四请求并发的 token 与串行一致、混合 prefill/decode、确定性 | 小模型 | 激活窗口或块表窗口越界先查 `window_index` 传递 |
 | `test_parallel_overlap.py` | 1 | 同 DPU 上不同请求的命令真交错，允许后发先至 | 小模型 | 泳道是否仍按 `(lane_key, dpu_id)` 分开 |
 | `test_natural_prompt_llama2_7b.py` | 1 | **7B** 自然语言 prompt 的逐 token 生成与 HF `generate` 一致 | 7B | 失败会打印 `route_counts()`；出现主机退回说明某算子未注册 |
 | `test_vllm_executor.py` | 2 | vLLM 引擎经 `PIMExecutor` 跑两个并发请求（含被拆成 3+1 的分块 prefill）、同 seed 复现与 logprobs 回传，且槽池默认值多留一块 | vLLM + CUDA | 环境变量必须在 `import vllm` 前设置；worker 崩溃看 `backend/vllm_worker.py` |
