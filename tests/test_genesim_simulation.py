@@ -798,6 +798,14 @@ def test_ir_op_ids_reads_the_sequence_in_order(tmp_path: Path) -> None:
     assert _ir_op_ids(a) != _ir_op_ids(b)
 
 
+def test_extensions_filename_single_derivation() -> None:
+    """成本扩展文件名只有一处派生真源：step_a2 落盘与 main 登记共用。"""
+    from scripts.run_full_pipeline import _extensions_filename
+
+    assert _extensions_filename("m", "oplevel") == "m_oplevel_extensions.json"
+    assert _extensions_filename("llama2_7b", "pimir") == "llama2_7b_pimir_extensions.json"
+
+
 def _fused_activation_case(*, absorbed=(2,), manifest=True,
                            roles=("gate_proj",), extra_consumer=False):
     """一份「gate GEMM → SILU → down GEMM」的最小 IR 与 sidecar。
@@ -2212,15 +2220,23 @@ def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar):
         lambda path: ("llama", SimpleNamespace(
             artifact="m", required_roles=frozenset(), sim_config=None)))
     monkeypatch.setattr(pipeline, "_resolve_moe_execution", lambda *a: "")
-    monkeypatch.setattr(
-        pipeline, "step_a_model_ir", lambda *a, **k: models / "m.ir")
+
+    def fake_model_ir(genesim_root, model_dir, run_dir, model_type, arch,
+                      moe_execution, out_dir=None):
+        # 与真实现同契约：图骨架写进 out_dir（束临时目录）并返回其中的路径。
+        out = Path(out_dir) / "m.ir"
+        out.write_text(json.dumps(ir))
+        return out
+
+    monkeypatch.setattr(pipeline, "step_a_model_ir", fake_model_ir)
 
     def fake_bcd(num_stages, num_dpus, run_dir, model_dir, arch,
                  plan_path=None, moe_execution=None, ir_path=None,
                  out_dir=None, num_request_slots=None):
-        # 与真实现同契约：放置产物写进 out_dir（束临时目录），返回其中的路径。
+        # 与真实现同契约：放置产物与放置后 IR 写进 out_dir，返回放置产物路径。
         out = Path(out_dir) / "m_placement.json"
         out.write_text(json.dumps(sidecar))
+        (Path(out_dir) / "m_placed.ir").write_text(json.dumps(ir))
         return out
 
     monkeypatch.setattr(pipeline, "step_bcd_export", fake_bcd)
@@ -2260,8 +2276,22 @@ def test_pipeline_produces_loadable_bundle(tmp_path, monkeypatch) -> None:
     assert manifest["lineage_inputs"]["model_id"] == "tiny"
     assert manifest["lineage_inputs"]["ir_fingerprint"] == sidecar["ir_fingerprint"]
     assert manifest["lineage_inputs"]["compile_params"]["num_stages"] == 2
+    # 需求 R1：硬件参数头是身份原料之一，缺了换硬件重编会撞同一身份。
+    from genesim_bridge.paths import pim_options
+    assert (manifest["lineage_inputs"]["compile_params"]["pim_options"]
+            == pim_options())
+    # 束身份的算子编译器指纹用内容摘要形态，与掺时间戳的缓存键指纹分开
+    # （评审 round02 问题2）：跨机重装工具链不能让身份漂移。
+    from opcompiler_bridge.driver import _bundle_identity_fingerprint
+    assert manifest["lineage_inputs"]["opcompiler_fingerprint"] == (
+        _bundle_identity_fingerprint())
     assert manifest["entry_ir"] == "m_pimir.ir"
     assert manifest["placement"] == "m_placement.json"
+    # 需求 R2 五类成员：图骨架与放置后 IR 必须在清单里受哈希防线保护。
+    assert manifest["members"]["m.ir"] == hashlib_mod.sha256(
+        (bundle_dir / "m.ir").read_bytes()).hexdigest()
+    assert manifest["members"]["m_placed.ir"] == hashlib_mod.sha256(
+        (bundle_dir / "m_placed.ir").read_bytes()).hexdigest()
     # 算子编译产物收进 pimir/ 成员，哈希与条目一致。
     member = "pimir/op.pimir.mlir"
     assert manifest["members"][member] == hashlib_mod.sha256(
@@ -2311,6 +2341,40 @@ def test_skip_simulation_contract_failure_leaves_no_bundle(
             pipeline.StepFailed("覆盖校验故意失败")))
     assert pipeline.main() == 1
     assert list(products.glob("*")) == []
+
+
+def test_non_step_failure_leaves_no_bundle_and_reports_unified(
+        tmp_path, monkeypatch, capsys) -> None:
+    """非 StepFailed 异常（含 Ctrl-C 之外的任意 RuntimeError）同样：
+    不留临时目录、返回非零、走统一的「失败:」输出而不是裸 traceback。"""
+    ir, sidecar = _contract_case(tmp_path, with_fingerprint=True)
+    products = _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar)
+
+    import scripts.run_full_pipeline as pipeline
+    monkeypatch.setattr(
+        pipeline, "step_a2_refine_pimir_ir",
+        lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("模拟深层代码抛出的运行时错误")))
+    assert pipeline.main() == 1
+    # 失败清理覆盖全部退出路径：束根下既没有生效目录也没有临时目录。
+    assert list(products.glob("*")) == []
+    assert "失败" in capsys.readouterr().err
+
+
+def test_duplicate_finalize_reports_unified_failure(
+        tmp_path, monkeypatch, capsys) -> None:
+    """同身份束已存在时 finalize 拒绝重编：走统一「失败:」输出，
+    不留临时目录，既有束原样保留。"""
+    ir, sidecar = _contract_case(tmp_path, with_fingerprint=True)
+    products = _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar)
+
+    import scripts.run_full_pipeline as pipeline
+    assert pipeline.main() == 0
+    assert pipeline.main() == 1
+    assert "失败" in capsys.readouterr().err
+    # 只保留第一份束，重试没有留下临时目录或第二份束。
+    assert len([p for p in products.iterdir() if p.is_dir()]) == 1
+    assert list(products.glob(".tmp-*")) == []
 
 
 def test_export_step_validates_the_bcd_phase(tmp_path, monkeypatch) -> None:

@@ -48,6 +48,10 @@ def test_lineage_id_is_deterministic_and_input_sensitive():
         assert compute_lineage_id(**changed) != compute_lineage_id(**base)
     changed = dict(base, compile_params=dict(base["compile_params"], num_stages=8))
     assert compute_lineage_id(**changed) != compute_lineage_id(**base)
+    # R1 判据：硬件参数头（pim_options 快照）任一取值变动，身份必变。
+    changed = dict(base, compile_params=dict(
+        base["compile_params"], pim_options={"pim_target": "pim:v2"}))
+    assert compute_lineage_id(**changed) != compute_lineage_id(**base)
 
 
 def test_lineage_id_is_16_hex_and_params_order_insensitive():
@@ -60,6 +64,40 @@ def test_lineage_id_is_16_hex_and_params_order_insensitive():
     assert compute_lineage_id(**flipped) == lineage
 
 
+def test_bundle_identity_fingerprint_ignores_toolchain_metadata(
+        tmp_path, monkeypatch):
+    """束身份的算子编译器指纹只按内容：时间戳与路径变了不能漂移。
+
+    需求第四章要求同一份源码与工具链在任何机器上重复编译得到同一身份；
+    缓存键指纹（_compiler_fingerprint）掺 st_mtime_ns，重装工具链即变，
+    不能再当束身份原料（评审 round02 问题2）。
+    """
+    import os
+
+    from opcompiler_bridge import driver
+
+    def fake_toolchain(path: str):
+        tool = tmp_path / path / "triton-opt"
+        tool.parent.mkdir(parents=True)
+        tool.write_bytes(b"toolchain-bytes")
+        return tool
+
+    tool_a = fake_toolchain("host-a")
+    tool_b = fake_toolchain("host-b")
+    monkeypatch.setattr(driver, "_triton_opt", lambda: tool_a)
+    monkeypatch.setattr(driver, "_loaded_libtriton", lambda: None)
+    first = driver._bundle_identity_fingerprint()
+    # 跨机形态：同内容、不同路径、不同时间戳。
+    monkeypatch.setattr(driver, "_triton_opt", lambda: tool_b)
+    os.utime(tool_b, ns=(0, 0))
+    assert driver._bundle_identity_fingerprint() == first
+    os.utime(tool_a, ns=(1, 1))
+    assert driver._bundle_identity_fingerprint() == first
+    # 内容变一个字节，身份原料必须变。
+    tool_b.write_bytes(b"toolchain-byteS")
+    assert driver._bundle_identity_fingerprint() != first
+
+
 def _make_bundle(root: Path, run_tag: str = "run1") -> ProductBundle:
     return ProductBundle(root, run_tag)
 
@@ -69,6 +107,16 @@ def test_abort_removes_tmp_dir(tmp_path):
     (bundle.dir / "a.txt").write_text("x")
     bundle.abort()
     assert not bundle.tmp_dir.exists()
+
+
+def test_constructor_refuses_stale_tmp_dir(tmp_path):
+    """同名临时目录已存在（上次异常中断的残留）必须显式处置，不得静默复用。"""
+    stale = tmp_path / ".tmp-run1"
+    stale.mkdir()
+    (stale / "old.ir").write_text("上次运行的残留")
+    with pytest.raises(RuntimeError, match="临时目录已存在"):
+        ProductBundle(tmp_path, "run1")
+    assert (stale / "old.ir").read_text() == "上次运行的残留"
 
 
 def test_register_member_records_sha256(tmp_path):

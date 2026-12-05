@@ -74,10 +74,11 @@ from genesim_bridge.cost_extractor import SIDECAR_VERSION
 from genesim_bridge.ir_fingerprint import (
     assert_ir_fingerprint, fingerprint_ir, fusion_signature)
 from genesim_bridge.paths import (ceva_reference_dir, ceva_workspace, genesim_models_dir,
-                                  genesim_root, llama2_7b_model_dir, product_bundle_root)
+                                  genesim_root, llama2_7b_model_dir, pim_options,
+                                  product_bundle_root)
 from genesim_bridge.product_bundle import (
     ProductBundle, compute_lineage_id, load_product_manifest)
-from opcompiler_bridge.driver import _compiler_fingerprint
+from opcompiler_bridge.driver import _bundle_identity_fingerprint
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -304,6 +305,11 @@ def _ir_device_hints(ir_path: Path) -> dict[int, str]:
     }
 
 
+def _extensions_filename(artifact: str, ir_level: str) -> str:
+    """成本扩展文件名的唯一派生：step_a2 落盘与 main 束内登记共用。"""
+    return f"{artifact}_{ir_level}_extensions.json"
+
+
 def step_a2_refine_pimir_ir(
     genesim: Path, ir_path: Path, log_dir: Path, artifact: str,
     placement: Path | None = None, out_dir: Path | None = None,
@@ -357,7 +363,7 @@ def step_a2_refine_pimir_ir(
     expected_fusion = fusion_signature(fusion_entries)
     # sidecar 按实际档位命名：无 GPU 时走 oplevel，不能覆盖 pimir 那份。
     ir_level = _refine_ir_level()
-    sidecar = models_dir / f"{artifact}_{ir_level}_extensions.json"
+    sidecar = models_dir / _extensions_filename(artifact, ir_level)
     # 缓存键 = 结构指纹 + 精化档位 + 融合清单 + 成本算法版本。只看编号序列
     # 会让「同算子序列、不同词表」的骨架错误复用旧精化 IR。
     sidecar_ok = False
@@ -3082,10 +3088,14 @@ def main() -> int:
                 "partition": (Path(plan_path).name if plan_path
                               else f"stages{args.num_stages}"),
                 "ir_level": ir_level,
+                # 硬件参数头是身份原料（需求 R1 五项之一）：pim_options 决定
+                # 算子编译与成本口径，换硬件配置重编必须得到新身份。
+                "pim_options": pim_options(),
             },
-            "opcompiler_fingerprint": _compiler_fingerprint(),
+            "opcompiler_fingerprint": _bundle_identity_fingerprint(),
         }
-        extensions_path = bundle.dir / f"{arch.artifact}_{ir_level}_extensions.json"
+        extensions_path = bundle.dir / _extensions_filename(
+            arch.artifact, ir_level)
         if args.skip_simulation:
             # 只跑到 sidecar 也必须做覆盖校验：跳过仿真后没有 trace 可查，
             # 缺条目的设备算子会随流水线"成功"退出而完全不可见。校验放在
@@ -3094,9 +3104,16 @@ def main() -> int:
                 json.loads(Path(pimir_ir).read_text()),
                 json.loads(Path(placement).read_text()),
                 strict_pimir=True)
-        # 三个根产物已由各步骤写进束临时目录，登记成清单成员后加载方的
-        # 身份等式才齐：placement/entry_ir/extensions 逐个核对哈希。
-        for root_member in (Path(pimir_ir).name, Path(placement).name,
+        # 根产物已由各步骤写进束临时目录，登记成清单成员后加载方的身份等式
+        # 才齐：需求 R2 的图骨架、放置后 IR 与 placement/entry_ir/extensions
+        # 逐个核对哈希，束内文件不落在哈希防线外。
+        placed_ir = _placed_ir_of(Path(placement))
+        if placed_ir is None or not placed_ir.is_file():
+            raise StepFailed(
+                f"放置后 IR 缺失：{placement} 应伴随同名的 _placed.ir，"
+                "束成员不齐不能生效。")
+        for root_member in (Path(ir_path).name, placed_ir.name,
+                            Path(pimir_ir).name, Path(placement).name,
                             extensions_path.name):
             bundle.register_member(root_member)
         _collect_pimir_members(bundle, Path(placement))
@@ -3163,11 +3180,16 @@ def main() -> int:
                     raise StepFailed(
                         "两次仿真结果完全相同——切分没有进入代价链。"
                     )
-    except StepFailed as exc:
-        if bundle is not None:
-            bundle.abort()
+    except RuntimeError as exc:
+        # StepFailed 是 RuntimeError 子类；finalize 撞重名、构造器拒残留等
+        # 预期内的运行失败同走统一输出，不带裸 traceback 退出。
         print(f"\n失败: {exc}", file=sys.stderr)
         return 1
+    finally:
+        # 失败清理挂在全部退出路径上（含 Ctrl-C 与非 StepFailed 异常）；
+        # 成功路径临时目录已改名，abort 对不存在的目录无操作。
+        if bundle is not None:
+            bundle.abort()
 
     print("\n" + "=" * 78)
     print("全流程验证通过：模型加载 → 图编译切分 → 算子编译 → GeneSim 代价")

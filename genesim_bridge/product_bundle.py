@@ -95,7 +95,13 @@ class ProductBundle:
     def __init__(self, root: Path, run_tag: str) -> None:
         self.root = root
         self.tmp_dir = root / f".tmp-{run_tag}"
-        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        # 同名临时目录意味着上次同运行号的异常中断残留：静默复用会把旧文件
+        # 混进新束，必须显式处置后重跑。
+        if self.tmp_dir.exists():
+            raise RuntimeError(
+                f"束临时目录已存在：{self.tmp_dir}。上次运行可能异常中断，"
+                "请确认内容后删除再重跑。")
+        self.tmp_dir.mkdir(parents=True)
         self._members: dict[str, str] = {}
 
     @property
