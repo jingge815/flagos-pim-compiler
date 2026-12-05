@@ -1362,6 +1362,42 @@ def _pl_finalize(
         sidecar["pimir_exempt_ops"] = _build_pimir_exempt_ops(ir, sidecar)
 
 
+def _emit_whole_graph_files(
+    compiled, sidecar: Dict[str, Any], ir: Dict[str, Any], sidecar_path: Path,
+    *, dtype: str, hardware,
+) -> Dict[str, str]:
+    """按 prefill/decode 两阶段装配整图文件与成本报告，返回登记路径。
+
+    文件名沿用 sidecar 的 <artifact>_<strategy> 前缀，落在同目录；报告把两个
+    阶段的逐模板 flops/bytes 与 instances 合成一份，锚不到 GEMM 的通信条目
+    以 notes 标注。
+    """
+    from opcompiler_bridge import whole_graph_emitter
+
+    base = Path(sidecar_path).stem.removesuffix("_placement")
+    out_dir = Path(sidecar_path).parent
+    sections: Dict[str, Any] = {}
+    notes: list = []
+    paths: Dict[str, str] = {}
+    for phase, phase_gm in (("prefill", compiled.prefill_gm),
+                            ("decode", compiled.decode_gm)):
+        text, section = whole_graph_emitter.emit_whole_graph(
+            phase_gm, compiled, sidecar, ir, phase=phase,
+            hardware=hardware, dtype=dtype)
+        path = out_dir / f"{base}_whole_{phase}.mlir"
+        path.write_text(text)
+        sections[phase] = section["templates"]
+        notes.extend(f"{phase}: {note}" for note in section["notes"])
+        paths[f"{phase}_path"] = str(path)
+    report: Dict[str, Any] = {"version": 1, **sections}
+    if notes:
+        report["notes"] = notes
+    report_path = out_dir / f"{base}_whole_report.json"
+    report_path.write_text(json.dumps(report, indent=2))
+    paths["report_path"] = str(report_path)
+    return paths
+
+
 def export_placement_to_genesim(
     gm: GraphModule,
     ir_path: Path,
@@ -1377,6 +1413,7 @@ def export_placement_to_genesim(
     moe_execution: str | None = None,
     hw_budget: Any = None,
     compiled: Any = None,
+    emit_whole_graph: bool = False,
 ) -> Dict[str, Any]:
     """更新 GEMM 的设备提示并输出 IR 文件和代表 DPU 编号。
 
@@ -1409,6 +1446,17 @@ def export_placement_to_genesim(
         ir, operators_by_id, sidecar,
         hardware=hardware, strategy=strategy, kv_specs=kv_specs,
         measure_kernel_tiles=measure_kernel_tiles)
+
+    if emit_whole_graph:
+        # 素材（放置条目、pimir、collectives）此刻都已就绪，赶在写盘前发射，
+        # 让 whole_graph 登记随 sidecar 一起落盘。
+        if compiled is None or not measure_kernel_tiles:
+            raise ValueError(
+                "emit_whole_graph 需要 compiled 与 measure_kernel_tiles=True："
+                "整图模板按放置条目重新取材，缺了算子产物或编译产物发不出整图。")
+        sidecar["whole_graph"] = _emit_whole_graph_files(
+            compiled, sidecar, ir, Path(sidecar_path),
+            dtype=dtype, hardware=hardware)
 
     Path(out_ir_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_ir_path).write_text(json.dumps(ir, indent=2))

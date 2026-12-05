@@ -86,6 +86,22 @@ def test_simulation_config_can_cap_the_request_count(tmp_path: Path) -> None:
     assert yaml.safe_load(source.read_text())["trace"]["num_requests"] == 10
 
 
+def test_simulation_config_binds_whole_graph_keys(tmp_path: Path) -> None:
+    """--whole-graph 双跑的整图侧配置带 model.whole_graph_* 两键。"""
+    genesim = genesim_root()
+    source = genesim / "conf" / _CONFIG
+    prefill = tmp_path / "whole_prefill.mlir"
+    prefill.write_text("// pim.whole-graph version 1\n")
+    decode = tmp_path / "whole_decode.mlir"
+    decode.write_text("// pim.whole-graph version 1\n")
+    out = prepare_simulation_config(
+        source, tmp_path / "conf", whole_graph=(prefill, decode))
+    import yaml
+    loaded = yaml.safe_load(out.read_text())
+    assert loaded["model"]["whole_graph_prefill"] == str(prefill.resolve())
+    assert loaded["model"]["whole_graph_decode"] == str(decode.resolve())
+
+
 def _write_fake_sim_setup(tmp_path: Path, *, with_pimir: bool) -> tuple[Path, Path]:
     """搭一个最小的「仿真 IR + sidecar + 配置」三件套，返回 (假 genesim 根, 配置路径)。"""
     genesim = tmp_path / "genesim"
@@ -231,6 +247,20 @@ def test_trace_provenance_accepts_expanded_shards_as_parent_coverage(
     genesim, config = _trace_provenance_setup(tmp_path)
     _write_trace(genesim / "pim_traces", 100, "GEMM", "pimir", parent=1)
     _write_trace(genesim / "pim_traces", 101, "ROPE", "pimir", parent=2)
+    verify_trace_provenance(genesim, config)
+
+
+def test_trace_provenance_accepts_whole_graph_traces(tmp_path: Path) -> None:
+    """整图模式的 trace 来源是 whole_graph：模板来自整图文件，同样算覆盖。
+
+    整图 trace 的身份链是「整图文件内容哈希」而不是 sidecar 的逐算子
+    pimir_sha256，逐条签名核对不适用，但算子要在源 IR 里、类型要一致。
+    """
+    from scripts.run_full_pipeline import verify_trace_provenance
+
+    genesim, config = _trace_provenance_setup(tmp_path)
+    _write_trace(genesim / "pim_traces", 1, "GEMM", "whole_graph")
+    _write_trace(genesim / "pim_traces", 2, "ROPE", "whole_graph")
     verify_trace_provenance(genesim, config)
 
 
@@ -761,7 +791,7 @@ def test_skip_simulation_runs_the_coverage_audit(tmp_path, monkeypatch) -> None:
         decode_steps=1, num_stages=2, num_dpus=4,
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
-        log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        whole_graph=False, log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
     )
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
     monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)
@@ -2011,7 +2041,7 @@ def _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch):
         decode_steps=1, num_stages=2, num_dpus=4,
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
-        log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        whole_graph=False, log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
     )
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
     monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)

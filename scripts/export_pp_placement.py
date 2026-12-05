@@ -141,6 +141,13 @@ def parse_args() -> argparse.Namespace:
             "需要 CUDA 和 FlagTree。"
         ),
     )
+    parser.add_argument(
+        "--emit-whole-graph", action="store_true",
+        help=(
+            "随 sidecar 产 prefill/decode 两份整图 pim mlir 与逐模板成本报告，"
+            "路径登记进 sidecar 的 whole_graph 键。需要 --measure-kernel-tiles。"
+        ),
+    )
     args = parser.parse_args()
     if (args.num_stages is None) == (args.partition_plan is None):
         parser.error("必须给 --num-stages 或 --partition-plan，且只能给一个")
@@ -249,6 +256,7 @@ def main() -> None:
         compiled=compiled,
         # 容量契约随 sidecar 回传，GeneSim 核对两侧是同一份预算。
         hw_budget=hw,
+        emit_whole_graph=args.emit_whole_graph,
     )
 
     # 按 stage 汇总，便于肉眼核对流水段和 DPU 的对应关系。一个 GEMM 可能切在多台

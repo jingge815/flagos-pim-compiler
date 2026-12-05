@@ -1674,6 +1674,7 @@ def step_bcd_export(
     moe_execution: str = "", ir_path: Optional[Path] = None,
     out_dir: Optional[Path] = None,
     num_request_slots: Optional[int] = None,
+    whole_graph: bool = False,
 ) -> Path:
     """(B)(C)(D) 图编译 + 算子编译 + 导出 sidecar，核对各类字段都写了。
 
@@ -1694,6 +1695,8 @@ def step_bcd_export(
                   "--model-dir", str(model_dir), *strategy_args,
                   "--measure-kernel-tiles",
                   *bcd_export_extra_args(num_request_slots)]
+    if whole_graph:
+        export_cmd.append("--emit-whole-graph")
     if ir_path is not None:
         export_cmd += ["--ir", str(ir_path)]
     if out_dir is not None:
@@ -1756,6 +1759,21 @@ def step_bcd_export(
             "sidecar 没有 requires_pimir=true。带算子编译产物的导出必须自报，"
             "否则 GeneSim 不会自动进严格模式，pim mlir 读不到会静默退回手写模板。"
         )
+
+    if whole_graph:
+        # 双跑的第二条腿从这份登记找整图三件：登记缺失或文件不在都说明
+        # --emit-whole-graph 没有真正生效，不能等到对账阶段才发现。
+        registered = sidecar.get("whole_graph")
+        if not registered:
+            raise StepFailed(
+                "sidecar 没有 whole_graph 登记：--emit-whole-graph 没有生效。")
+        for key in ("prefill_path", "decode_path", "report_path"):
+            if not Path(registered[key]).is_file():
+                raise StepFailed(
+                    f"whole_graph.{key} 指向的文件不存在：{registered[key]}")
+        print(f"    整图产物: {Path(registered['prefill_path']).name} / "
+              f"{Path(registered['decode_path']).name} / "
+              f"{Path(registered['report_path']).name}")
 
     ir_ops = {int(op["op_id"]): op for op in source_ir.get("operators", [])}
     gemm_count, bpath_count = check_sidecar_entries(
@@ -1952,6 +1970,7 @@ def prepare_simulation_config(
     placement: Path | None = None, ir_path: Path | None = None,
     traces_dir: Path | None = None, results_dir: Path | None = None,
     output_name: str | None = None, genesim: Path | None = None,
+    whole_graph: tuple[Path, Path] | None = None,
 ) -> Path:
     """复制一份配置到本次运行的日志目录，绑定本次放置与专属输出目录。
 
@@ -2008,6 +2027,12 @@ def prepare_simulation_config(
     if ir_path is not None:
         loaded.setdefault("model", {})["ir_path"] = str(
             Path(ir_path).resolve())
+    if whole_graph is not None:
+        # 整图双跑的第二条腿：其余键同源，只多这两键把 genesim 切到整图前端。
+        loaded.setdefault("model", {})["whole_graph_prefill"] = str(
+            Path(whole_graph[0]).resolve())
+        loaded.setdefault("model", {})["whole_graph_decode"] = str(
+            Path(whole_graph[1]).resolve())
     if traces_dir is not None:
         traces_path = Path(traces_dir)
         if traces_path.exists() and any(traces_path.glob("op_*.pim_trace")):
@@ -2038,6 +2063,10 @@ def prepare_simulation_config(
                 f"实际 {declared!r}。")
     for section, key, wanted in (
             ("model", "ir_path", ir_path),
+            ("model", "whole_graph_prefill",
+             None if whole_graph is None else Path(whole_graph[0])),
+            ("model", "whole_graph_decode",
+             None if whole_graph is None else Path(whole_graph[1])),
             ("trace", "path", trace_input),
             ("output", "pim_traces_dir", traces_dir),
             ("output", "results_dir", results_dir),
@@ -2227,6 +2256,7 @@ def step_e_simulate(
     moe_execution: str = "", placement: Optional[Path] = None,
     plan_path: Optional[Path] = None, num_dpus: Optional[int] = None,
     num_stages: Optional[int] = None, ir_path: Optional[Path] = None,
+    whole_graph: Optional[tuple[Path, Path]] = None,
 ) -> Dict[str, Any]:
     """(E) 跑仿真，核对 trace 真的来自 pim mlir。
 
@@ -2275,7 +2305,8 @@ def step_e_simulate(
     config_path = prepare_simulation_config(
         source, log_dir, max_requests=max_requests, placement=placement,
         ir_path=ir_path, traces_dir=traces_dir, results_dir=results_dir,
-        output_name=f"{source.stem}_{label}{source.suffix}", genesim=genesim)
+        output_name=f"{source.stem}_{label}{source.suffix}", genesim=genesim,
+        whole_graph=whole_graph)
     if max_requests is not None:
         # 临时配置放日志目录，不写进 genesim 仓，免得留下一份请求数被改过的副本。
         print(f"    请求数收成 {max_requests}：{config_path.name}")
@@ -2690,7 +2721,7 @@ def _trace_source_lineage(
         parent = int(meta.get("parent_op_id", -1))
         source_id = parent if parent >= 0 else int(meta.get("op_id", -1))
         label = f"op{source_id}"
-        if source not in ("pimir", "absorbed"):
+        if source not in ("pimir", "absorbed", "whole_graph"):
             continue
         if source_id not in operators:
             problems.append(f"{label} 不在源 IR 里")
@@ -2706,6 +2737,10 @@ def _trace_source_lineage(
             problems.append(
                 f"{label} 的 trace expert_id={meta['expert_id']!r} 与源 IR "
                 f"{expected_expert!r} 不一致")
+        if source == "whole_graph":
+            # 整图 trace 的身份链是整图文件的内容哈希模板，不与 sidecar 的
+            # 逐算子 pimir_sha256 对拍；算子存在与类型一致仍要核。
+            continue
         if source == "absorbed":
             if source_id not in absorbed:
                 problems.append(f"{label} 的 trace 标为 absorbed，但 sidecar 没有吸收编号")
@@ -2787,7 +2822,7 @@ def verify_trace_provenance(
         if pimir_meta:
             key = (pimir_meta.get("tile_n"), pimir_meta.get("k_iterations"))
             tiles[key] = tiles.get(key, 0) + 1
-        if source == "pimir":
+        if source in ("pimir", "whole_graph"):
             parent = int(meta.get("parent_op_id", -1))
             covered.add(parent if parent >= 0
                         else int(meta.get("op_id", -1)))
@@ -2798,15 +2833,16 @@ def verify_trace_provenance(
     if tiles:
         print(f"    (tile_n, k_iterations) 分布: {tiles}")
     unexpected = sorted(
-        source for source in sources if source not in ("pimir", "absorbed"))
+        source for source in sources
+        if source not in ("pimir", "absorbed", "whole_graph"))
     if unexpected:
         kinds = sorted(
             op_type for op_type, counts in by_op.items()
             if any(counts.get(source) for source in unexpected))
         raise StepFailed(
             f"trace 来源里出现 {unexpected}（{', '.join(kinds)}）：只接受 "
-            "pimir 或 absorbed；退回手写模板/来源不明的 trace 不能进入"
-            "代价链。")
+            "pimir、absorbed 或 whole_graph；退回手写模板/来源不明的 trace "
+            "不能进入代价链。")
 
     # 配置已由入口强制：按源 IR 的应覆盖集合与 lineage 对拍，没有配置就不
     # 存在"只签来源白名单"的旁路。
@@ -2916,6 +2952,10 @@ def parse_args() -> argparse.Namespace:
                         help="只验证到 sidecar，不跑仿真（几分钟 vs 十几分钟）")
     parser.add_argument("--ab-compare", action="store_true",
                         help="额外跑一次关掉本地分片形状的对照，输出比值")
+    parser.add_argument("--whole-graph", action="store_true",
+                        help="导出时随 sidecar 产整图两件与成本报告，同一负载"
+                             "双跑旧链路（results_pimir）与整图链路"
+                             "（results_whole），并跑 compare_whole_graph 对账")
     parser.add_argument("--log-dir", default=None,
                         help="日志目录，默认 <repo>/test-results/full-pipeline")
     parser.add_argument(
@@ -3000,11 +3040,17 @@ def main() -> int:
             plan_path=plan_path, moe_execution=moe_execution,
             ir_path=ir_path, out_dir=artifacts_dir,
             num_request_slots=args.max_requests,
+            whole_graph=args.whole_graph,
         )
         # 精化放在放置导出之后：融合清单随放置 sidecar 一起去，先跑就没有它。
         pimir_ir = step_a2_refine_pimir_ir(
             genesim, ir_path, run_dir, arch.artifact, placement=placement,
             out_dir=artifacts_dir)
+        whole_paths = None
+        if args.whole_graph:
+            registered = json.loads(placement.read_text())["whole_graph"]
+            whole_paths = (Path(registered["prefill_path"]),
+                           Path(registered["decode_path"]))
 
         if args.skip_simulation:
             # 只跑到 sidecar 也必须做覆盖校验：跳过仿真后没有 trace 可查，
@@ -3063,6 +3109,28 @@ def main() -> int:
                     raise StepFailed(
                         "两次仿真结果完全相同——切分没有进入代价链。"
                     )
+
+        if args.whole_graph:
+            # 整图双跑：同一负载、同一放置，只多 model.whole_graph_* 两键；
+            # 对账脚本对四组计费条目与通信全集逐项核对，失配即非零退出。
+            print("\n[整图对跑] 旧链路 results_pimir vs 整图 results_whole")
+            whole_summary = step_e_simulate(
+                genesim, sim_config_name, run_dir, label="whole",
+                results_dir=run_dir / "results_whole",
+                max_requests=args.max_requests,
+                moe_execution=moe_execution,
+                placement=placement, plan_path=plan_path,
+                num_dpus=args.num_dpus, num_stages=args.num_stages,
+                ir_path=pimir_ir, whole_graph=whole_paths,
+            )
+            print(f"    results_pimir total_time_s = "
+                  f"{main_summary['total_time_s']:.3f}")
+            print(f"    results_whole total_time_s = "
+                  f"{whole_summary['total_time_s']:.3f}")
+            _run(["python", str(_REPO_ROOT / "scripts" / "compare_whole_graph.py"),
+                  str(run_dir)],
+                 cwd=_REPO_ROOT, log_path=run_dir / "compare_whole_graph.log")
+            print(f"    对账报告: {run_dir / 'whole_graph_compare.json'}")
     except StepFailed as exc:
         print(f"\n失败: {exc}", file=sys.stderr)
         return 1
