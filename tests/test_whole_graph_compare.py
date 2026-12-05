@@ -80,11 +80,13 @@ def run_dir(tmp_path) -> Path:
                 # 块阶梯：kv-slot-tokens=4，17 token 历史 → ceil = 5 块。
                 item.update(hist_tokens=17, blocks=5)
             entries.append(item)
-    # 通信：按整图文件里的 collective 全集逐条记账。
+    # 通信：按整图文件里的 collective 全集记账；decode 每合并组一条
+    # （两请求各 3 步、B=2 → 3 组），prefill 每前向一条。
     for phase in ("prefill", "decode"):
         for comm_type, nbytes in _collectives(texts[phase]):
-            entries.append({"phase": phase, "comm": {
-                "type": comm_type, "nbytes": nbytes}})
+            for _ in range(1 if phase == "prefill" else 3):
+                entries.append({"phase": phase, "comm": {
+                    "type": comm_type, "nbytes": nbytes}})
     results = tmp_path / "results_whole"
     results.mkdir()
     (results / "whole_graph_billing.json").write_text(json.dumps(
@@ -179,3 +181,147 @@ def test_communication_missing_all_reduce(run_dir) -> None:
     assert report["communication"]["ok"] is False
     missing = {item["type"] for item in report["communication"]["mismatches"]}
     assert "all_reduce" in missing
+
+
+# ---------- T6：MoE 对账（自包含合成夹具，不依赖 /tmp 保留件） ----------
+
+_MOE_DECODE = """// pim.whole-graph version 1
+pim.graph attributes {pim.phase = "decode", pim.kv-slot-tokens = 4, \
+pim.group-width-max = 2, pim.moe-num-experts = 2, pim.moe-top-k = 1} {
+  pim.node @op1 = @aaaaaaaa {layer = 0, dpu = 0, op_type = "GEMM", \
+expert_id = 0, shapes = "1x8,8x8 -> 1x8"}
+  pim.node @op3 = @aaaaaaaa {layer = 0, dpu = 1, op_type = "GEMM", \
+expert_id = 1, shapes = "1x8,8x8 -> 1x8"}
+  pim.node @op2 = @- {layer = 0, dpu = -1, op_type = "MOE_DISPATCH", \
+shapes = "1x8 -> 1x8"}
+  pim.edge @op1:0 -> @op2:0
+  pim.collective @c0 {type = "all_to_all", nbytes = 8, dpus = [0, 1], \
+after = @op2, expert_id = 0}
+  pim.collective @c1 {type = "all_to_all", nbytes = 8, dpus = [0, 1], \
+after = @op2, expert_id = 1}
+  pim.collective @c2 {type = "all_reduce", nbytes = 16, dpus = [0, 1], \
+after = layer0}
+}
+"""
+
+_MOE_PREFILL = """// pim.whole-graph version 1
+pim.graph attributes {pim.phase = "prefill", pim.kv-slot-tokens = 4, \
+pim.group-width-max = 2, pim.moe-num-experts = 2, pim.moe-top-k = 1} {
+  pim.node @op1 = @aaaaaaaa {layer = 0, dpu = 0, op_type = "GEMM", \
+expert_id = 0, shapes = "4x8,8x8 -> 4x8"}
+  pim.node @op3 = @aaaaaaaa {layer = 0, dpu = 1, op_type = "GEMM", \
+expert_id = 1, shapes = "4x8,8x8 -> 4x8"}
+  pim.node @op2 = @- {layer = 0, dpu = -1, op_type = "MOE_DISPATCH", \
+shapes = "4x8 -> 4x8"}
+  pim.edge @op1:0 -> @op2:0
+  pim.collective @c0 {type = "all_to_all", nbytes = 32, dpus = [0, 1], \
+after = @op2, expert_id = 0}
+  pim.collective @c1 {type = "all_to_all", nbytes = 32, dpus = [0, 1], \
+after = @op2, expert_id = 1}
+  pim.collective @c2 {type = "all_reduce", nbytes = 64, dpus = [0, 1], \
+after = layer0}
+}
+"""
+
+_MOE_REPORT = {
+    "version": 1,
+    "prefill": {"aaaaaaaa": {"op_type": "GEMM", "flops": 4.0,
+                             "bytes": 40.0, "fixed_bytes": 8.0,
+                             "instances": 2}},
+    "decode": {"aaaaaaaa": {"op_type": "GEMM", "flops": 2.0,
+                            "bytes": 20.0, "fixed_bytes": 4.0,
+                            "instances": 2}},
+}
+
+
+@pytest.fixture()
+def moe_run_dir(tmp_path) -> Path:
+    """合成 MoE run_dir：2 专家 top-1、B=2、两请求各 2 步 decode。
+
+    行宽 t*h*2：decode 1x8（归约 16B）、prefill 4x8（归约 64B）；逐专家
+    通信字节 = 行宽×share(0.5)。dispatch 静态成本 = D*(10*E*t + 归约字节)。
+    """
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "moe_tp2_placement.json").write_text(json.dumps({
+        "whole_graph": {
+            "prefill_path": str(artifacts / "moe_prefill.mlir"),
+            "decode_path": str(artifacts / "moe_decode.mlir"),
+            "report_path": str(artifacts / "moe_report.json"),
+        }}))
+    (artifacts / "moe_prefill.mlir").write_text(_MOE_PREFILL)
+    (artifacts / "moe_decode.mlir").write_text(_MOE_DECODE)
+    (artifacts / "moe_report.json").write_text(json.dumps(_MOE_REPORT))
+
+    entries = []
+    # prefill：一组（1 请求 T=2）：k_e=share*m=2、hit=share=0.5；dispatch
+    # 静态 2*(10*2*4+64)=288。
+    for op_id, expert in ((1, 0), (3, 1)):
+        entries.append({"phase": "prefill", "op_id": op_id,
+                        "group_width": 2, "member_count": 1,
+                        "static_bytes": 40.0, "static_flops": 4.0,
+                        "expert_id": expert, "k_e": 2.0, "hit": 0.5})
+    entries.append({"phase": "prefill", "op_id": 2, "group_width": 2,
+                    "member_count": 1, "static_bytes": 288.0,
+                    "static_flops": 0.0})
+    # decode：两步各合并成宽 2 的组：k_e=0.5*2=1、hit=1-0.5^2=0.75；
+    # dispatch 静态 2*(10*2*1+16)=72。
+    for _step in range(2):
+        for op_id, expert in ((1, 0), (3, 1)):
+            entries.append({"phase": "decode", "op_id": op_id,
+                            "group_width": 2, "member_count": 2,
+                            "static_bytes": 20.0, "static_flops": 2.0,
+                            "expert_id": expert, "k_e": 1.0, "hit": 0.75})
+        entries.append({"phase": "decode", "op_id": 2, "group_width": 2,
+                        "member_count": 2, "static_bytes": 72.0,
+                        "static_flops": 0.0})
+    # 通信：decode 每组一条（两组合计 2 条/collective）、prefill 一组一条。
+    for phase, a2a, reduce_bytes in (("prefill", 32, 64), ("decode", 8, 16)):
+        groups = 1 if phase == "prefill" else 2
+        for _ in range(groups):
+            for expert in (0, 1):
+                entries.append({"phase": phase, "comm": {
+                    "type": "all_to_all", "nbytes": a2a,
+                    "expert_id": expert}})
+            entries.append({"phase": phase, "comm": {
+                "type": "all_reduce", "nbytes": reduce_bytes}})
+    results = tmp_path / "results_whole"
+    results.mkdir()
+    (results / "whole_graph_billing.json").write_text(json.dumps(
+        {"version": 1, "entries": entries}, indent=2))
+    (results / "summary.json").write_text(json.dumps({
+        "decode_steps_per_request": {"r0": 2, "r1": 2},
+        "total_time_s": 1.0,
+    }))
+    return tmp_path
+
+
+def test_moe_billing_all_groups_pass(moe_run_dir) -> None:
+    """正例：MoE 对账六组全过（含 moe_billing 的新条目）。"""
+    report = compare_whole_graph(moe_run_dir)
+    assert report["ok"] is True, report
+    assert report["moe_billing"]["ok"] is True, report["moe_billing"]
+    assert report["moe_billing"]["checked"] == 9   # 4 prefill + 5 decode
+
+
+def test_moe_billing_k_e_mismatch(moe_run_dir) -> None:
+    """反例：decode 专家 k_e 改错 → 逐条公式与 Σ 恒等都失配。"""
+    def mutate(billing):
+        entry = next(e for e in billing["entries"]
+                     if e.get("phase") == "decode" and "k_e" in e)
+        entry["k_e"] = 2.0    # 应为 share*组宽 = 1.0
+    _rewrite_billing(moe_run_dir, mutate)
+    report = compare_whole_graph(moe_run_dir)
+    assert report["moe_billing"]["ok"] is False
+    assert report["moe_billing"]["mismatches"]
+
+
+def test_moe_expert_comm_coverage(moe_run_dir) -> None:
+    """反例：billing 丢专家通信的 expert_id → 专家覆盖核对失配。"""
+    def mutate(billing):
+        entry = next(e for e in billing["entries"]
+                     if "comm" in e and "expert_id" in e["comm"])
+        del entry["comm"]["expert_id"]
+    _rewrite_billing(moe_run_dir, mutate)
+    report = compare_whole_graph(moe_run_dir)
+    assert report["communication"]["ok"] is False

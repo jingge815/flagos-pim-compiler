@@ -2329,9 +2329,10 @@ def step_e_simulate(
     if not summary_path.is_file():
         raise StepFailed(f"仿真没产出 {summary_path}")
     summary = json.loads(summary_path.read_text())
-    if moe_execution:
+    if moe_execution and whole_graph is None:
         # 仿真实际采用的语义必须与编译配置一致：summary 是 GeneSim 从加载的
-        # IR 里读出来的，不是主链自己写进去的副本。
+        # IR 里读出来的，不是主链自己写进去的副本。整图腿不加载 IR（summary
+        # 没有 model.moe 段），产物一致性由 whole_graph 登记与 trace 溯源守。
         got = ((summary.get("model") or {}).get("moe") or {}).get("execution")
         if got != moe_execution:
             raise StepFailed(

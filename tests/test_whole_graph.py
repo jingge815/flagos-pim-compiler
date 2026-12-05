@@ -72,6 +72,59 @@ def test_graph_section_without_dpu_to_cluster() -> None:
            'dpus = [0, 1], after = layer0}' in text
 
 
+def test_graph_section_expert_and_to_attrs() -> None:
+    """MoE 格式冻结：节点可选 expert_id，通信可选 to 与 expert_id。"""
+    nodes = [
+        WholeGraphNode(op_id=31, template="a1b2c3d4", layer=0, dpu=0,
+                       op_type="GEMM", shapes="1x64,64x32 -> 1x32",
+                       expert_id=2),
+        # 非专家算子不发 expert_id。
+        WholeGraphNode(op_id=32, template="e5f6a7b8", layer=0, dpu=1,
+                       op_type="QUANT", shapes="1x32 -> 1x32"),
+    ]
+    comms = [
+        WholeGraphComm(type="all_to_all", nbytes=64, dpus=(0, 1),
+                       after="@op30", to="@op31", expert_id=2),
+        WholeGraphComm(type="all_reduce", nbytes=128, dpus=(0, 1),
+                       after="layer0"),
+    ]
+    text = graph_section(
+        "decode", 16, 8, None, nodes=nodes, edges=[], comms=comms)
+    assert ('  pim.node @op31 = @a1b2c3d4 {layer = 0, dpu = 0, '
+            'op_type = "GEMM", shapes = "1x64,64x32 -> 1x32", '
+            'expert_id = 2}') in text
+    assert "expert_id" not in text.split("pim.node @op32")[1].splitlines()[0]
+    assert ('  pim.collective @c0 {type = "all_to_all", nbytes = 64, '
+            'dpus = [0, 1], after = @op30, to = @op31, expert_id = 2}') in text
+    # 未带新属性的通信行保持一期格式。
+    assert ('  pim.collective @c1 {type = "all_reduce", nbytes = 128, '
+            'dpus = [0, 1], after = layer0}') in text
+
+
+def test_graph_section_moe_dispatch_node() -> None:
+    """MOE_DISPATCH 是 host 静态节点：template 记 '-'，不进模板段。"""
+    nodes = [
+        WholeGraphNode(op_id=40, template="-", layer=0, dpu=-1,
+                       op_type="MOE_DISPATCH", shapes="1 -> 1"),
+    ]
+    graph = graph_section(
+        "decode", 16, 8, None, nodes=nodes, edges=[], comms=[])
+    text = assemble_whole_file(graph, [])
+    assert ('  pim.node @op40 = @- {layer = 0, dpu = -1, '
+            'op_type = "MOE_DISPATCH", shapes = "1 -> 1"}') in text
+    assert "// @@template @-" not in text
+
+
+def test_whole_report_fixed_bytes() -> None:
+    """报告条目带 fixed_bytes（权值侧固定搬运字节）：A 路取传入值，B 路恒 0。"""
+    report = whole_phase_report([
+        ("aa112233", "GEMM", _APATH_TEXT, True, 4096),
+        ("bb445566", "SOFTMAX", _BPATH_TEXT, False, 0),
+    ])
+    assert report["aa112233"]["fixed_bytes"] == 4096
+    assert report["bb445566"]["fixed_bytes"] == 0
+
+
 def test_module_assembly() -> None:
     """整文件：版本注释 + 图段在前、模板段在后，模板体逐字节原样嵌入。"""
     graph = graph_section(
@@ -121,9 +174,9 @@ def test_whole_report_sums() -> None:
     """报告段对每个模板跑 analyze_ir：flops/bytes 按文本算，instances 数节点。"""
     # 两个节点引用同一 A 路模板、一个节点引用 B 路模板。
     report = whole_phase_report([
-        ("aa112233", "GEMM", _APATH_TEXT, True),
-        ("aa112233", "GEMM", _APATH_TEXT, True),
-        ("bb445566", "SOFTMAX", _BPATH_TEXT, False),
+        ("aa112233", "GEMM", _APATH_TEXT, True, 0),
+        ("aa112233", "GEMM", _APATH_TEXT, True, 0),
+        ("bb445566", "SOFTMAX", _BPATH_TEXT, False, 0),
     ])
     a = report["aa112233"]
     assert a["op_type"] == "GEMM"
@@ -250,6 +303,193 @@ def test_assembly_walk(monkeypatch) -> None:
         r'shapes = "8x8 -> 8x8"\}', text_prefill)
 
 
+# ── MoE 拓扑展开（两层四专家夹具，模板取材打桩） ─────────────────────────
+
+import pytest
+
+
+def _moe_ir_and_placement() -> tuple:
+    """手造两层 MoE 的 IR 与放置条目；op_id 布局：每层 router、MOE_ROUTE
+    各一个，随后每专家 gate/up/down 三个 GEMM（层步长 14）。"""
+    operators = []
+    entries = {}
+    deps = []
+    subgraphs = []
+    op_id = 100
+    for layer in (0, 1):
+        group = []
+        router_id, route_id = op_id, op_id + 1
+        op_id += 2
+        operators += [
+            {"op_id": router_id, "op_type": "GEMM", "semantic_role": "router",
+             "input_shapes": [["Tq", 64]], "output_shapes": [["Tq", 4]]},
+            {"op_id": route_id, "op_type": "MOE_ROUTE",
+             "input_shapes": [["Tq", 4]], "output_shapes": [["Tq", 4]],
+             "device_hint": "cpu"},
+        ]
+        entries[str(router_id)] = {
+            "op_type": "GEMM",
+            "weight": f"model.model.layers.{layer}.mlp.gate.weight",
+            "shards": [{"dpu_id": 0, "local_in_features": 64,
+                        "local_out_features": 4}],
+            "placed_mram_bytes": 123,
+        }
+        deps.append({"src_op_id": router_id, "dst_op_id": route_id,
+                     "tensor_id": "logits"})
+        group += [router_id, route_id]
+        for expert in range(4):
+            for role, (fan_in, fan_out) in (
+                    ("gate_proj", (64, 16)), ("up_proj", (64, 16)),
+                    ("down_proj", (16, 64))):
+                operators.append({
+                    "op_id": op_id, "op_type": "GEMM", "semantic_role": role,
+                    "expert_id": expert,
+                    "input_shapes": [["Tq", fan_in]],
+                    "output_shapes": [["Tq", fan_out]]})
+                entries[str(op_id)] = {
+                    "op_type": "GEMM", "expert_id": expert,
+                    "weight": (f"model.model.layers.{layer}.mlp.experts."
+                               f"{expert}.{role}.weight"),
+                    "shards": [{"dpu_id": 0, "local_in_features": fan_in,
+                                "local_out_features": fan_out}]}
+                group.append(op_id)
+                op_id += 1
+        subgraphs.append(group)
+    ir_dict = {"operators": operators, "dependencies": deps,
+               "subgraphs": subgraphs, "moe_num_experts": 4, "moe_top_k": 2}
+    # 只给 0 层 1 号专家的 gate 折激活：证明融合键按 (layer, role, expert)
+    # 三元组区分，专家 0 的 gate 不误领。
+    placement = {"operators": entries, "fused_activations": [
+        {"layer": 0, "role": "gate_proj", "expert": 1, "activation": "silu"}]}
+    return ir_dict, placement
+
+
+@pytest.fixture(scope="module")
+def moe_compiled():
+    """两层四专家 tiny Qwen3MoE 的编译产物（复用 exact 派发的夹具）。"""
+    from tests.test_moe_exact_dispatch import _compile, _moe_model
+
+    return _compile(_moe_model())
+
+
+def test_moe_topology_expansion(moe_compiled, monkeypatch) -> None:
+    """MoE 整图展开：dispatch 静态节点、逐专家通信条目、专家 GEMM expert_id。"""
+    import re
+
+    import opcompiler_bridge.whole_graph_emitter as wge
+
+    ir_dict, placement = _moe_ir_and_placement()
+    calls = {"apath": []}
+
+    def fake_apath(m, local_in, local_out, activation, dtype, hardware):
+        calls["apath"].append((m, local_in, local_out, activation))
+        return (f"module {{\n  tt.func @a_{local_in}_{local_out}"
+                f"_{activation}() {{\n    tt.return\n  }}\n}}\n")
+
+    monkeypatch.setattr(wge, "_apath_text", fake_apath)
+
+    text, section = wge.emit_whole_graph(
+        moe_compiled.decode_gm, moe_compiled, placement, ir_dict,
+        phase="decode", hardware=None)
+
+    # dispatch 静态节点：每层一个（复用 MOE_ROUTE 的 op_id），host 记 dpu=-1，
+    # shapes 记 token 数；decode 包络一行。
+    dispatch = re.findall(
+        r'pim\.node @op(\d+) = @- \{layer = (\d+), dpu = -1, '
+        r'op_type = "MOE_DISPATCH", shapes = "1x64 -> 1x64"\}', text)
+    assert [(int(op), int(layer)) for op, layer in dispatch] == \
+        [(101, 0), (115, 1)]
+    assert "// @@template @-" not in text
+    # dispatch 进了图，router→route 的数据流边随之保留。
+    assert "pim.edge @op100:0 -> @op101:0" in text
+    assert "pim.edge @op114:0 -> @op115:0" in text
+
+    # 逐专家通信：每层每专家一条 all_to_all（取行）+ 一条 scatter（散写累加）。
+    # 行宽 1x64 行 × float16 × 行占比 min(2/4, 1) = 64 字节。
+    def comm_lines(kind, body):
+        return re.findall(
+            rf'pim\.collective @c\d+ \{{type = "{kind}", '
+            rf'nbytes = (\d+), dpus = \[([-\d, ]+)\], after = (@op\d+|layer-?\d+)'
+            rf'(?:, to = (@op\d+|layer-?\d+))?(?:, expert_id = (\d+))?\}}', body)
+
+    gathers = comm_lines("all_to_all", text)
+    assert len(gathers) == 8
+    layer0 = [g for g in gathers if g[2] == "@op101"]
+    assert sorted((g[3], int(g[4])) for g in layer0) == [
+        ("@op102", 0), ("@op105", 1), ("@op108", 2), ("@op111", 3)]
+    assert {g[1] for g in gathers} == {"0, 1"}
+    assert {int(g[0]) for g in gathers} == {64}
+    # 散写累加：after 锚本专家 down_proj 输出，to 锚出口投影（视图类，层形态）。
+    scatters = [g for g in comm_lines("scatter", text)
+                if g[4] != ""]
+    assert len(scatters) == 8
+    layer0 = [g for g in scatters if g[2] in ("@op104", "@op107", "@op110",
+                                              "@op113")]
+    assert sorted((g[2], int(g[4])) for g in layer0) == [
+        ("@op104", 0), ("@op107", 1), ("@op110", 2), ("@op113", 3)]
+    assert {g[3] for g in layer0} == {"layer0"}
+    assert {int(g[0]) for g in scatters} == {64}
+    # 累加归约：整份 acc 行（无行占比），锚到出口投影。
+    reduces = [g for g in comm_lines("all_reduce", text)
+               if g[3] == "layer0" and g[2] == "layer0"]
+    assert len(reduces) == 1
+    assert int(reduces[0][0]) == 128
+
+    # 专家 GEMM 行带 expert_id；router（非专家）不带。
+    assert re.search(
+        r'pim\.node @op102 = @\w+ \{layer = 0, dpu = 0, op_type = "GEMM", '
+        r'shapes = "1x64,16x64 -> 1x16", expert_id = 0\}', text)
+    assert re.search(
+        r'pim\.node @op113 = @\w+ \{layer = 0, dpu = 0, op_type = "GEMM", '
+        r'shapes = "1x16,64x16 -> 1x64", expert_id = 3\}', text)
+    assert re.search(
+        r'pim\.node @op100 = @\w+ \{layer = 0, dpu = 0, op_type = "GEMM", '
+        r'shapes = "1x64,4x64 -> 1x4"\}', text)
+    # 融合键三元组：专家 1 的 gate 领到 silu，专家 0 的 gate 没有。
+    assert (1, 64, 16, "silu") in calls["apath"]
+    assert (1, 64, 16, None) in calls["apath"]
+    # 报告 fixed_bytes：专家分片按权值张量字节，router 用 placed_mram_bytes。
+    names = dict(__import__("re").findall(r"pim\.node @op(\d+) = @(\w+)", text))
+    assert section["templates"][names["102"]]["fixed_bytes"] == 64 * 16 * 2
+    assert section["templates"][names["100"]]["fixed_bytes"] == 123
+    assert "-" not in section["templates"]
+
+    calls["apath"].clear()
+    text_prefill, _ = wge.emit_whole_graph(
+        moe_compiled.prefill_gm, moe_compiled, placement, ir_dict,
+        phase="prefill", hardware=None)
+    # prefill 四行：token 数与通信字节都按 4 行走；shapes 携带 (t, h)。
+    assert re.findall(
+        r'op_type = "MOE_DISPATCH", shapes = "(\d+)x(\d+) -> \1x\2"',
+        text_prefill) == [("4", "64"), ("4", "64")]
+    assert {int(g[0]) for g in comm_lines("all_to_all", text_prefill)} == {256}
+    assert (4, 64, 16, "silu") in calls["apath"]
+
+
+def test_collective_to_anchors_consumer(moe_compiled) -> None:
+    """通信条目带 to：RedistributeEdge 挂在消费节点 meta 上，直接锚消费端。"""
+    from opcompiler_bridge.whole_graph_emitter import _collect_comms
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+
+    gm = moe_compiled.decode_gm
+    consumer = None
+    for node in gm.graph.nodes:
+        if [e for e in node.meta.get(REDISTRIBUTE_META_KEY, [])
+                if e.type != "local_slice"]:
+            consumer = node
+            break
+    edge = [e for e in consumer.meta[REDISTRIBUTE_META_KEY]
+            if e.type != "local_slice"][0]
+    # 手造锚表：生产者锚 op5、消费者锚 op9，其余节点走层形态。
+    anchor_of = {edge.src: 5, consumer.name: 9}
+    comms, _ = _collect_comms(gm, None, anchor_of)
+    assert comms[0].after == "@op5"
+    assert comms[0].to == "@op9"
+    # 锚不到 GEMM 的消费端退层形态（三形态同 after）。
+    assert all(c.to is not None for c in comms)
+    assert all(c.to.startswith(("layer", "@op")) for c in comms)
+
+
 # ── U4/U5：导出挂点的集成测试（需要算子编译工具链，纯 CPU） ──────────────
 
 import json
@@ -336,7 +576,8 @@ def test_two_files_emitted(whole_export) -> None:
     assert report["version"] == 1
     assert set(report["prefill"]) and set(report["decode"])
     for name, entry in report["decode"].items():
-        assert set(entry) == {"op_type", "flops", "bytes", "instances"}
+        assert set(entry) == {"op_type", "flops", "bytes", "instances",
+                              "fixed_bytes"}
         assert entry["instances"] >= 1
 
     registered = sidecar["whole_graph"]
@@ -437,3 +678,19 @@ def test_emit_off_keeps_output_unchanged(whole_export, tmp_path) -> None:
         strategy=strategy, kv_specs=compiled.kv_specs, compiled=compiled)
     assert "whole_graph" not in sidecar
     assert list(tmp_path.glob("*whole*")) == []
+
+
+def test_graph_section_moe_attrs() -> None:
+    """MoE 图头发 moe 元数据属性；非 MoE（缺省 0）不发。"""
+    text = graph_section(
+        "decode", kv_slot_tokens=16, group_width_max=8, dpu_to_cluster=None,
+        nodes=[], edges=[], comms=[],
+        moe_num_experts=4, moe_top_k=2)
+    assert text.splitlines()[0] == (
+        'pim.graph attributes {pim.phase = "decode", pim.kv-slot-tokens = 16, '
+        'pim.group-width-max = 8, pim.moe-num-experts = 4, '
+        'pim.moe-top-k = 2} {')
+    plain = graph_section(
+        "decode", kv_slot_tokens=16, group_width_max=8, dpu_to_cluster=None,
+        nodes=[], edges=[], comms=[])
+    assert "pim.moe-" not in plain
