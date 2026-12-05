@@ -29,6 +29,7 @@ _ENV_VARS = {
     "ceva_workspace": "CEVA_WORKSPACE",
     "ceva_reference_dir": "CEVA_REFERENCE_DIR",
     "ceva_embedding": "CEVA_EMBEDDING",
+    "product_bundle_root": "PRODUCT_BUNDLE_ROOT",
 }
 
 # PIM 编译 pass 使用的默认硬件参数。
@@ -247,6 +248,17 @@ def genesim_models_dir(*, required: bool = True) -> Path | None:
     """GeneSim 的 models/ 目录（.ir 产物所在）。"""
     root = genesim_root(required=required)
     return root / "models" if root is not None else None
+
+
+def product_bundle_root() -> Path:
+    """编译产物束根目录，默认 GeneSim models/ 下的 products/。"""
+    configured = _configured_path("product_bundle_root")
+    if configured is not None:
+        return configured
+    models = genesim_models_dir()
+    if models is None:
+        raise RuntimeError("未配置 genesim_root，无法定位默认的产物束根目录")
+    return models / "products"
 
 
 def describe() -> str:

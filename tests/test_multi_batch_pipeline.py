@@ -11,6 +11,7 @@ batch 维的执行侧对拍在 `test_group_execution`；GeneSim 侧 M2 已按物
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +22,8 @@ from transformers import LlamaConfig, LlamaForCausalLM
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from genesim_bridge.paths import genesim_root
+from genesim_bridge.paths import genesim_root, product_bundle_root
+from genesim_bridge.product_bundle import load_product_manifest
 
 GENESIM = genesim_root(required=False)
 
@@ -46,11 +48,19 @@ def tiny_model_dir(tmp_path_factory) -> Path:
     return model_dir
 
 
+def pipeline_subprocess_env(bundle_root: Path) -> dict:
+    """全流程子进程的环境：PRODUCT_BUNDLE_ROOT 指进隔离根，其余继承本进程。"""
+    return {**os.environ, "PRODUCT_BUNDLE_ROOT": str(bundle_root)}
+
+
 @pytest.fixture(scope="module")
 def pipeline_run(tiny_model_dir, tmp_path_factory) -> dict:
     """跑一次全流程子进程，产物与日志都落在本次 tmp 目录里。"""
     repo_root = Path(__file__).parent.parent
     log_dir = tmp_path_factory.mktemp("mbpipe")
+    # 束根隔离进本次会话 tmp：真实站点根不允许被测试写入，且同一身份的束
+    # 只会编译一次，共享根会让下一轮回归在 finalize 撞「已存在」。
+    bundle_root = tmp_path_factory.mktemp("products")
     cmd = [
         sys.executable, "scripts/run_full_pipeline.py",
         "--model-dir", str(tiny_model_dir),
@@ -59,8 +69,28 @@ def pipeline_run(tiny_model_dir, tmp_path_factory) -> dict:
         "--log-dir", str(log_dir),
     ]
     proc = subprocess.run(
-        cmd, cwd=repo_root, capture_output=True, text=True, timeout=900)
-    return {"proc": proc, "log_dir": log_dir}
+        cmd, cwd=repo_root, capture_output=True, text=True, timeout=900,
+        env=pipeline_subprocess_env(bundle_root))
+    return {"proc": proc, "log_dir": log_dir, "bundle_root": bundle_root}
+
+
+def test_pipeline_bundle_lands_in_isolated_root(pipeline_run) -> None:
+    """束落进会话隔离根，真实站点产物目录不被本链写入。
+
+    共享根上的同一身份束只会编译一次：全链路子进程若写真实站点根，
+    第二轮回归会在 finalize 撞「已存在」，所以隔离是本 fixture 的契约。
+    """
+    proc = pipeline_run["proc"]
+    assert proc.returncode == 0, (
+        f"全流程失败（exit={proc.returncode}）\nstdout 尾部:\n{proc.stdout[-3000:]}")
+    bundle_root = pipeline_run["bundle_root"]
+    bundles = sorted(p for p in bundle_root.iterdir() if p.is_dir())
+    assert len(bundles) == 1, sorted(bundle_root.iterdir())
+    manifest = load_product_manifest(bundles[0])
+    lineage_id = bundles[0].name
+    assert manifest["lineage_id"] == lineage_id
+    assert not (product_bundle_root() / lineage_id).exists(), (
+        f"全链路子进程把束写进了真实站点产物根：{product_bundle_root() / lineage_id}")
 
 
 def test_pipeline_completes_four_requests(pipeline_run) -> None:
@@ -85,9 +115,12 @@ def test_summary_reports_concurrency_semantics(pipeline_run) -> None:
                 "max_observed_inflight_requests"):
         assert key in summary, f"summary 缺并发读数 {key}：{sorted(summary)}"
 
-    # sidecar v4 并发块跟着链路一起落盘，槽位与 --max-requests 一致。
-    sidecars = sorted(log_dir.glob("*/artifacts/*_placement.json"))
-    assert sidecars, "artifacts 下没有 placement sidecar"
-    sidecar = json.loads(sidecars[0].read_text())
+    # 束迁移第一步后根产物收进束目录：summary 回写束身份，经清单指针从束
+    # 读 placement，v4 并发块槽位与 --max-requests 一致。
+    lineage_id = summary["product_bundle"]
+    assert lineage_id, f"summary 缺 product_bundle 读数：{sorted(summary)}"
+    bundle_dir = pipeline_run["bundle_root"] / lineage_id
+    manifest = json.loads((bundle_dir / "bundle.json").read_text())
+    sidecar = json.loads((bundle_dir / manifest["placement"]).read_text())
     assert sidecar["version"] == 4, sidecar.get("version")
     assert sidecar["concurrency"]["num_request_slots"] == 4

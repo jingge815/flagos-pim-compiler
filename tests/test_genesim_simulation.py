@@ -755,6 +755,10 @@ def test_skip_simulation_runs_the_coverage_audit(tmp_path, monkeypatch) -> None:
     }))
     sidecar = models / "m_placement.json"
     sidecar.write_text(json.dumps({"operators": {}}))
+    # 主链现在产束：束根隔离进 tmp_path，pimir 收编与本用例无关，按空实现跳过。
+    monkeypatch.setenv("PRODUCT_BUNDLE_ROOT", str(tmp_path / "products"))
+    monkeypatch.setattr(pipeline, "_collect_pimir_members", lambda *a, **k: None)
+    (models / f"m_{pipeline._refine_ir_level()}_extensions.json").write_text("{}")
 
     args = SimpleNamespace(
         backend="genesim", run_name=None, token_check="warn",
@@ -1856,13 +1860,15 @@ def _manifest_only_case(tmp_path: Path, *, with_fingerprint: bool = False):
     return ir, sidecar
 
 
-def _write_pimir_traces(genesim: Path) -> None:
+def _write_pimir_traces(genesim: Path, sidecar_path: Path | None = None) -> None:
     """给契约夹具的每个设备算子写一条带真实编译签名哈希的 pimir trace。
 
     带编译单位（B 路）的条目同时写入 pimir 相位元数据与运行期形状；没有单位
-    的分片 GEMM 只写签名与指令数。
+    的分片 GEMM 只写签名与指令数。sidecar_path 缺省读 models/sc.json。
     """
-    sidecar = json.loads((genesim / "models" / "sc.json").read_text())
+    if sidecar_path is None:
+        sidecar_path = genesim / "models" / "sc.json"
+    sidecar = json.loads(sidecar_path.read_text())
     traces = genesim / "pim_traces"
     traces.mkdir(exist_ok=True)
     for raw_op_id, entry in sidecar["operators"].items():
@@ -1921,6 +1927,128 @@ def _write_pimir_traces(genesim: Path) -> None:
             traces, int(raw_op_id), str(entry.get("op_type", "GEMM")),
             "pimir", pimir_sha256=entry.get("pimir_sha256"),
             num_instructions=1, **kwargs)
+
+
+# ── 产物束迁移第一步：仿真配置与复核入口的束分支 ─────────────────────
+
+
+def _finalize_bundle(tmp_path: Path, ir: dict, sidecar: dict) -> Path:
+    """把 ir/sidecar 收进一份完整束（entry/extensions 同束），返回束目录。"""
+    from genesim_bridge.product_bundle import (
+        ProductBundle, compute_lineage_id)
+
+    bundle = ProductBundle(tmp_path / "products", "run1")
+    (bundle.dir / "m_pimir.ir").write_text(json.dumps(ir))
+    (bundle.dir / "m_placement.json").write_text(json.dumps(sidecar))
+    (bundle.dir / "m_oplevel_extensions.json").write_text("{}")
+    for name in ("m_pimir.ir", "m_placement.json", "m_oplevel_extensions.json"):
+        bundle.register_member(name)
+    inputs = {
+        "model_id": "tiny", "ir_fingerprint": "a" * 64,
+        "compile_params": {"num_stages": 2, "num_dpus": 4,
+                           "partition": "stages2", "ir_level": "oplevel"},
+        "opcompiler_fingerprint": "b" * 16,
+    }
+    return bundle.finalize(
+        lineage_id=compute_lineage_id(**inputs), lineage_inputs=inputs,
+        entry_ir="m_pimir.ir", placement="m_placement.json",
+        extensions="m_oplevel_extensions.json")
+
+
+def _bundle_contract_genesim(tmp_path: Path) -> tuple[Path, Path]:
+    """契约夹具收进产物束，配置只写 product_bundle 键（显式严格）。"""
+    ir, sidecar = _contract_case(tmp_path, with_fingerprint=True)
+    final = _finalize_bundle(tmp_path, ir, sidecar)
+    genesim = tmp_path / "genesim"
+    (genesim / "conf").mkdir(parents=True)
+    config = genesim / "conf" / "sim_bundle.yaml"
+    config.write_text(
+        f'scheduler:\n  product_bundle: "{final}"\n'
+        "  require_compiler_pimir: true\n")
+    return genesim, final, config
+
+
+@pytest.mark.parametrize("entry", ["freshness", "sim_ir", "trace"])
+def test_verify_entries_read_bundle_members(tmp_path: Path, entry: str) -> None:
+    """配置绑束时三个复核入口从束成员取 sidecar 与 IR，散文件键全部缺席。"""
+    genesim, final, config = _bundle_contract_genesim(tmp_path)
+    _write_pimir_traces(genesim, final / "m_placement.json")
+    _run_post_refine_entry(entry, genesim, config)
+
+
+@pytest.mark.parametrize("entry", ["freshness", "sim_ir", "trace"])
+def test_verify_entries_reject_a_tampered_bundle(
+        tmp_path: Path, entry: str) -> None:
+    """束成员被改后身份等式不再成立，复核入口必须在读成员前拒绝。"""
+    from scripts.run_full_pipeline import StepFailed
+
+    genesim, final, config = _bundle_contract_genesim(tmp_path)
+    _write_pimir_traces(genesim, final / "m_placement.json")
+    entry_ir = final / "m_pimir.ir"
+    entry_ir.write_text(
+        entry_ir.read_text().replace('"num_layers": 1', '"num_layers": 2'))
+    with pytest.raises(StepFailed, match="产物束"):
+        _run_post_refine_entry(entry, genesim, config)
+
+
+def test_prepare_simulation_config_binds_product_bundle(tmp_path: Path) -> None:
+    """束模式绑定 product_bundle 键：散文件键摘除，并发上限按束内声明收。"""
+    import yaml
+
+    from scripts.run_full_pipeline import prepare_simulation_config
+
+    ir, sidecar = _contract_case(tmp_path)
+    sidecar["concurrency"] = {"num_request_slots": 4}
+    final = _finalize_bundle(tmp_path, ir, sidecar)
+    source = tmp_path / "conf" / "sim.yaml"
+    source.parent.mkdir()
+    source.write_text(
+        'model:\n  ir_path: "models/sim.ir"\n'
+        'scheduler:\n  compiler_placement_file: "models/old.json"\n'
+        '  cost_sidecar_file: "models/old_cost.json"\n'
+        '  max_inflight_requests: 128\n')
+    traces = tmp_path / "run" / "pim_traces_pimir"
+    results = tmp_path / "run" / "results_pimir"
+
+    out = prepare_simulation_config(
+        source, tmp_path / "logs", max_requests=8, bundle_dir=final,
+        placement=final / "m_placement.json", ir_path=final / "m_pimir.ir",
+        traces_dir=traces, results_dir=results,
+        output_name="sim_bundle.yaml")
+    loaded = yaml.safe_load(out.read_text())
+    assert Path(loaded["scheduler"]["product_bundle"]).resolve() == (
+        final.resolve())
+    # 散文件键从配置里摘除：束键与散键并存会被 genesim 加载器按互斥拒载。
+    assert "compiler_placement_file" not in loaded["scheduler"]
+    assert "cost_sidecar_file" not in loaded["scheduler"]
+    # ir_path 必须显式置空而不是摘键：genesim 的默认表会把缺席的键回填成
+    # "models/model.ir"，resolve_entry_ir 见到非空值就不再走束回退。
+    assert loaded["model"]["ir_path"] == ""
+    # 并发上限取束内 placement 声明槽位与 --max-requests 的较小值。
+    assert loaded["scheduler"]["max_inflight_requests"] == 4
+    assert Path(loaded["output"]["results_dir"]).resolve() == results.resolve()
+
+
+def test_step_e_passes_bundle_dir_to_prepare(tmp_path, monkeypatch) -> None:
+    """E 阶段把束目录传给配置绑定，复核入口才能按束取产物。"""
+    import scripts.run_full_pipeline as pipeline
+
+    genesim = tmp_path / "genesim"
+    (genesim / "conf").mkdir(parents=True)
+    source = genesim / "conf" / "sim.yaml"
+    source.write_text("trace:\n  num_requests: 1\n")
+    bundle_dir = tmp_path / "products" / "0123abcd0123abcd"
+    seen = {}
+
+    def fake_prepare(_source, _conf_dir, **kwargs):
+        seen.update(kwargs)
+        raise pipeline.StepFailed("stop-here")
+
+    monkeypatch.setattr(pipeline, "prepare_simulation_config", fake_prepare)
+    with pytest.raises(pipeline.StepFailed, match="stop-here"):
+        pipeline.step_e_simulate(
+            genesim, source, tmp_path, label="bundle", bundle_dir=bundle_dir)
+    assert seen.get("bundle_dir") == bundle_dir
 
 
 @pytest.mark.parametrize("entry", ["freshness", "sim_ir", "trace"])
@@ -2005,6 +2133,10 @@ def _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch):
     models.mkdir(parents=True)
     (models / "m_pimir.ir").write_text(json.dumps(ir))
     (models / "m_placement.json").write_text(json.dumps(sidecar))
+    # 主链现在产束：束根隔离进 tmp_path，pimir 收编与本组用例无关，按空实现跳过。
+    monkeypatch.setenv("PRODUCT_BUNDLE_ROOT", str(tmp_path / "products"))
+    monkeypatch.setattr(pipeline, "_collect_pimir_members", lambda *a, **k: None)
+    (models / f"m_{pipeline._refine_ir_level()}_extensions.json").write_text("{}")
 
     args = SimpleNamespace(
         backend="genesim", run_name=None, token_check="warn",
@@ -2043,6 +2175,142 @@ def test_skip_simulation_requires_the_absorbed_ids(tmp_path, monkeypatch) -> Non
     """--skip-simulation 跑到 A2 之后，同样要求清单与吸收编号闭合。"""
     ir, sidecar = _manifest_only_case(tmp_path)
     assert _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch) == 1
+
+
+def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar):
+    """把主链 mock 到一份现成的 IR + placement.json 上，束根指进 tmp_path。
+
+    step 函数全部替换为返回预置产物：编排层的束接线与束落盘是本组用例的
+    对象，step 内部逻辑由各自的测试覆盖。
+    """
+    import scripts.run_full_pipeline as pipeline
+
+    genesim = tmp_path / "genesim"
+    models = genesim / "models"
+    models.mkdir(parents=True)
+    (models / "m.ir").write_text(json.dumps(ir))
+    pimir_ir = models / "m_pimir.ir"
+    pimir_ir.write_text(json.dumps(ir))
+    placement = models / "m_placement.json"
+    placement.write_text(json.dumps(sidecar))
+    ir_level = pipeline._refine_ir_level()
+    (models / f"m_{ir_level}_extensions.json").write_text(json.dumps({"ir_level": ir_level}))
+    monkeypatch.setenv("PRODUCT_BUNDLE_ROOT", str(tmp_path / "products"))
+    args = SimpleNamespace(
+        backend="genesim", run_name=None, token_check="warn",
+        decode_steps=1, num_stages=2, num_dpus=4,
+        model_dir=str(tmp_path / "model"),
+        max_requests=1, skip_simulation=True, ab_compare=False,
+        log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+    )
+    monkeypatch.setattr(pipeline, "parse_args", lambda: args)
+    monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)
+    monkeypatch.setattr(
+        pipeline, "llama2_7b_model_dir", lambda: tmp_path / "model")
+    monkeypatch.setattr(
+        pipeline, "architecture_of",
+        lambda path: ("llama", SimpleNamespace(
+            artifact="m", required_roles=frozenset(), sim_config=None)))
+    monkeypatch.setattr(pipeline, "_resolve_moe_execution", lambda *a: "")
+    monkeypatch.setattr(
+        pipeline, "step_a_model_ir", lambda *a, **k: models / "m.ir")
+
+    def fake_bcd(num_stages, num_dpus, run_dir, model_dir, arch,
+                 plan_path=None, moe_execution=None, ir_path=None,
+                 out_dir=None, num_request_slots=None):
+        # 与真实现同契约：放置产物写进 out_dir（束临时目录），返回其中的路径。
+        out = Path(out_dir) / "m_placement.json"
+        out.write_text(json.dumps(sidecar))
+        return out
+
+    monkeypatch.setattr(pipeline, "step_bcd_export", fake_bcd)
+
+    def fake_refine(genesim_root, ir_path, run_dir, artifact,
+                    placement=None, out_dir=None):
+        # 精化产物（入口 IR 与成本扩展）同样写进 out_dir。
+        ir_level = pipeline._refine_ir_level()
+        (Path(out_dir) / "m_pimir.ir").write_text(json.dumps(ir))
+        (Path(out_dir) / f"m_{ir_level}_extensions.json").write_text(
+            json.dumps({"ir_level": ir_level}))
+        return Path(out_dir) / "m_pimir.ir"
+
+    monkeypatch.setattr(pipeline, "step_a2_refine_pimir_ir", fake_refine)
+    return tmp_path / "products"
+
+
+def test_pipeline_produces_loadable_bundle(tmp_path, monkeypatch) -> None:
+    """主链以束完成为终点：products/ 出现以束身份命名、清单完整的目录。"""
+    import hashlib as hashlib_mod
+
+    ir, sidecar = _contract_case(tmp_path, with_fingerprint=True)
+    sidecar["model_id"] = "tiny"
+    products = _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar)
+
+    import scripts.run_full_pipeline as pipeline
+    assert pipeline.main() == 0
+
+    bundles = [p for p in products.iterdir() if p.is_dir()]
+    assert len(bundles) == 1
+    bundle_dir = bundles[0]
+    manifest = json.loads((bundle_dir / "bundle.json").read_text())
+    assert manifest["complete"] is True
+    assert bundle_dir.name == manifest["lineage_id"]
+    assert len(manifest["lineage_id"]) == 16
+    int(manifest["lineage_id"], 16)
+    assert manifest["lineage_inputs"]["model_id"] == "tiny"
+    assert manifest["lineage_inputs"]["ir_fingerprint"] == sidecar["ir_fingerprint"]
+    assert manifest["lineage_inputs"]["compile_params"]["num_stages"] == 2
+    assert manifest["entry_ir"] == "m_pimir.ir"
+    assert manifest["placement"] == "m_placement.json"
+    # 算子编译产物收进 pimir/ 成员，哈希与条目一致。
+    member = "pimir/op.pimir.mlir"
+    assert manifest["members"][member] == hashlib_mod.sha256(
+        (bundle_dir / member).read_bytes()).hexdigest()
+    # 失败不出束的另一半：临时目录不残留。
+    assert list(products.glob(".tmp-*")) == []
+    # 加载方原样接收：身份等式（含关键产物登记为成员、逐成员哈希）全过。
+    from genesim_bridge.product_bundle import load_product_manifest
+    manifest_loaded = load_product_manifest(bundle_dir)
+    assert manifest_loaded["lineage_id"] == bundle_dir.name
+
+
+def test_pipeline_failure_leaves_no_bundle(tmp_path, monkeypatch) -> None:
+    """任一步骤失败时不出束：束句柄必须走 abort 清理，束根不留任何目录。"""
+    ir, sidecar = _contract_case(tmp_path)
+    products = _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar)
+
+    import scripts.run_full_pipeline as pipeline
+    seen = {"abort_called": False}
+    real_abort = pipeline.ProductBundle.abort
+
+    def spy_abort(self):
+        seen["abort_called"] = True
+        real_abort(self)
+
+    monkeypatch.setattr(pipeline.ProductBundle, "abort", spy_abort)
+    monkeypatch.setattr(
+        pipeline, "step_a2_refine_pimir_ir",
+        lambda *a, **k: (_ for _ in ()).throw(
+            pipeline.StepFailed("精化步骤故意失败")))
+    assert pipeline.main() == 1
+    assert seen["abort_called"] is True
+    # 失败不出束：束根下既没有生效目录也没有临时目录。
+    assert list(products.glob("*")) == []
+
+
+def test_skip_simulation_contract_failure_leaves_no_bundle(
+        tmp_path, monkeypatch) -> None:
+    """跳过仿真的覆盖校验必须在改名前：校验失败不得留下已生效的束。"""
+    ir, sidecar = _contract_case(tmp_path, with_fingerprint=True)
+    products = _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar)
+
+    import scripts.run_full_pipeline as pipeline
+    monkeypatch.setattr(
+        pipeline, "validate_sidecar_contract",
+        lambda *a, **k: (_ for _ in ()).throw(
+            pipeline.StepFailed("覆盖校验故意失败")))
+    assert pipeline.main() == 1
+    assert list(products.glob("*")) == []
 
 
 def test_export_step_validates_the_bcd_phase(tmp_path, monkeypatch) -> None:
