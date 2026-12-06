@@ -40,26 +40,74 @@ from run_full_pipeline import (  # noqa: E402
     verify_sidecar_freshness,
     verify_trace_provenance,
 )
+from genesim_bridge.paths import (  # noqa: E402
+    llama2_7b_model_dir, product_bundle_root, qwen3_30b_model_dir)
+from genesim_bridge.product_bundle import load_product_manifest  # noqa: E402
 
 GENESIM = COMPILER_ROOT.parent / "genesim"
 MODELS = GENESIM / "models"
 BASE_CONF = GENESIM / "conf" / "sim.yaml"
-# 每份 sidecar 配对自己的精化 IR：refine 会把 absorbed_ops 回写进
-# placement sidecar，换 sidecar 不换 IR 会撞融合闭合校验。
-IR_OF_SIDECAR = {
-    MODELS / "stress_b8s16" / "llama2_7b_tp2_pp4_placement.json":
-        MODELS / "stress_llama2_refined_oplevel.ir",
-    MODELS / "stress_b1s64" / "llama2_7b_tp2_pp4_placement.json":
-        MODELS / "stress_b1s64" / "stress_refined.ir",
-    MODELS / "stress_b8s64" / "llama2_7b_tp2_pp4_placement.json":
-        MODELS / "stress_b8s64" / "stress_refined.ir",
-    MODELS / "stress_qwen3_30b" / "qwen3_moe_tp4_pp2_placement.json":
-        MODELS / "stress_qwen3_30b" / "stress_refined.ir",
+
+
+@dataclass(frozen=True)
+class FixtureSpec:
+    """夹具档位的备料原料：主链按此产束，束身份原料与之逐键对应。"""
+
+    name: str
+    model_id: str
+    num_stages: int
+    num_dpus: int
+    num_request_slots: int
+    batch_size: int
+    act_pool_slots: int
+    num_parallel_slots: int
+    model_dir_key: str = "llama2_7b"
+
+    def matches(self, lineage_inputs: dict) -> bool:
+        """与束清单身份原料逐键比对；驱动不知道的键不比，错配由命中数兜底。"""
+        params = lineage_inputs.get("compile_params") or {}
+        return (lineage_inputs.get("model_id") == self.model_id
+                and params.get("num_stages") == self.num_stages
+                and params.get("num_dpus") == self.num_dpus
+                and params.get("num_request_slots") == self.num_request_slots
+                and params.get("batch_size") == self.batch_size
+                and params.get("act_pool_slots") == self.act_pool_slots
+                and params.get("num_parallel_slots") == self.num_parallel_slots)
+
+
+# 夹具档位表：llama2 三档 tp2_pp4 + qwen3 MoE tp4_pp2，旋钮取自原散夹具
+# 的并发块声明（docs/stress-multi-batch-genesim-20261129.md 第一节）。
+FIXTURES = {
+    "b8s16": FixtureSpec("b8s16", "meta-llama/Llama-2-7b-hf",
+                         4, 8, 16, 8, 8, 8),
+    "b1s64": FixtureSpec("b1s64", "meta-llama/Llama-2-7b-hf",
+                         4, 8, 64, 1, 64, 4),
+    "b8s64": FixtureSpec("b8s64", "meta-llama/Llama-2-7b-hf",
+                         4, 8, 64, 8, 64, 8),
+    "qwen3_30b": FixtureSpec("qwen3_30b", "qwen3_moe:2408799e31bd66f7",
+                             2, 8, 16, 8, 8, 8,
+                             model_dir_key="qwen3_30b"),
 }
-SIDECAR_A = MODELS / "stress_b8s16" / "llama2_7b_tp2_pp4_placement.json"
-SIDECAR_B = MODELS / "stress_b1s64" / "llama2_7b_tp2_pp4_placement.json"
-SIDECAR_C = MODELS / "stress_b8s64" / "llama2_7b_tp2_pp4_placement.json"
-SIDECAR_D = MODELS / "stress_qwen3_30b" / "qwen3_moe_tp4_pp2_placement.json"
+
+
+def resolve_bundle(spec: FixtureSpec, root: Path) -> Path:
+    """按身份原料扫 products/ 唯一命中束目录；零或多命中都报错。"""
+    hits = []
+    for manifest_path in sorted(root.glob("*/bundle.json")):
+        manifest = json.loads(manifest_path.read_text())
+        if spec.matches(manifest.get("lineage_inputs") or {}):
+            hits.append(manifest_path.parent)
+    if len(hits) != 1:
+        raise StepFailed(
+            f"夹具 {spec.name} 的束解析命中 {len(hits)} 份（根 {root}），"
+            "请先跑 --prepare 或清理身份撞车的旧束")
+    return hits[0]
+
+
+def placement_of_bundle(bundle_dir: Path) -> dict:
+    """读束内清单指向的 placement 产物（判据与备料共用的取数口）。"""
+    manifest = json.loads((bundle_dir / "bundle.json").read_text())
+    return json.loads((bundle_dir / manifest["placement"]).read_text())
 RUNS_ROOT = GENESIM / "runs_stress_mb"
 TIMEOUT_S_DEFAULT = 45 * 60
 
@@ -89,7 +137,7 @@ class TraceSpec:
 class Job:
     run_id: str
     group: str
-    sidecar: Path
+    fixture: FixtureSpec
     trace: TraceSpec
     microbatch: int = 1
     inflight: int = 8
@@ -97,6 +145,7 @@ class Job:
     fail_pattern: str = ""           # expect=fail 时必须在日志里命中的报错片段
     timeout_s: int = TIMEOUT_S_DEFAULT
     note: str = ""
+    bundle: Path | None = None       # 跑前由 resolve_bundle 解析填上
 
 
 def std_trace(n: int) -> TraceSpec:
@@ -115,48 +164,48 @@ def build_jobs(quick: bool) -> list[Job]:
     n_p2 = 10 if quick else 160
     n_p3 = 40 if quick else 640
     jobs = [
-        Job("p0_base_n10", "p0", SIDECAR_A, std_trace(10),
+        Job("p0_base_n10", "p0", FIXTURES["b8s16"], std_trace(10),
             note="基线计时锚点"),
     ]
     jobs += [
-        Job(f"p1_scale_n{n}", "p1", SIDECAR_B, std_trace(n), inflight=64,
+        Job(f"p1_scale_n{n}", "p1", FIXTURES["b1s64"], std_trace(n), inflight=64,
             note="B=1 宽并发，规模线性度") for n in n_p1
     ]
     jobs += [
-        Job(f"p2_m{m}", "p2", SIDECAR_A, std_trace(n_p2), microbatch=m,
+        Job(f"p2_m{m}", "p2", FIXTURES["b8s16"], std_trace(n_p2), microbatch=m,
             note=f"m 扫描（exec_limit=8）") for m in (1, 2, 4, 8)
     ] + [
-        Job("p2_m8_ragged", "p2", SIDECAR_A, ragged_trace(n_p2), microbatch=8,
+        Job("p2_m8_ragged", "p2", FIXTURES["b8s16"], ragged_trace(n_p2), microbatch=8,
             note="长短混流下的合并计费"),
-        Job("p2_ragged_n80", "p2", SIDECAR_A, ragged_trace(80), microbatch=8,
+        Job("p2_ragged_n80", "p2", FIXTURES["b8s16"], ragged_trace(80), microbatch=8,
             note="ragged 中点（定标曲线形状）"),
-        Job("p2_m4_decmix", "p2", SIDECAR_A,
+        Job("p2_m4_decmix", "p2", FIXTURES["b8s16"],
             TraceSpec(num_requests=n_p2, decode_ratio=0.3), microbatch=4,
             note="30% decode-only 混流"),
-        Job("neg_c5_m16", "p2", SIDECAR_A, std_trace(10), microbatch=16,
+        Job("neg_c5_m16", "p2", FIXTURES["b8s16"], std_trace(10), microbatch=16,
             expect="fail", fail_pattern="microbatch 合并宽度超出编译期并发蓝图",
             note="C5：m 超编译合并宽"),
-        Job("neg_c3_if32", "p2", SIDECAR_A, std_trace(40), inflight=32,
+        Job("neg_c3_if32", "p2", FIXTURES["b8s16"], std_trace(40), inflight=32,
             expect="fail", fail_pattern="仿真并发超出编译期并发蓝图",
             note="C3：inflight 超驻留宽"),
-        Job("neg_c4_oversize", "p2", SIDECAR_A,
+        Job("neg_c4_oversize", "p2", FIXTURES["b8s16"],
             TraceSpec(kind="fixed", num_requests=8, input_len=48,
                       output_len=32),
             expect="fail", fail_pattern="max_seq",
             note="C4：单请求 80 token 超包络"),
     ]
     jobs += [
-        Job("p3_heavy_m8", "p3", SIDECAR_C, ragged_trace(n_p3),
+        Job("p3_heavy_m8", "p3", FIXTURES["b8s64"], ragged_trace(n_p3),
             microbatch=8, inflight=64, timeout_s=90 * 60,
             note="重载长跑：B=8/64 槽/m=8/ragged"),
         # MoE exact dispatch：30B 真权重，算子量是 llama 的 11 倍，档位缩小。
-        Job("p4_probe_n10", "p4", SIDECAR_D, std_trace(10), microbatch=8,
+        Job("p4_probe_n10", "p4", FIXTURES["qwen3_30b"], std_trace(10), microbatch=8,
             timeout_s=20 * 60, note="MoE exact 探针定锚"),
-        Job("p4_m8_n40", "p4", SIDECAR_D, std_trace(40), microbatch=8,
+        Job("p4_m8_n40", "p4", FIXTURES["qwen3_30b"], std_trace(40), microbatch=8,
             timeout_s=60 * 60, note="MoE exact 规模档"),
-        Job("p4_ragged_n10", "p4", SIDECAR_D, ragged_trace(10), microbatch=8,
+        Job("p4_ragged_n10", "p4", FIXTURES["qwen3_30b"], ragged_trace(10), microbatch=8,
             timeout_s=60 * 60, note="MoE exact ragged 混流（3h 仍超，边界档）"),
-        Job("p4_ragged_lite", "p4", SIDECAR_D,
+        Job("p4_ragged_lite", "p4", FIXTURES["qwen3_30b"],
             TraceSpec(num_requests=10, avg_input_len=8, avg_output_len=12),
             microbatch=8, timeout_s=150 * 60,
             note="MoE exact 轻量 ragged（out~12 控 token 量）"),
@@ -197,11 +246,13 @@ def write_config(job: Job, trace_path: Path, run_dir: Path) -> Path:
     traces_dir = run_dir / "pim_traces"
     results_dir.mkdir(parents=True, exist_ok=True)
     traces_dir.mkdir(parents=True, exist_ok=True)
-    cfg["model"]["ir_path"] = str(IR_OF_SIDECAR[job.sidecar])
+    # 束模式：ir_path 显式空串压住默认表回填，入口 IR 由束回退取。
+    cfg["model"]["ir_path"] = ""
     cfg["trace"]["path"] = str(trace_path)
     cfg["trace"]["num_requests"] = job.trace.num_requests
     sched = cfg["scheduler"]
-    sched["compiler_placement_file"] = str(job.sidecar)
+    sched.pop("compiler_placement_file", None)
+    sched["product_bundle"] = str(job.bundle)
     sched["require_compiler_pimir"] = True
     sched["execution_microbatch_size"] = job.microbatch
     sched["max_inflight_requests"] = job.inflight
@@ -247,15 +298,17 @@ def assert_summary(job: Job, run_dir: Path) -> dict:
             "effective_max_inflight_requests", 0),
         "completed==N": s.get("completed_requests") == n,
     }
-    # 合并判据按 sidecar 声明的 batch_size 分支：B>1 时 v4 物理组（补到 B
-    # 行、影子行计费）无条件生效，m 只是张量合并的语义开关；B=1 时两者
-    # 都不得发生。
-    sidecar_bs = int(json.loads(job.sidecar.read_text())
+    # 合并判据按束内 placement 声明的 batch_size 分支：B>1 时 v4 物理组（补
+    # 到 B 行、影子行计费）无条件生效，m 只是张量合并的语义开关；B=1 时
+    # 两者都不得发生。
+    sidecar_bs = int(placement_of_bundle(job.bundle)
                      .get("concurrency", {}).get("batch_size", 1))
     # MoE exact 走「物理组整批服务」分支，不进张量合并计数（merged 恒 0，
     # 计费守恒由 exact 分支的内联断言保证）；合并计数判据只对 dense 有意义。
+    # 稠密模型的 summary 恒带全零 moe 块（save_all_results 无条件落盘），
+    # 按 num_experts 判 MoE 而不是按键存在性。
     moe = (s.get("model") or {}).get("moe")
-    if moe:
+    if moe and moe.get("num_experts"):
         checks["moe.execution==exact_dispatch"] = (
             moe.get("execution") == "exact_dispatch")
     elif sidecar_bs > 1:
@@ -271,8 +324,42 @@ def assert_summary(job: Job, run_dir: Path) -> dict:
     return s
 
 
+def _pipeline_prepare_cmd(spec: FixtureSpec) -> list[str]:
+    """按档拼主链备料命令：--skip-simulation 只产束，旋钮全带。"""
+    model_dir = (qwen3_30b_model_dir() if spec.model_dir_key == "qwen3_30b"
+                 else llama2_7b_model_dir())
+    return [sys.executable, "scripts/run_full_pipeline.py",
+            "--model-dir", str(model_dir),
+            "--num-stages", str(spec.num_stages),
+            "--num-dpus", str(spec.num_dpus),
+            "--max-requests", str(spec.num_request_slots),
+            "--batch-size", str(spec.batch_size),
+            "--act-pool-slots", str(spec.act_pool_slots),
+            "--num-parallel-slots", str(spec.num_parallel_slots),
+            "--no-pu-mapping", "--skip-simulation",
+            "--run-name", f"stress_prep_{spec.name}"]
+
+
+def prepare_fixture(spec: FixtureSpec, root: Path) -> Path:
+    """幂等备料：已有可解析束即复用，缺失才跑主链产束。"""
+    try:
+        bundle = resolve_bundle(spec, root)
+        load_product_manifest(bundle)
+        print(f"[prepare] {spec.name}: 复用 {bundle}")
+        return bundle
+    except StepFailed:
+        pass
+    cmd = _pipeline_prepare_cmd(spec)
+    print(f"[prepare] {spec.name}: 产束（主链 --skip-simulation）")
+    proc = subprocess.run(cmd, cwd=COMPILER_ROOT)
+    if proc.returncode != 0:
+        raise StepFailed(f"备料失败：{spec.name}（主链退出码 {proc.returncode}）")
+    return resolve_bundle(spec, root)
+
+
 def run_job(job: Job, runs_root: Path) -> dict:
     """跑一个档位：trace → 配置 → 前置 verify → 仿真 → 后置断言。"""
+    job.bundle = resolve_bundle(job.fixture, product_bundle_root())
     run_dir = runs_root / job.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     trace_path = generate_trace(job.trace, runs_root / "traces")
@@ -322,7 +409,8 @@ def row_of(job: Job, **extra) -> dict:
     """结果行：只带可信维度字段，仿真绝对数字不进列。"""
     row = {
         "run_id": job.run_id, "group": job.group,
-        "sidecar": job.sidecar.parent.name,
+        "fixture": job.fixture.name,
+        "bundle": (job.bundle.name if job.bundle is not None else ""),
         "N": job.trace.num_requests, "m": job.microbatch,
         "inflight": job.inflight, "note": job.note,
     }
@@ -338,13 +426,14 @@ def write_report(runs_root: Path) -> Path:
     rows = list({r["run_id"]: r for r in rows}.values())
     lines = ["# 多 batch 压测结果（GeneSim 载体）", "",
              "可信维度：墙钟/峰值 RSS/计数/契约判据。仿真绝对延迟不在此表。", ""]
-    header = ("| 运行 | sidecar | N | m | inflight | 判定 | 墙钟s | RSSMB | "
+    header = ("| 运行 | 夹具 | 束 | N | m | inflight | 判定 | 墙钟s | RSSMB | "
               "合并事件 | 省掉执行 | 峰值inflight | 备注 |")
     lines.append(header)
-    lines.append("|" + "---|" * 12)
+    lines.append("|" + "---|" * 13)
     for r in rows:
         lines.append(
-            f"| {r['run_id']} | {r['sidecar']} | {r['N']} | {r['m']} | "
+            f"| {r['run_id']} | {r.get('fixture', '')} | {r.get('bundle', '')} "
+            f"| {r['N']} | {r['m']} | "
             f"{r['inflight']} | {r['verdict']} | {r.get('wall_s', '')} | "
             f"{r.get('rss_mb', '')} | {r.get('merged_op_events', '')} | "
             f"{r.get('merged_req_execs', '')} | "
@@ -365,7 +454,14 @@ def main() -> None:
                         help="逗号分隔的 run_id，只跑这些档")
     parser.add_argument("--timeout-override", type=int, default=None,
                         help="覆盖这些档的超时（秒）")
+    parser.add_argument("--prepare", action="store_true",
+                        help="只备料：缺失的夹具束按档跑主链产束（幂等，已有即复用）")
     args = parser.parse_args()
+
+    if args.prepare:
+        for spec in FIXTURES.values():
+            prepare_fixture(spec, product_bundle_root())
+        return
 
     if args.report:
         print(write_report(RUNS_ROOT))

@@ -263,8 +263,10 @@ def main() -> None:
 
     print(f"\n产物:\n  {out_ir}\n  {sidecar_path}")
     print(
-        "\n在 GeneSim 配置里加一行即可生效:\n"
-        f"  scheduler.compiler_placement_file: \"{sidecar_path}\""
+        "\n散文件入口已弃用（第三步删除）。如走散文件配置:\n"
+        f"  scheduler.compiler_placement_file: \"{sidecar_path}\"\n"
+        "新链路请用主链 run_full_pipeline 产束后配置:\n"
+        "  scheduler.product_bundle: <束目录（bundle.json 所在）>"
     )
 
 

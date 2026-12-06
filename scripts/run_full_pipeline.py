@@ -1667,11 +1667,21 @@ def fused_kernels_missing_act_spec(sidecar: Dict[str, Any]) -> list[str]:
     return missing
 
 
-def bcd_export_extra_args(num_request_slots: Optional[int]) -> list:
-    """--max-requests 映射出的编译并发参数；None 表示不动编译默认。"""
-    if num_request_slots is None:
-        return []
-    return ["--num-request-slots", str(num_request_slots)]
+def bcd_export_extra_args(num_request_slots: Optional[int],
+                          batch_size: int = 1,
+                          act_pool_slots: Optional[int] = None,
+                          num_parallel_slots: Optional[int] = None) -> list:
+    """编译并发旋钮转导出器 CLI 参数；缺省值不拼参，走导出器自动定容。"""
+    args = []
+    if num_request_slots is not None:
+        args += ["--num-request-slots", str(num_request_slots)]
+    if batch_size != 1:
+        args += ["--batch-size", str(batch_size)]
+    if act_pool_slots is not None:
+        args += ["--act-pool-slots", str(act_pool_slots)]
+    if num_parallel_slots is not None:
+        args += ["--num-parallel-slots", str(num_parallel_slots)]
+    return args
 
 
 def step_bcd_export(
@@ -1680,13 +1690,17 @@ def step_bcd_export(
     moe_execution: str = "", ir_path: Optional[Path] = None,
     out_dir: Optional[Path] = None,
     num_request_slots: Optional[int] = None,
+    batch_size: int = 1,
+    act_pool_slots: Optional[int] = None,
+    num_parallel_slots: Optional[int] = None,
 ) -> Path:
     """(B)(C)(D) 图编译 + 算子编译 + 导出 sidecar，核对各类字段都写了。
 
     `plan_path` 给了就按 GeneSim 的方案编译（段数由方案决定），否则用 --num-stages。
     模型类型、加载器与产物名都从架构注册表派生，不再固定 Llama2。
     `ir_path`/`out_dir` 给了就用本次运行的图骨架与专属产物目录，不写共享位置。
-    `num_request_slots` 把 --max-requests 映射进编译并发（B 一个旋钮穿全链）。
+    `num_request_slots` 把 --max-requests 映射进编译并发（B 一个旋钮穿全链）；
+    `batch_size` 等三旋钮是压测档位的编译语义，随身份原料进束。
     """
     print("\n[B+C+D] 图编译 → 算子编译（真实分块）→ placement sidecar")
     strategy_args = (
@@ -1699,7 +1713,10 @@ def step_bcd_export(
     export_cmd = ["python", "scripts/export_pp_placement.py",
                   "--model-dir", str(model_dir), *strategy_args,
                   "--measure-kernel-tiles",
-                  *bcd_export_extra_args(num_request_slots)]
+                  *bcd_export_extra_args(
+                      num_request_slots, batch_size=batch_size,
+                      act_pool_slots=act_pool_slots,
+                      num_parallel_slots=num_parallel_slots)]
     if ir_path is not None:
         export_cmd += ["--ir", str(ir_path)]
     if out_dir is not None:
@@ -2948,6 +2965,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-dir", default=None,
                         help="模型目录；架构、产物名与仿真配置从注册表派生。"
                              "默认取 paths 里的 llama2_7b_model_dir")
+    parser.add_argument("--batch-size", type=int, default=1,
+                        help="编译期 batch 维字面值（静态合并宽度）")
+    parser.add_argument("--act-pool-slots", type=int, default=None,
+                        help="激活窗口池深；缺省按 MRAM 预算自动定容")
+    parser.add_argument("--num-parallel-slots", type=int, default=None,
+                        help="并行窗口数上限；缺省自动定容")
     parser.add_argument("--max-requests", type=int, default=None,
                         help="仿真的请求数上限。默认跟随配置；"
                              "慢速测试传 1，只要 prefill 与 decode 各一次")
@@ -3069,6 +3092,9 @@ def main() -> int:
             plan_path=plan_path, moe_execution=moe_execution,
             ir_path=ir_path, out_dir=bundle.dir,
             num_request_slots=args.max_requests,
+            batch_size=args.batch_size,
+            act_pool_slots=args.act_pool_slots,
+            num_parallel_slots=args.num_parallel_slots,
         )
         # 精化放在放置导出之后：融合清单随放置 sidecar 一起去，先跑就没有它。
         pimir_ir = step_a2_refine_pimir_ir(
@@ -3079,6 +3105,14 @@ def main() -> int:
         # 方案在 PU 映射之后定案，按实际产物登记。
         placement_data = json.loads(Path(placement).read_text())
         ir_level = _refine_ir_level()
+        # 并发槽位与批/池旋钮入身份（Q4 裁决及第二步设计缺口）：旋钮随放置
+        # 产物落盘，取值变动必须得到新身份；身份取实际落盘的声明值（自动
+        # 定容后的真实值），旧版 sidecar 未声明并发块时记 0。
+        declared_concurrency = placement_data.get("concurrency") or {}
+
+        def declared_knob(key: str) -> int:
+            value = declared_concurrency.get(key)
+            return int(value) if value is not None else 0
         lineage_inputs = {
             "model_id": str(placement_data.get("model_id", "")),
             "ir_fingerprint": str(placement_data.get("ir_fingerprint", "")),
@@ -3091,6 +3125,10 @@ def main() -> int:
                 # 硬件参数头是身份原料（需求 R1 五项之一）：pim_options 决定
                 # 算子编译与成本口径，换硬件配置重编必须得到新身份。
                 "pim_options": pim_options(),
+                "num_request_slots": declared_knob("num_request_slots"),
+                "batch_size": declared_knob("batch_size"),
+                "act_pool_slots": declared_knob("act_pool_slots"),
+                "num_parallel_slots": declared_knob("num_parallel_slots"),
             },
             "opcompiler_fingerprint": _bundle_identity_fingerprint(),
         }
@@ -3105,16 +3143,19 @@ def main() -> int:
                 json.loads(Path(placement).read_text()),
                 strict_pimir=True)
         # 根产物已由各步骤写进束临时目录，登记成清单成员后加载方的身份等式
-        # 才齐：需求 R2 的图骨架、放置后 IR 与 placement/entry_ir/extensions
-        # 逐个核对哈希，束内文件不落在哈希防线外。
+        # 才齐：图骨架、放置后 IR、方案 json（Q5 裁决）与
+        # placement/entry_ir/extensions 逐个核对哈希，束内文件不落在哈希防线外。
         placed_ir = _placed_ir_of(Path(placement))
         if placed_ir is None or not placed_ir.is_file():
             raise StepFailed(
                 f"放置后 IR 缺失：{placement} 应伴随同名的 _placed.ir，"
                 "束成员不齐不能生效。")
-        for root_member in (Path(ir_path).name, placed_ir.name,
-                            Path(pimir_ir).name, Path(placement).name,
-                            extensions_path.name):
+        root_members = [Path(ir_path).name, placed_ir.name,
+                        Path(pimir_ir).name, Path(placement).name,
+                        extensions_path.name]
+        if plan_path is not None:
+            root_members.append(Path(plan_path).name)
+        for root_member in root_members:
             bundle.register_member(root_member)
         _collect_pimir_members(bundle, Path(placement))
         bundle_dir = bundle.finalize(

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -766,6 +767,7 @@ def test_skip_simulation_runs_the_coverage_audit(tmp_path, monkeypatch) -> None:
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        batch_size=1, act_pool_slots=None, num_parallel_slots=None,
     )
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
     monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)
@@ -2152,6 +2154,7 @@ def _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch):
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        batch_size=1, act_pool_slots=None, num_parallel_slots=None,
     )
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
     monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)
@@ -2185,11 +2188,11 @@ def test_skip_simulation_requires_the_absorbed_ids(tmp_path, monkeypatch) -> Non
     assert _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch) == 1
 
 
-def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar):
+def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar, **arg_overrides):
     """把主链 mock 到一份现成的 IR + placement.json 上，束根指进 tmp_path。
 
     step 函数全部替换为返回预置产物：编排层的束接线与束落盘是本组用例的
-    对象，step 内部逻辑由各自的测试覆盖。
+    对象，step 内部逻辑由各自的测试覆盖。arg_overrides 覆盖 args 字段。
     """
     import scripts.run_full_pipeline as pipeline
 
@@ -2204,13 +2207,16 @@ def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar):
     ir_level = pipeline._refine_ir_level()
     (models / f"m_{ir_level}_extensions.json").write_text(json.dumps({"ir_level": ir_level}))
     monkeypatch.setenv("PRODUCT_BUNDLE_ROOT", str(tmp_path / "products"))
-    args = SimpleNamespace(
+    arg_fields = dict(
         backend="genesim", run_name=None, token_check="warn",
         decode_steps=1, num_stages=2, num_dpus=4,
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        batch_size=1, act_pool_slots=None, num_parallel_slots=None,
     )
+    arg_fields.update(arg_overrides)
+    args = SimpleNamespace(**arg_fields)
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
     monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)
     monkeypatch.setattr(
@@ -2232,7 +2238,8 @@ def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar):
 
     def fake_bcd(num_stages, num_dpus, run_dir, model_dir, arch,
                  plan_path=None, moe_execution=None, ir_path=None,
-                 out_dir=None, num_request_slots=None):
+                 out_dir=None, num_request_slots=None, batch_size=1,
+                 act_pool_slots=None, num_parallel_slots=None):
         # 与真实现同契约：放置产物与放置后 IR 写进 out_dir，返回放置产物路径。
         out = Path(out_dir) / "m_placement.json"
         out.write_text(json.dumps(sidecar))
@@ -2260,6 +2267,11 @@ def test_pipeline_produces_loadable_bundle(tmp_path, monkeypatch) -> None:
 
     ir, sidecar = _contract_case(tmp_path, with_fingerprint=True)
     sidecar["model_id"] = "tiny"
+    # Q4 裁决：并发槽位入身份，取放置产物声明的值（args.max_requests=1
+    # 与声明 4 不同，身份必须跟随实际落盘的声明）；批大小与池旋钮同款
+    # （第二步设计缺口：仅差 batch_size 的两档不能共用同一身份）。
+    sidecar["concurrency"] = {"num_request_slots": 4, "batch_size": 8,
+                              "act_pool_slots": 64, "num_parallel_slots": 8}
     products = _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar)
 
     import scripts.run_full_pipeline as pipeline
@@ -2276,6 +2288,10 @@ def test_pipeline_produces_loadable_bundle(tmp_path, monkeypatch) -> None:
     assert manifest["lineage_inputs"]["model_id"] == "tiny"
     assert manifest["lineage_inputs"]["ir_fingerprint"] == sidecar["ir_fingerprint"]
     assert manifest["lineage_inputs"]["compile_params"]["num_stages"] == 2
+    assert manifest["lineage_inputs"]["compile_params"]["num_request_slots"] == 4
+    assert manifest["lineage_inputs"]["compile_params"]["batch_size"] == 8
+    assert manifest["lineage_inputs"]["compile_params"]["act_pool_slots"] == 64
+    assert manifest["lineage_inputs"]["compile_params"]["num_parallel_slots"] == 8
     # 需求 R1：硬件参数头是身份原料之一，缺了换硬件重编会撞同一身份。
     from genesim_bridge.paths import pim_options
     assert (manifest["lineage_inputs"]["compile_params"]["pim_options"]
@@ -2302,6 +2318,40 @@ def test_pipeline_produces_loadable_bundle(tmp_path, monkeypatch) -> None:
     from genesim_bridge.product_bundle import load_product_manifest
     manifest_loaded = load_product_manifest(bundle_dir)
     assert manifest_loaded["lineage_id"] == bundle_dir.name
+
+
+def test_pipeline_registers_plan_json_and_zero_slots_without_concurrency(
+        tmp_path, monkeypatch) -> None:
+    """Q5 裁决：方案 json 登记为束成员受哈希保护；Q4：未声明并发块槽位记 0。"""
+    ir, sidecar = _contract_case(tmp_path, with_fingerprint=True)
+    products = _bundle_pipeline_env(
+        tmp_path, monkeypatch, ir, sidecar, no_pu_mapping=False)
+
+    import scripts.run_full_pipeline as pipeline
+
+    def fake_pu_mapping(genesim, ir_path, num_stages, num_dpus, run_dir,
+                        artifact, out_dir=None):
+        # 与真实现同契约：方案 json 写进 out_dir 并返回其中的路径。
+        out = Path(out_dir) / (
+            f"{artifact}_tp{num_dpus // num_stages}_pp{num_stages}_plan.json")
+        out.write_text(json.dumps(
+            {"num_stages": num_stages, "num_dpus": num_dpus}))
+        return out
+
+    monkeypatch.setattr(pipeline, "step_zero_pu_mapping", fake_pu_mapping)
+    assert pipeline.main() == 0
+
+    bundles = [p for p in products.iterdir() if p.is_dir()]
+    assert len(bundles) == 1
+    manifest = json.loads((bundles[0] / "bundle.json").read_text())
+    plan_name = "m_tp2_pp2_plan.json"
+    assert manifest["members"][plan_name] == hashlib.sha256(
+        (bundles[0] / plan_name).read_bytes()).hexdigest()
+    assert manifest["lineage_inputs"]["compile_params"]["partition"] == plan_name
+    assert manifest["lineage_inputs"]["compile_params"]["num_request_slots"] == 0
+    from genesim_bridge.product_bundle import load_product_manifest
+    assert load_product_manifest(bundles[0])["lineage_id"] == (
+        bundles[0].name)
 
 
 def test_pipeline_failure_leaves_no_bundle(tmp_path, monkeypatch) -> None:

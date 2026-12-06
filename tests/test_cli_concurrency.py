@@ -68,3 +68,19 @@ def test_pipeline_bcd_appends_request_slots() -> None:
     cmd = run_full_pipeline.bcd_export_extra_args(num_request_slots=4)
     assert cmd == ["--num-request-slots", "4"]
     assert run_full_pipeline.bcd_export_extra_args(num_request_slots=None) == []
+
+
+def test_pipeline_bcd_appends_compile_knobs() -> None:
+    """批大小与池旋钮随桥透传；缺省值不拼参，走导出器自动定容。"""
+    cmd = run_full_pipeline.bcd_export_extra_args(
+        num_request_slots=16, batch_size=8, act_pool_slots=64,
+        num_parallel_slots=8)
+    assert cmd == [
+        "--num-request-slots", "16", "--batch-size", "8",
+        "--act-pool-slots", "64", "--num-parallel-slots", "8"]
+    # 默认 B=1 与两个自动定容缺省都不拼参，与导出器 CLI 缺省对齐。
+    assert run_full_pipeline.bcd_export_extra_args(num_request_slots=None) == []
+    assert run_full_pipeline.bcd_export_extra_args(
+        num_request_slots=4, batch_size=1,
+        act_pool_slots=None, num_parallel_slots=None) == [
+        "--num-request-slots", "4"]
