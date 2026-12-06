@@ -325,3 +325,29 @@ def test_moe_expert_comm_coverage(moe_run_dir) -> None:
     _rewrite_billing(moe_run_dir, mutate)
     report = compare_whole_graph(moe_run_dir)
     assert report["communication"]["ok"] is False
+
+
+def test_prefill_grouped_entries_judged_by_member_sum(moe_run_dir) -> None:
+    """合并组激活后 prefill 可合并算子按组记账：判据看 Σmember_count。
+
+    同长请求合并成组时，组条目数少于请求数（块循环算子仍逐请求），
+    逐条计数一致性会误报；组条目按 member_count 求和后各算子仍应相等。
+    """
+    def merge_op1_prefill(billing):
+        # 第 2 个 prefill 前向：op1 两条合并成组（member_count=2），op3 与
+        # dispatch 仍逐条两条——两类算子条数不同、Σmember_count 相同。
+        prefill_kernel = [e for e in billing["entries"]
+                          if e.get("phase") == "prefill" and "comm" not in e]
+        billing["entries"] = [e for e in billing["entries"]
+                              if e not in prefill_kernel]
+        grouped = []
+        for entry in prefill_kernel:
+            if entry["op_id"] == 1:
+                grouped.append({**entry, "member_count": 2, "hit": 0.75})
+            else:
+                grouped.extend([{**entry}, {**entry}])
+        billing["entries"] = grouped + billing["entries"]
+    _rewrite_billing(moe_run_dir, merge_op1_prefill)
+    report = compare_whole_graph(moe_run_dir)
+    assert report["prefill_envelope"]["ok"] is True, report["prefill_envelope"]
+    assert report["ok"] is True, report

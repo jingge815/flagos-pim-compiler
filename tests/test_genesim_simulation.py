@@ -792,6 +792,7 @@ def test_skip_simulation_runs_the_coverage_audit(tmp_path, monkeypatch) -> None:
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
         whole_graph=False, log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        batch_size=None, arrival_interval_ns=None,
     )
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
     monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)
@@ -1391,7 +1392,7 @@ def _fake_sim_run(genesim: Path, config_path: Path):
     }))
 
 
-def _fake_trace_gen(genesim, config, out_path):
+def _fake_trace_gen(genesim, config, out_path, *, interval_ns=None):
     """替身：不跑 trace_generator 子进程，直接落一份占位 trace。
 
     E 阶段配置改绑后每次运行都会生成包络内的合成 trace（S-P0-1），单测里
@@ -2042,6 +2043,7 @@ def _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch):
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
         whole_graph=False, log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        batch_size=None, arrival_interval_ns=None,
     )
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
     monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)

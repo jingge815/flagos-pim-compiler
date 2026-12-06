@@ -68,3 +68,28 @@ def test_pipeline_bcd_appends_request_slots() -> None:
     cmd = run_full_pipeline.bcd_export_extra_args(num_request_slots=4)
     assert cmd == ["--num-request-slots", "4"]
     assert run_full_pipeline.bcd_export_extra_args(num_request_slots=None) == []
+
+
+def test_pipeline_batch_size_flag_parses(monkeypatch) -> None:
+    """--batch-size 进管线参数；不给时 None（不动编译默认 B=1）。"""
+    monkeypatch.setattr(
+        sys, "argv", ["run_full_pipeline.py", "--batch-size", "2"])
+    args = run_full_pipeline.parse_args()
+    assert args.batch_size == 2
+    assert args.arrival_interval_ns is None
+
+
+def test_pipeline_arrival_interval_flag_parses(monkeypatch) -> None:
+    """--arrival-interval-ns 进管线参数；不给时 None（保持 10ms 缺省）。"""
+    monkeypatch.setattr(
+        sys, "argv", ["run_full_pipeline.py", "--arrival-interval-ns", "1"])
+    assert run_full_pipeline.parse_args().arrival_interval_ns == 1
+
+
+def test_pipeline_bcd_appends_batch_size() -> None:
+    """B 旋钮随并发槽位一起进 export 命令；不给就不追加。"""
+    cmd = run_full_pipeline.bcd_export_extra_args(
+        num_request_slots=4, batch_size=2)
+    assert cmd == ["--num-request-slots", "4", "--batch-size", "2"]
+    assert run_full_pipeline.bcd_export_extra_args(
+        num_request_slots=None, batch_size=None) == []

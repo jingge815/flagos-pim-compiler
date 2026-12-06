@@ -144,10 +144,13 @@ def _check_prefill_envelope(inputs: dict) -> dict:
                     "op_id": op_id, "detail": (
                         f"static_flops {entry.get('static_flops')} != 报告 "
                         f"{want_flops}")})
-    counts = {len(v) for v in by_op.values()}
-    if len(counts) > 1:
+    counts = {
+        op_id: sum(int(v.get("member_count", 1)) for v in op_entries)
+        for op_id, op_entries in by_op.items()}
+    if len(set(counts.values())) > 1:
         group["mismatches"].append({
-            "detail": f"各算子的 prefill 条目数不一致：{sorted(counts)}"})
+            "detail": "各算子的 prefill 前向数不一致（组条目按 "
+                      f"member_count 求和）：{sorted(set(counts.values()))}"})
     missing = sorted(
         op for op, tmpl in node_of.items() if tmpl != "-" and op not in by_op)
     if missing:

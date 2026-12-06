@@ -1661,11 +1661,15 @@ def fused_kernels_missing_act_spec(sidecar: Dict[str, Any]) -> list[str]:
     return missing
 
 
-def bcd_export_extra_args(num_request_slots: Optional[int]) -> list:
-    """--max-requests 映射出的编译并发参数；None 表示不动编译默认。"""
-    if num_request_slots is None:
-        return []
-    return ["--num-request-slots", str(num_request_slots)]
+def bcd_export_extra_args(
+    num_request_slots: Optional[int], batch_size: Optional[int] = None,
+) -> list:
+    """--max-requests / --batch-size 映射出的编译并发参数；None 不动编译默认。"""
+    extra = ([] if num_request_slots is None
+             else ["--num-request-slots", str(num_request_slots)])
+    if batch_size is not None:
+        extra += ["--batch-size", str(batch_size)]
+    return extra
 
 
 def step_bcd_export(
@@ -1674,6 +1678,7 @@ def step_bcd_export(
     moe_execution: str = "", ir_path: Optional[Path] = None,
     out_dir: Optional[Path] = None,
     num_request_slots: Optional[int] = None,
+    batch_size: Optional[int] = None,
     whole_graph: bool = False,
 ) -> Path:
     """(B)(C)(D) 图编译 + 算子编译 + 导出 sidecar，核对各类字段都写了。
@@ -1694,7 +1699,7 @@ def step_bcd_export(
     export_cmd = ["python", "scripts/export_pp_placement.py",
                   "--model-dir", str(model_dir), *strategy_args,
                   "--measure-kernel-tiles",
-                  *bcd_export_extra_args(num_request_slots)]
+                  *bcd_export_extra_args(num_request_slots, batch_size)]
     if whole_graph:
         export_cmd.append("--emit-whole-graph")
     if ir_path is not None:
@@ -1943,6 +1948,7 @@ def synthetic_trace_command(
 
 def _generate_synthetic_trace(
     genesim: Path, config: Dict[str, Any], out_path: Path,
+    *, interval_ns: Optional[int] = None,
 ) -> Path:
     """配置引用的请求分布缺失时，在本次运行目录生成一份合成 trace。
 
@@ -1955,7 +1961,10 @@ def _generate_synthetic_trace(
     trace_cfg = config.get("trace") or {}
     requests = int(trace_cfg.get("num_requests", 10) or 10)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _run(synthetic_trace_command(requests, out_path),
+    _run(synthetic_trace_command(
+             requests, out_path,
+             interval_ns=interval_ns if interval_ns is not None
+             else 10_000_000),
          cwd=genesim, log_path=out_path.with_name(
              out_path.name + ".generate.log"))
     if not out_path.is_file() or out_path.stat().st_size == 0:
@@ -1967,6 +1976,7 @@ def _generate_synthetic_trace(
 
 def prepare_simulation_config(
     source: Path, conf_dir: Path, *, max_requests: int | None = None,
+    arrival_interval_ns: int | None = None,
     placement: Path | None = None, ir_path: Path | None = None,
     traces_dir: Path | None = None, results_dir: Path | None = None,
     output_name: str | None = None, genesim: Path | None = None,
@@ -2021,7 +2031,8 @@ def prepare_simulation_config(
             trace_input = _generate_synthetic_trace(
                 Path(genesim), loaded,
                 Path(conf_dir) / "traces"
-                / f"{Path(source).stem}.trace")
+                / f"{Path(source).stem}.trace",
+                interval_ns=arrival_interval_ns)
             loaded.setdefault("trace", {})["path"] = str(
                 trace_input.resolve())
     if ir_path is not None:
@@ -2257,6 +2268,7 @@ def step_e_simulate(
     plan_path: Optional[Path] = None, num_dpus: Optional[int] = None,
     num_stages: Optional[int] = None, ir_path: Optional[Path] = None,
     whole_graph: Optional[tuple[Path, Path]] = None,
+    arrival_interval_ns: Optional[int] = None,
 ) -> Dict[str, Any]:
     """(E) 跑仿真，核对 trace 真的来自 pim mlir。
 
@@ -2306,7 +2318,7 @@ def step_e_simulate(
         source, log_dir, max_requests=max_requests, placement=placement,
         ir_path=ir_path, traces_dir=traces_dir, results_dir=results_dir,
         output_name=f"{source.stem}_{label}{source.suffix}", genesim=genesim,
-        whole_graph=whole_graph)
+        whole_graph=whole_graph, arrival_interval_ns=arrival_interval_ns)
     if max_requests is not None:
         # 临时配置放日志目录，不写进 genesim 仓，免得留下一份请求数被改过的副本。
         print(f"    请求数收成 {max_requests}：{config_path.name}")
@@ -2949,6 +2961,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-requests", type=int, default=None,
                         help="仿真的请求数上限。默认跟随配置；"
                              "慢速测试传 1，只要 prefill 与 decode 各一次")
+    parser.add_argument("--batch-size", type=int, default=None,
+                        help="编译静态 B（合并组宽）：透传 export_pp_placement "
+                             "的 --batch-size，>1 时整图 group-width-max 与 "
+                             "sidecar 并发块同步激活合并组。默认不动编译默认")
+    parser.add_argument("--arrival-interval-ns", type=int, default=None,
+                        help="合成 trace 的请求到达间隔；缺省 10ms。要触发"
+                             "合并组（配合 --batch-size）传小值如 1")
     parser.add_argument("--skip-simulation", action="store_true",
                         help="只验证到 sidecar，不跑仿真（几分钟 vs 十几分钟）")
     parser.add_argument("--ab-compare", action="store_true",
@@ -3041,6 +3060,7 @@ def main() -> int:
             plan_path=plan_path, moe_execution=moe_execution,
             ir_path=ir_path, out_dir=artifacts_dir,
             num_request_slots=args.max_requests,
+            batch_size=args.batch_size,
             whole_graph=args.whole_graph,
         )
         # 精化放在放置导出之后：融合清单随放置 sidecar 一起去，先跑就没有它。
@@ -3079,6 +3099,7 @@ def main() -> int:
             genesim, sim_config_name, run_dir, label="pimir",
             results_dir=run_dir / "results_pimir",
             max_requests=args.max_requests,
+            arrival_interval_ns=args.arrival_interval_ns,
             moe_execution=moe_execution,
             placement=placement, plan_path=plan_path,
             num_dpus=args.num_dpus, num_stages=args.num_stages,
@@ -3096,7 +3117,8 @@ def main() -> int:
             else:
                 ab_summary = step_e_simulate(
                     genesim, ab_config, run_dir, label="global",
-                    results_dir=run_dir / "results_global",
+                    arrival_interval_ns=args.arrival_interval_ns,
+                results_dir=run_dir / "results_global",
                     placement=placement, plan_path=plan_path,
                     num_dpus=args.num_dpus, num_stages=args.num_stages,
                     ir_path=pimir_ir,
@@ -3119,6 +3141,7 @@ def main() -> int:
                 genesim, sim_config_name, run_dir, label="whole",
                 results_dir=run_dir / "results_whole",
                 max_requests=args.max_requests,
+                arrival_interval_ns=args.arrival_interval_ns,
                 moe_execution=moe_execution,
                 placement=placement, plan_path=plan_path,
                 num_dpus=args.num_dpus, num_stages=args.num_stages,
