@@ -3534,3 +3534,67 @@ def test_genesim_pimir_facts_agree_on_each_calibrated_product() -> None:
         for key in _SEMANTIC_FACT_KEYS:
             assert ours[key] == theirs[key], (op_type, key)
         assert bpath_pimir_semantic_problems(op_type, theirs, "op") == []
+
+
+def _whole_graph_main(tmp_path, monkeypatch) -> tuple[int, dict]:
+    """把主链以 --whole-graph 跑通（全步骤替身），返回 (退出码, 调用记录)。"""
+    from types import SimpleNamespace
+
+    import scripts.run_full_pipeline as pipeline
+
+    genesim = tmp_path / "genesim"
+    models = genesim / "models"
+    models.mkdir(parents=True)
+    (genesim / "conf").mkdir()
+    (genesim / "conf" / "sim.yaml").write_text("model: {}\n")
+    (models / "m_tp1_pp1_placement.json").write_text(json.dumps({
+        "whole_graph": {
+            "prefill_path": str(models / "m_prefill.mlir"),
+            "decode_path": str(models / "m_decode.mlir"),
+            "report_path": str(models / "m_report.json"),
+        }}))
+    calls: dict = {"steps": [], "runs": []}
+
+    args = SimpleNamespace(
+        backend="genesim", run_name=None, token_check="warn",
+        decode_steps=1, num_stages=1, num_dpus=4,
+        model_dir=str(tmp_path / "model"),
+        max_requests=1, skip_simulation=False, ab_compare=True,
+        whole_graph=True, log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        batch_size=None, arrival_interval_ns=None,
+    )
+    monkeypatch.setattr(pipeline, "parse_args", lambda: args)
+    monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)
+    monkeypatch.setattr(
+        pipeline, "llama2_7b_model_dir", lambda: tmp_path / "model")
+    monkeypatch.setattr(
+        pipeline, "architecture_of",
+        lambda path: ("llama", SimpleNamespace(
+            artifact="m", required_roles=frozenset(), sim_config="sim.yaml")))
+    monkeypatch.setattr(pipeline, "_resolve_moe_execution", lambda *a: "")
+    monkeypatch.setattr(pipeline, "step_a_model_ir", lambda *a, **k: (
+        calls["steps"].append("a"), models / "m.ir")[1])
+    monkeypatch.setattr(pipeline, "step_bcd_export", lambda *a, **k: (
+        calls["steps"].append("bcd"), models / "m_tp1_pp1_placement.json")[1])
+    monkeypatch.setattr(pipeline, "step_a2_refine_pimir_ir", lambda *a, **k: (
+        calls["steps"].append("a2"), models / "m_pimir.ir")[1])
+
+    def fake_sim(*a, **k):
+        label = k.get("label") or a[3] if len(a) > 3 else k.get("label")
+        calls["steps"].append(f"e:{label}")
+        return {"total_time_s": 1.0, "throughput_tokens_per_s": 1.0}
+
+    monkeypatch.setattr(pipeline, "step_e_simulate", fake_sim)
+    monkeypatch.setattr(pipeline, "_run", lambda cmd, **k: (
+        calls["runs"].append(str(cmd)), None)[1])
+    return pipeline.main(), calls
+
+
+def test_whole_graph_mode_is_single_chain(tmp_path, monkeypatch) -> None:
+    """T8-1：整图模式单链——跳过 a2 精化与旧链仿真腿，只跑整图腿并对账。"""
+    code, calls = _whole_graph_main(tmp_path, monkeypatch)
+    assert code == 0
+    assert "a2" not in calls["steps"], calls["steps"]
+    sim_labels = [s for s in calls["steps"] if s.startswith("e:")]
+    assert sim_labels == ["e:whole"], calls["steps"]
+    assert any("compare_whole_graph" in run for run in calls["runs"])

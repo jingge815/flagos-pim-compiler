@@ -2324,10 +2324,14 @@ def step_e_simulate(
         print(f"    请求数收成 {max_requests}：{config_path.name}")
     # sidecar 与磁盘产物不是一套时，仿真跑出来的数字没有意义，先拦下来，
     # 省掉十几分钟的无效仿真。
-    verify_sidecar_freshness(genesim, config_path)
+    verify_sidecar_freshness(
+        genesim, config_path,
+        require_absorbed_closure=whole_graph is None)
     # 仿真 IR 与 sidecar 不是同一套算子编号时，注意力算子会整批退回手写
     # 模板，同样在启动前拦下。
-    verify_sim_ir_matches_sidecar(genesim, config_path)
+    verify_sim_ir_matches_sidecar(
+        genesim, config_path,
+        require_absorbed_closure=whole_graph is None)
     # trace 目录是本次运行号下的独立空目录（prepare_simulation_config 已
     # 校验），不需要删除共享目录，也不会误清别的任务的 trace。
     _run(_genesim_sim_command(genesim, config_path),
@@ -2335,7 +2339,9 @@ def step_e_simulate(
 
     # 来源校验挂在仿真入口上，而不是只挂在主流程里。慢速仿真测试也走这里，
     # 整批 trace 退回手写模板时必须在这里失败，不能只在主流程里才看得见。
-    verify_trace_provenance(genesim, config_path)
+    verify_trace_provenance(
+        genesim, config_path,
+        require_absorbed_closure=whole_graph is None)
 
     summary_path = Path(results_dir) / "summary.json"
     if not summary_path.is_file():
@@ -2439,7 +2445,10 @@ def _require_simulation_input(what: str, strict: bool) -> None:
             "请补齐本次运行的仿真配置，或显式关闭 require_compiler_pimir。")
 
 
-def verify_sidecar_freshness(genesim: Path, config: str | Path) -> None:
+def verify_sidecar_freshness(
+    genesim: Path, config: str | Path,
+    *, require_absorbed_closure: bool = True,
+) -> None:
     """仿真用的 sidecar 必须与磁盘上的 pim mlir 是一套。
 
     主流程的哈希核对只在导出步骤里，仿真入口绕得开它：缓存被重建过、
@@ -2483,10 +2492,14 @@ def verify_sidecar_freshness(genesim: Path, config: str | Path) -> None:
             "（scripts/run_full_pipeline.py 主流程已包含这一步）。")
     validate_sidecar_contract(
         json.loads(ir_path.read_text()), sidecar_data,
-        strict_pimir=config_strict)
+        strict_pimir=config_strict,
+        require_absorbed_closure=require_absorbed_closure)
 
 
-def verify_sim_ir_matches_sidecar(genesim: Path, config: str | Path) -> None:
+def verify_sim_ir_matches_sidecar(
+    genesim: Path, config: str | Path,
+    *, require_absorbed_closure: bool = True,
+) -> None:
     """仿真加载的 IR 与 sidecar 必须是同一套算子编号。
 
     调度器按 op_id 查 sidecar 里的 pimir_path：精化 IR 是旧结构、sidecar 是
@@ -2523,7 +2536,8 @@ def verify_sim_ir_matches_sidecar(genesim: Path, config: str | Path) -> None:
     # MoE 元数据、结构指纹、容量、豁免、吸收与专家身份缺一项都不行。
     try:
         validate_sidecar_contract(
-            ir, sidecar_data, strict_pimir=config_strict)
+            ir, sidecar_data, strict_pimir=config_strict,
+            require_absorbed_closure=require_absorbed_closure)
     except StepFailed as exc:
         raise StepFailed(
             f"{exc}（仿真 IR {ir_path.name} 与 sidecar {sidecar_path.name}"
@@ -2788,6 +2802,7 @@ def _trace_source_lineage(
 
 def verify_trace_provenance(
     genesim: Path, config: str | Path | None = None,
+    *, require_absorbed_closure: bool = True,
 ) -> None:
     """核对 trace 来源与覆盖，避免"跑通了但其实走的是手写模板"。
 
@@ -2878,8 +2893,11 @@ def verify_trace_provenance(
     ir = json.loads(ir_path.read_text())
     # trace 验收与主编译共用同一份完整产物契约：MoE 元数据、容量、豁免、
     # 吸收与专家身份缺一项都可能在 trace 里表现为"覆盖了但其实不是这套"。
+    # 整图单链没有 A2 精化回写 absorbed_ops（吸收是旧链关切），按导出阶段
+    # 的宽松口径校验。
     validate_sidecar_contract(
-        ir, sidecar, strict_pimir=config_strict)
+        ir, sidecar, strict_pimir=config_strict,
+        require_absorbed_closure=require_absorbed_closure)
     lineage = _trace_source_lineage(records, ir, sidecar, strict=strict)
     if lineage:
         raise StepFailed(
@@ -3064,9 +3082,9 @@ def main() -> int:
             whole_graph=args.whole_graph,
         )
         # 精化放在放置导出之后：融合清单随放置 sidecar 一起去，先跑就没有它。
-        pimir_ir = step_a2_refine_pimir_ir(
-            genesim, ir_path, run_dir, arch.artifact, placement=placement,
-            out_dir=artifacts_dir)
+        # 整图模式（T8-1）是单一产链：a2 精化只服务旧链仿真腿，这里跳过；
+        # 整图三件已随 bcd 落盘，整图腿的校验用 bcd 的放置 IR（与骨架同
+        # 结构指纹）。
         whole_paths = None
         if args.whole_graph:
             registered = json.loads(placement.read_text())["whole_graph"]
@@ -3076,8 +3094,12 @@ def main() -> int:
         if args.skip_simulation:
             # 只跑到 sidecar 也必须做覆盖校验：跳过仿真后没有 trace 可查，
             # 缺条目的设备算子会随流水线"成功"退出而完全不可见。
+            audit_ir = ir_path if args.whole_graph else (
+                step_a2_refine_pimir_ir(
+                    genesim, ir_path, run_dir, arch.artifact,
+                    placement=placement, out_dir=artifacts_dir))
             validate_sidecar_contract(
-                json.loads(pimir_ir.read_text()),
+                json.loads(Path(audit_ir).read_text()),
                 json.loads(placement.read_text()),
                 strict_pimir=True)
             print("\n跳过仿真（--skip-simulation）。到 sidecar 为止的链路已验证。")
@@ -3095,48 +3117,11 @@ def main() -> int:
                 f"没有对应的 GeneSim 配置 conf/{sim_config_name}。"
                 f"当前只为部分策略准备了配置，可参照已有文件新建一份。"
             )
-        main_summary = step_e_simulate(
-            genesim, sim_config_name, run_dir, label="pimir",
-            results_dir=run_dir / "results_pimir",
-            max_requests=args.max_requests,
-            arrival_interval_ns=args.arrival_interval_ns,
-            moe_execution=moe_execution,
-            placement=placement, plan_path=plan_path,
-            num_dpus=args.num_dpus, num_stages=args.num_stages,
-            ir_path=pimir_ir,
-        )
-        # 来源校验在 step_e_simulate 里已经做过，这里不再重扫一遍 trace。
-
-        if args.ab_compare and arch.sim_config_ab is None:
-            print("\n跳过 A/B：该架构没有 A/B 对照配置模板")
-        elif args.ab_compare:
-            ab_config = arch.sim_config_ab.format(
-                tp_width=tp_width, num_stages=args.num_stages)
-            if not (genesim / "conf" / ab_config).is_file():
-                print(f"\n跳过 A/B：没有 conf/{ab_config}")
-            else:
-                ab_summary = step_e_simulate(
-                    genesim, ab_config, run_dir, label="global",
-                    arrival_interval_ns=args.arrival_interval_ns,
-                results_dir=run_dir / "results_global",
-                    placement=placement, plan_path=plan_path,
-                    num_dpus=args.num_dpus, num_stages=args.num_stages,
-                    ir_path=pimir_ir,
-                )
-                ratio = main_summary["total_time_s"] / ab_summary["total_time_s"]
-                print("\n[A/B] 本地分片形状 vs 模型级全局形状")
-                print(f"    全局形状 total_time_s = {ab_summary['total_time_s']:.3f}")
-                print(f"    本地分片 total_time_s = {main_summary['total_time_s']:.3f}")
-                print(f"    比值 = {ratio:.4f}（tp_width={tp_width}，理论上 ≈ 1/{tp_width}）")
-                if abs(ratio - 1.0) < 1e-6:
-                    raise StepFailed(
-                        "两次仿真结果完全相同——切分没有进入代价链。"
-                    )
-
         if args.whole_graph:
-            # 整图双跑：同一负载、同一放置，只多 model.whole_graph_* 两键；
-            # 对账脚本对四组计费条目与通信全集逐项核对，失配即非零退出。
-            print("\n[整图对跑] 旧链路 results_pimir vs 整图 results_whole")
+            # T8-1 单链：整图模式只跑整图腿（旧链腿与 A/B 属旧通道），仿真
+            # 后直接对账；校验 IR 用 bcd 的放置 IR（与骨架同结构指纹）。
+            placed_ir = _placed_ir_of(placement) or ir_path
+            print("\n[整图] 单一产链：整图仿真 + 对账")
             whole_summary = step_e_simulate(
                 genesim, sim_config_name, run_dir, label="whole",
                 results_dir=run_dir / "results_whole",
@@ -3145,16 +3130,56 @@ def main() -> int:
                 moe_execution=moe_execution,
                 placement=placement, plan_path=plan_path,
                 num_dpus=args.num_dpus, num_stages=args.num_stages,
-                ir_path=pimir_ir, whole_graph=whole_paths,
+                ir_path=placed_ir, whole_graph=whole_paths,
             )
-            print(f"    results_pimir total_time_s = "
-                  f"{main_summary['total_time_s']:.3f}")
             print(f"    results_whole total_time_s = "
                   f"{whole_summary['total_time_s']:.3f}")
             _run(["python", str(_REPO_ROOT / "scripts" / "compare_whole_graph.py"),
                   str(run_dir)],
                  cwd=_REPO_ROOT, log_path=run_dir / "compare_whole_graph.log")
             print(f"    对账报告: {run_dir / 'whole_graph_compare.json'}")
+        else:
+            # 旧通道（T8-1 保留）：a2 精化 + 旧链仿真腿 + 可选 A/B。
+            pimir_ir = step_a2_refine_pimir_ir(
+                genesim, ir_path, run_dir, arch.artifact, placement=placement,
+                out_dir=artifacts_dir)
+            main_summary = step_e_simulate(
+                genesim, sim_config_name, run_dir, label="pimir",
+                results_dir=run_dir / "results_pimir",
+                max_requests=args.max_requests,
+                arrival_interval_ns=args.arrival_interval_ns,
+                moe_execution=moe_execution,
+                placement=placement, plan_path=plan_path,
+                num_dpus=args.num_dpus, num_stages=args.num_stages,
+                ir_path=pimir_ir,
+            )
+            # 来源校验在 step_e_simulate 里已经做过，这里不再重扫一遍 trace。
+
+            if args.ab_compare and arch.sim_config_ab is None:
+                print("\n跳过 A/B：该架构没有 A/B 对照配置模板")
+            elif args.ab_compare:
+                ab_config = arch.sim_config_ab.format(
+                    tp_width=tp_width, num_stages=args.num_stages)
+                if not (genesim / "conf" / ab_config).is_file():
+                    print(f"\n跳过 A/B：没有 conf/{ab_config}")
+                else:
+                    ab_summary = step_e_simulate(
+                        genesim, ab_config, run_dir, label="global",
+                        arrival_interval_ns=args.arrival_interval_ns,
+                        results_dir=run_dir / "results_global",
+                        placement=placement, plan_path=plan_path,
+                        num_dpus=args.num_dpus, num_stages=args.num_stages,
+                        ir_path=pimir_ir,
+                    )
+                    ratio = main_summary["total_time_s"] / ab_summary["total_time_s"]
+                    print("\n[A/B] 本地分片形状 vs 模型级全局形状")
+                    print(f"    全局形状 total_time_s = {ab_summary['total_time_s']:.3f}")
+                    print(f"    本地分片 total_time_s = {main_summary['total_time_s']:.3f}")
+                    print(f"    比值 = {ratio:.4f}（tp_width={tp_width}，理论上 ≈ 1/{tp_width}）")
+                    if abs(ratio - 1.0) < 1e-6:
+                        raise StepFailed(
+                            "两次仿真结果完全相同——切分没有进入代价链。"
+                        )
     except StepFailed as exc:
         print(f"\n失败: {exc}", file=sys.stderr)
         return 1
