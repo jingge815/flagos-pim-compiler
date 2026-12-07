@@ -7,7 +7,7 @@ from math import prod
 
 from torch.fx import Node
 
-from contracts.dtypes import dtype_bytes
+from contracts.dtypes import dtype_bytes, residency_bytes
 from contracts.graph_meta import DEVICE_DPU, REDISTRIBUTE_META_KEY, SPEC_META_KEY
 from contracts.pim_tensor_spec import RedistributeEdge
 from memory.kv_layout import KVRegionSpec, align_up, build_kv_layout
@@ -93,6 +93,20 @@ def bytes_of(local_shape: tuple[int, ...], itemsize: int,
     return local_shape[0] * elem_strides[0] * itemsize
 
 
+def weight_bytes(detail, spec) -> int:
+    """权重分片在器件上的常驻字节数。
+
+    规格上标了部署常驻位宽就按位宽折算（GS 编译压缩后的占用量），
+    没标按数值类型占满。
+    """
+    if spec.residency_bits is None:
+        return bytes_of(detail.local_shape, dtype_bytes(spec.dtype), detail.elem_strides)
+    numel = prod(detail.local_shape)
+    if detail.elem_strides:
+        numel = detail.local_shape[0] * detail.elem_strides[0]
+    return residency_bytes(numel, spec.residency_bits)
+
+
 def weights_of(dpu_nodes: list[Node], dpu_id: int) -> dict[str, Node]:
     """返回归属指定 DPU 的权重节点，以权重名称为键。"""
     out: dict[str, Node] = {}
@@ -137,8 +151,7 @@ def _pack_weights(
             # 全局的 `HwBudget.align` 里（设计 §4.4.2 的回填写法）。
             spec.shard_map[dpu_id] = replace(
                 spec.shard_map[dpu_id], mram_offset=off, align_bytes=align)
-        itemsize = dtype_bytes(nodes[0].meta[SPEC_META_KEY].dtype)
-        off += align_up(bytes_of(first.local_shape, itemsize, first.elem_strides), align)
+        off += align_up(weight_bytes(first, nodes[0].meta[SPEC_META_KEY]), align)
     return offsets, off
 
 
@@ -382,9 +395,9 @@ def plan_dpu(
     kernel_bytes = kernel_mram_bytes or 0
     peak = total + kernel_bytes
     if peak > budget:
-        weight_bytes = kv_base
+        weight_zone = kv_base
         region_bytes = {
-            "权重": weight_bytes,
+            "权重": weight_zone,
             "KV": kv_spec.kv_allocated_bytes,
             "激活": total - act_base,
             "内核 tile": kernel_bytes,
@@ -442,10 +455,7 @@ def _peak_single_allocation(
     for nodes in (prefill_nodes, decode_nodes):
         for node in weights_of(nodes, dpu_id).values():
             spec = node.meta[SPEC_META_KEY]
-            detail = spec.shard_map[dpu_id]
-            size = bytes_of(
-                detail.local_shape, dtype_bytes(spec.dtype), detail.elem_strides)
-            sizes.append(align_up(size, hw.align))
+            sizes.append(align_up(weight_bytes(spec.shard_map[dpu_id], spec), hw.align))
     for tensor in (*prefill_tensors, *decode_tensors):
         sizes.append(align_up(tensor.size, hw.align))
     return max(sizes)
@@ -538,9 +548,7 @@ def _resident_allocations(
     order_keys: dict[str, tuple[int, int]] = {}
     for name, (order, node, owner) in owners.items():
         spec = node.meta[SPEC_META_KEY]
-        detail = spec.shard_map[dpu_id]
-        size = bytes_of(
-            detail.local_shape, dtype_bytes(spec.dtype), detail.elem_strides)
+        size = weight_bytes(spec.shard_map[dpu_id], spec)
         grouped.setdefault(owner, []).append((name, align_up(size, align)))
         order_keys.setdefault(owner, order)
     allocations = []
@@ -655,12 +663,12 @@ def format_mem_plan(plans: dict[int, DPUPlan], hw: HwBudget) -> str:
         f"- 预留 {hw.sys_reserve_bytes / 2**20:.1f}MiB = {budget / 2**20:.1f}MiB）=="
     ]
     for dpu_id, plan in sorted(plans.items()):
-        weight_bytes = plan.kv_base
+        weight_zone = plan.kv_base
         kv_bytes_ = plan.act_base - plan.kv_base
         act_bytes = plan.total - plan.act_base
         margin = budget - plan.total
         lines.append(
-            f"dpu{dpu_id}: weight={weight_bytes / 2**20:.2f}MiB kv={kv_bytes_ / 2**20:.2f}MiB "
+            f"dpu{dpu_id}: weight={weight_zone / 2**20:.2f}MiB kv={kv_bytes_ / 2**20:.2f}MiB "
             f"act={act_bytes / 2**20:.2f}MiB total={plan.total / 2**20:.2f}MiB "
             f"margin={margin / 2**20:.2f}MiB"
         )
@@ -683,13 +691,13 @@ def format_capacity_table(plans: dict[int, DPUPlan], hw: HwBudget) -> str:
         f"{'激活[MiB]':>9} {'内核 tile[MiB]':>12} {'合计[MiB]':>9} {'余量[MiB]':>9}",
     ]
     for dpu_id, plan in sorted(plans.items()):
-        weight_bytes = plan.kv_base
+        weight_zone = plan.kv_base
         kv_bytes_ = plan.act_base - plan.kv_base
         act_bytes = plan.total - plan.act_base
         peak = plan.total + plan.kernel_mram_bytes
         lines.append(
             f"{f'dpu{dpu_id}':>5} {plan.kv_slots:>5} "
-            f"{weight_bytes / 2**20:>10.3f} {kv_bytes_ / 2**20:>9.3f} "
+            f"{weight_zone / 2**20:>10.3f} {kv_bytes_ / 2**20:>9.3f} "
             f"{act_bytes / 2**20:>9.3f} {plan.kernel_mram_bytes / 2**20:>12.3f} "
             f"{peak / 2**20:>9.3f} {(budget - peak) / 2**20:>9.3f}"
         )

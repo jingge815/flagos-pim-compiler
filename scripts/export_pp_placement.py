@@ -55,7 +55,7 @@ from scripts.run_full_pipeline import parse_batch_list
 
 # 缺省画像：CEVA 64 核 4e，与 GeneSim 的 conf/ceva_64core_4e.yaml 成对。
 DEFAULT_PROFILE = Path(__file__).resolve().parent.parent / "contracts" / "profiles" / "ceva_64core_4e.json"
-NUM_TASKLETS = 4
+DEFAULT_NUM_TASKLETS = 4
 PREFILL_SEQ_LEN = 16
 MAX_SEQ = 64
 
@@ -148,6 +148,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--num-dpus", type=int, default=None,
         help="逻辑 DPU 数；缺省取画像的设备数 × 每设备簇数（CEVA 64 核 = 64）。",
+    )
+    parser.add_argument(
+        "--num-tasklets", type=int, default=DEFAULT_NUM_TASKLETS,
+        help=(
+            "每台 DPU 的 tasklet 数；缺省 4 保持现行为。CEVA 语境的物理锚"
+            "（引擎权重共享数/QMAN 组）未确认，锚定前不要改缺省。"
+        ),
     )
     parser.add_argument(
         "--profile", default=str(DEFAULT_PROFILE),
@@ -246,7 +253,7 @@ def main() -> None:
         raise SystemExit("--max-seq 必须为正")
     # 字节预算允许命令行覆盖；WRAM/DMA 对齐/编译目标一律与画像同源。
     hardware = PIMHardwareConfig(
-        num_dpus=num_dpus, num_tasklets=NUM_TASKLETS,
+        num_dpus=num_dpus, num_tasklets=args.num_tasklets,
         mram_bytes_per_dpu=hw.mram_bytes,
         wram_bytes_per_dpu=profile.wram_bytes_per_dpu,
         dma_align=profile.dma_align,

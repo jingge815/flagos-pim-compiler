@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Dict
 
 from torch.fx import GraphModule
 
+from contracts.dtypes import WeightResidency
 from contracts.graph_meta import (DEVICE_DPU, FUSED_TAIL_META_KEY, REDISTRIBUTE_META_KEY, SPEC_META_KEY)
 from graph.spec_prop import _consumers_through_slices
 
@@ -658,6 +659,7 @@ def export_placement_to_genesim(
     dp_replicas: Dict[str, Any] | None = None,
     kv_head_pin: bool = False,
     per_slot_prefill: bool = False,
+    weight_residency: WeightResidency | None = None,
 ) -> Dict[str, Any]:
     """更新 GEMM 的设备提示并输出 IR 文件和代表 DPU 编号。
 
@@ -732,6 +734,9 @@ def export_placement_to_genesim(
         # 编译期容量表（可读文本 + 逐 DPU 折算 + 墙位）：扫参报告的
         # 「容量占用」列与 DP 解析估算都从这份产物取输入。
         sidecar["capacity"] = capacity
+    if weight_residency is not None:
+        # 部署常驻位宽：GeneSim 据此把权重边的常驻与首次加载字节折到压缩后。
+        sidecar["weight_residency"] = weight_residency.to_payload()
     if kv_layout:
         # KV 物理布局载荷：逐 DPU 的 head 归属、槽数与已分配字节。genesim
         # 的容量校验据此把 KV 常驻摊到真正持有 KV head 的 TensorPU。
@@ -1037,6 +1042,7 @@ def export_placement_for_strategy(
     batch_sizes: tuple[int, ...] = (1,),
     kv_head_pin: bool = False,
     per_slot_prefill: bool = False,
+    weight_residency: WeightResidency | None = None,
 ) -> PlacementExportResult:
     """按候选编译图与算子，产出一份完整放置目录。
 
@@ -1074,6 +1080,7 @@ def export_placement_for_strategy(
         request_kv_tokens=request_kv_tokens,
         batch_size=max(batch_sizes),
         per_slot_prefill=per_slot_prefill,
+        weight_residency=weight_residency,
     )
     # 多 TensorPU 的簇按整簇容量共享 MRAM，但单块张量只能落在一个 TensorPU。
     # 请求峰值按本轮轨迹逐请求登记，并发上限与仿真同一配置。
@@ -1159,6 +1166,7 @@ def export_placement_for_strategy(
         dp_replicas=dp_replicas,
         kv_head_pin=kv_head_pin,
         per_slot_prefill=compiled.per_slot_prefill is not None,
+        weight_residency=weight_residency,
     )
     # 产物路径聚合覆盖全部相位档：pimir_by_phase 的每一份都要进结果，
     # 调优指纹才不会漏掉逐档产物。

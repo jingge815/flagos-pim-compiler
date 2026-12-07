@@ -8,6 +8,11 @@ PyTorch 侧这些张量的 dtype 实际是 int8，所以 `element_size()` 也返
 两者一致，这是把 `element_size()` 换成 `dtype_bytes()` 的行为等价前提。
 """
 
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Mapping
+
 # 参与计算与落盘的定点/浮点类型。
 ELEMENT_DTYPES = frozenset({"int4", "int8", "int16", "int32", "float16", "float32"})
 
@@ -32,3 +37,48 @@ def dtype_bytes(name: str) -> int:
     """单个元素占几字节。取代散落各处的 `.meta["val"].element_size()`。"""
     validate_dtype(name)
     return _DTYPE_BYTES[name]
+
+
+# 部署时权重在器件本地存储里的常驻位宽。它与数值类型、GML 容器宽度是三个
+# 不同的量：int4 在 GML 里一字节存一个值，GS 编译压缩后器件上只占 4 位。
+RESIDENCY_BITS = frozenset({4, 8})
+
+
+def residency_bytes(numel: int, bits: int) -> int:
+    """按常驻位宽折算字节数，张量级别向上取整。"""
+    return (numel * bits + 7) // 8
+
+
+@dataclass(frozen=True)
+class WeightResidency:
+    """按权重类别给部署常驻位宽；容量核算只认这一项，不改数值类型。"""
+
+    linear: int = 4        # transformer 各线性层
+    lm_head: int = 8
+    embedding: int = 8     # 词嵌入表
+
+    def __post_init__(self):
+        for label, bits in (("linear", self.linear), ("lm_head", self.lm_head),
+                            ("embedding", self.embedding)):
+            if bits not in RESIDENCY_BITS:
+                raise ValueError(f"权重常驻位宽 {label}={bits!r} 不在 {sorted(RESIDENCY_BITS)}")
+
+    def bits_for(self, weight_name: str) -> int | None:
+        """按权重名归类；归一化层等小权重返回 None，表示按数值类型占满。"""
+        if "lm_head" in weight_name:
+            return self.lm_head
+        if "embed_tokens" in weight_name:
+            return self.embedding
+        if "norm" in weight_name:
+            return None
+        return self.linear
+
+    def to_payload(self) -> dict[str, int]:
+        return {"linear": self.linear, "lm_head": self.lm_head, "embedding": self.embedding}
+
+    @classmethod
+    def from_payload(cls, payload) -> "WeightResidency":
+        if not isinstance(payload, Mapping) or set(payload) != {"linear", "lm_head", "embedding"}:
+            raise ValueError(
+                f"weight_residency 必须是含 linear、lm_head、embedding 三个键的映射，收到 {payload!r}")
+        return cls(**{key: payload[key] for key in ("linear", "lm_head", "embedding")})

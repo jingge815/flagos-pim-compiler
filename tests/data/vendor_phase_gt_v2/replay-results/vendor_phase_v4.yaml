@@ -1,0 +1,752 @@
+{
+ "system": {
+  "num_cpus": 1,
+  "num_gpus": 0,
+  "num_pim_devices": 8,
+  "pim_type": "CEVA-NPM",
+  "cpu_only_scheduling": false
+ },
+ "compute_config": {
+  "cpu_compute": false,
+  "gpu_compute": false,
+  "pim_compute": true,
+  "partition_strategy": "manual",
+  "pim_arith_intensity_threshold": 1.0
+ },
+ "scheduler": {
+  "simulation_backend": "pipeline",
+  "prefill_decode_overlap": false,
+  "adaptive_chunking": false,
+  "comm_overlap": false,
+  "chunk_size_target_ms": 10,
+  "max_inflight_requests": 128,
+  "execution_microbatch_size": 1,
+  "pipeline_record_forward_stage_imbalance": false,
+  "device_mapping_mode": "static",
+  "static_mapping_file": "mapping.csv",
+  "compiler_placement_file": "/data2/jgfeng_data2/ywci/flagos-pim-compiler/test-results/vendor_phase_gt_v2/inputs/llama2_7b_tp16_pp4_placement.json",
+  "cost_sidecar_file": "",
+  "vendor_phase_file": "/data2/jgfeng_data2/ywci/flagos-pim-compiler/test-results/vendor_phase_gt_v2/snapshot/llama2_7b_vendor_phase.json",
+  "vendor_device_factors": {
+   "decode": {
+    "factor": 0.56442,
+    "shape": {
+     "query_tokens": 1,
+     "kv_slots": 1024,
+     "dtype": "float16"
+    },
+    "engines_per_dpu": 4,
+    "engine_spec": "8k",
+    "workload": {
+     "stage": "decode",
+     "graph": "decode",
+     "steps": 10
+    },
+    "device_cycles": 18846471.6,
+    "analyzer_cycles": 1043458,
+    "analyzer_replicas": 32,
+    "m1_sha256": "4341847f4bbc673a9ebd2e28468a7c6d296f4c58764df981218dfb7852b46b3d",
+    "device_counters": {
+     "path": "/data/fjg/ceva/runs/merged_ceva_20261115/run/performance_counters.txt",
+     "sha256": "c95b000b20e3e4816a3a1bb679e80f218efbcb92309716e61ac3e43c2e46b529"
+    }
+   },
+   "prefill": {
+    "factor": 2.84636,
+    "shape": {
+     "query_tokens": 1024,
+     "kv_slots": 1024,
+     "dtype": "float16"
+    },
+    "engines_per_dpu": 4,
+    "engine_spec": "8k",
+    "workload": {
+     "stage": "prefill",
+     "graph": "prompt",
+     "steps": 1
+    },
+    "device_cycles": 971130435,
+    "analyzer_cycles": 10661972,
+    "analyzer_replicas": 32,
+    "m1_sha256": "332d45cfd13de9f1424a35476f9b0bf1d989c2a1e97c11c952e7f17e455cfca3",
+    "device_counters": {
+     "path": "/data/fjg/ceva/runs/merged_ceva_20261115/run/performance_counters.txt",
+     "sha256": "c95b000b20e3e4816a3a1bb679e80f218efbcb92309716e61ac3e43c2e46b529"
+    }
+   }
+  },
+  "hardware_profile_file": "",
+  "hardware_profile_sha256": "",
+  "effective_placement_file": "",
+  "latency_hiding": {
+   "prefetch_depth": 2,
+   "coalesce_threshold": 1024,
+   "double_buffer": true
+  },
+  "require_compiler_pimir": true,
+  "pimir_search_dirs": [],
+  "use_compiler_local_shapes": true,
+  "vendor_phase_scaling": {
+   "ddr_bandwidth_gbs": 800.0
+  }
+ },
+ "pim": {
+  "mode": "tensor_pu",
+  "allocation_granularity": "tensor_pu",
+  "clusters_per_device": 8,
+  "tensors_per_cluster": 1,
+  "sys_reserve_bytes": 0,
+  "inter_cluster_communication": "direct",
+  "supported_ops": [
+   "GEMV_SCORE",
+   "SOFTMAX",
+   "GEMV_CONTEXT",
+   "GEMM",
+   "GELU",
+   "SILU",
+   "RMSNORM",
+   "LUT",
+   "ROPE",
+   "QUANT",
+   "GATHER",
+   "TRANSPOSE",
+   "RESHAPE",
+   "CONCAT",
+   "SPLIT",
+   "MASK"
+  ],
+  "tensor_pu_config": {
+   "multipliers": 8192,
+   "adders": 4
+  },
+  "clock_period_ns": 1.3333333333,
+  "cluster_memory_capacity_gb": 7.450580596923828,
+  "static_mapping": {
+   "enabled": true,
+   "policy": "sequential"
+  },
+  "compile": {
+   "tile_size": 32,
+   "mac_width": 8,
+   "chunk_size": 16,
+   "default_past_length": 2048,
+   "default_query_length": 1,
+   "use_runtime_shapes": true,
+   "max_bulk_transfer_bytes": 16320,
+   "bytes_per_element": 2,
+   "epsilon": "1e-06",
+   "use_long_loop_counts": true
+  },
+  "pim_trace_cycle_costs": {
+   "GELU": 8,
+   "SILU": 6,
+   "RSQRT": 8,
+   "CONTEXT_MAC": 0.0009765625,
+   "SCORE_MAC": 0.0009765625,
+   "SCORE_TILE": 0,
+   "CONTEXT_TILE": 0,
+   "CONTEXT_SETUP": 0,
+   "SOFTMAX_SETUP": 0,
+   "GELU_SETUP": 0,
+   "SILU_SETUP": 0,
+   "RMSNORM_SETUP": 0,
+   "LOAD": 12,
+   "STORE": 10,
+   "MAC": 0.000244140625,
+   "MUL": 1,
+   "REDUCE": 20,
+   "LUT": 6,
+   "QUANT": 4,
+   "ROPE": 8,
+   "GATHER": 10,
+   "TRANSPOSE": 2,
+   "RESHAPE": 1,
+   "CONCAT": 2,
+   "SPLIT": 2,
+   "MASK": 2,
+   "LOADN": 37.414753066320955,
+   "STOREN": 0.3122843058080528,
+   "LOADN_PER_BYTE": 0.0130706638993008,
+   "STOREN_PER_BYTE": 0.03032668925178079,
+   "LOOP_BEGIN": 1,
+   "LOOP_BEGIN_INDIRECT": 1,
+   "LOOP_BEGIN_INDIRECT_LONG": 1,
+   "LOOP_END": 1,
+   "SYNC": 3
+  },
+  "zone_cycle_factors": {
+   "weight": 1.0,
+   "kv": 2.0,
+   "activation": 2.0
+  }
+ },
+ "gpu_model": {
+  "name": "A100",
+  "peak_flops_tf16": 312,
+  "peak_bandwidth_gbs": 1555,
+  "precision": "fp16",
+  "l2_cache_mb": 40
+ },
+ "comm_config": {
+  "host_relay_overhead_ns": 100.0,
+  "links": [
+   {
+    "name": "HOST_to_PIM",
+    "src_domain": "HOST",
+    "dst_domain": "PIM",
+    "bandwidth_gbps": 2.16,
+    "latency_base_ns": 500.0,
+    "is_full_duplex": false,
+    "bandwidth_table": [
+     {
+      "size_bytes": 8,
+      "bandwidth_gbps": 0.000384
+     },
+     {
+      "size_bytes": 32,
+      "bandwidth_gbps": 0.00154
+     },
+     {
+      "size_bytes": 128,
+      "bandwidth_gbps": 0.00771
+     },
+     {
+      "size_bytes": 512,
+      "bandwidth_gbps": 0.0463
+     },
+     {
+      "size_bytes": 2048,
+      "bandwidth_gbps": 0.231
+     },
+     {
+      "size_bytes": 8192,
+      "bandwidth_gbps": 0.579
+     },
+     {
+      "size_bytes": 32768,
+      "bandwidth_gbps": 1.23
+     },
+     {
+      "size_bytes": 131072,
+      "bandwidth_gbps": 1.74
+     },
+     {
+      "size_bytes": 524288,
+      "bandwidth_gbps": 2.04
+     },
+     {
+      "size_bytes": 2097152,
+      "bandwidth_gbps": 2.12
+     },
+     {
+      "size_bytes": 8388608,
+      "bandwidth_gbps": 2.16
+     },
+     {
+      "size_bytes": 33554432,
+      "bandwidth_gbps": 2.12
+     }
+    ]
+   },
+   {
+    "name": "PIM_to_HOST",
+    "src_domain": "PIM",
+    "dst_domain": "HOST",
+    "bandwidth_gbps": 0.96,
+    "latency_base_ns": 500.0,
+    "is_full_duplex": false,
+    "bandwidth_table": [
+     {
+      "size_bytes": 8,
+      "bandwidth_gbps": 0.0008
+     },
+     {
+      "size_bytes": 32,
+      "bandwidth_gbps": 0.0024
+     },
+     {
+      "size_bytes": 128,
+      "bandwidth_gbps": 0.012
+     },
+     {
+      "size_bytes": 512,
+      "bandwidth_gbps": 0.064
+     },
+     {
+      "size_bytes": 2048,
+      "bandwidth_gbps": 0.36
+     },
+     {
+      "size_bytes": 8192,
+      "bandwidth_gbps": 0.72
+     },
+     {
+      "size_bytes": 32768,
+      "bandwidth_gbps": 0.784
+     },
+     {
+      "size_bytes": 131072,
+      "bandwidth_gbps": 0.84
+     },
+     {
+      "size_bytes": 524288,
+      "bandwidth_gbps": 0.896
+     },
+     {
+      "size_bytes": 2097152,
+      "bandwidth_gbps": 0.944
+     },
+     {
+      "size_bytes": 8388608,
+      "bandwidth_gbps": 0.96
+     },
+     {
+      "size_bytes": 33554432,
+      "bandwidth_gbps": 0.96
+     }
+    ]
+   },
+   {
+    "name": "CPU_to_HOST",
+    "src_domain": "CPU",
+    "dst_domain": "HOST",
+    "bandwidth_gbps": 64.0,
+    "latency_base_ns": 100.0,
+    "is_full_duplex": false
+   },
+   {
+    "name": "HOST_to_CPU",
+    "src_domain": "HOST",
+    "dst_domain": "CPU",
+    "bandwidth_gbps": 64.0,
+    "latency_base_ns": 100.0,
+    "is_full_duplex": false
+   },
+   {
+    "name": "PIM_Inter_Cluster",
+    "src_domain": "PIM",
+    "dst_domain": "PIM",
+    "bandwidth_gbps": 128.0,
+    "latency_base_ns": 2000.0,
+    "is_full_duplex": false,
+    "inter_cluster_only": true
+   }
+  ]
+ },
+ "memory_interleaving": {
+  "enabled": true,
+  "global_policy": "channel_rank_bank",
+  "channel": {
+   "interleave_size": 64,
+   "num_channels": 8
+  },
+  "rank": {
+   "interleave_size": 256,
+   "num_ranks": 2
+  },
+  "bank": {
+   "interleave_size": 1024,
+   "num_banks": 16
+  },
+  "row": {
+   "interleave_size": 4096
+  },
+  "kv_cache_policy": {
+   "policy": "channel_rank_bank_row",
+   "interleave_size": 2048
+  },
+  "kv_cache_distribution": "align_with_pu_assignment"
+ },
+ "performance": {
+  "sampling": {
+   "enabled": true,
+   "mode": "online",
+   "window_size": 100
+  },
+  "lookup_table": {
+   "enabled": true,
+   "db_path": "perf_table.db"
+  },
+  "parallel": {
+   "enabled": true,
+   "num_workers": 16
+  },
+  "timing_model": "event",
+  "static_conflict_analysis": {
+   "enabled": true,
+   "algorithm": "sampling",
+   "sample_rate": 0.05,
+   "output": "conflict_report.json"
+  },
+  "event_optimization": {
+   "merge_same_type": true,
+   "bucket_size_ns": 10
+  },
+  "address_translation": {
+   "cache_size": 1024,
+   "prefetch": true
+  }
+ },
+ "predictor": {
+  "checkpoint_path": "checkpoints/predictor/best_model.pt",
+  "device": "auto",
+  "prediction_cache_size": 1024
+ },
+ "autotune": {
+  "enabled": false,
+  "algorithm": "simulated_annealing",
+  "evaluation_backend": "pipeline",
+  "validation_backend": "pipeline",
+  "objective_metric": "system_efficiency_utility",
+  "objective_direction": "maximize",
+  "objective_weights": {
+   "compute": 0.5,
+   "communication": 0.25,
+   "memory": 0.25
+  },
+  "seed": 42,
+  "max_evaluations": 20,
+  "max_time_s": 0.0,
+  "min_improvement": 0.0001,
+  "show_progress": true,
+  "output_ir_path": "results/autotuned_model.ir.json",
+  "save_effective_placement": false,
+  "moves": {
+   "max_segment_ops": 8,
+   "max_layer_block_layers": 4,
+   "weights": {
+    "op_relocate": 1.0,
+    "op_swap": 0.5,
+    "connected_segment_relocate": 0.75,
+    "attention_branch_relocate": 1.0,
+    "kv_group_pack_or_spread": 0.75,
+    "layer_block_relocate": 0.5,
+    "layer_boundary_shift": 0.5,
+    "pim_rebalance_or_swap": 0.75
+   }
+  },
+  "algorithms": {
+   "simulated_annealing": {
+    "stagnation_limit": 100,
+    "initial_temperature_ratio": 0.05,
+    "minimum_temperature_ratio": 0.0001,
+    "cooling_rate": 0.9,
+    "steps_per_temperature": 4
+   },
+   "genetic_algorithm": {
+    "population_size": 16,
+    "elite_size": 2,
+    "tournament_size": 3,
+    "crossover_rate": 0.8,
+    "mutation_rate": 0.2,
+    "stagnation_generations": 20
+   },
+   "tabu_search": {
+    "neighborhood_size": 16,
+    "tabu_tenure": 10,
+    "stagnation_iterations": 30,
+    "aspiration": true
+   }
+  },
+  "dataset": {
+   "enabled": false,
+   "output_dir": "results/autotune_dataset",
+   "fsync_each_record": false,
+   "label_detail": "compact"
+  },
+  "patience": 100,
+  "initial_temperature_ratio": 0.05,
+  "minimum_temperature_ratio": 0.0001,
+  "cooling_rate": 0.9,
+  "steps_per_temperature": 4,
+  "max_mutation_ops": 8,
+  "max_layer_block_layers": 4,
+  "evaluator": "pipeline",
+  "predictor": {
+   "checkpoint_path": "checkpoints/predictor/best_model.pt",
+   "device": "auto",
+   "prediction_cache_size": 1024
+  }
+ },
+ "model": {
+  "ir_path": "/data2/jgfeng_data2/ywci/flagos-pim-compiler/test-results/vendor_phase_gt_v2/inputs/llama2_7b_pimir.ir",
+  "split_ops": false,
+  "split_dim": "head"
+ },
+ "trace": {
+  "path": "/data2/jgfeng_data2/ywci/flagos-pim-compiler/test-results/vendor_phase_gt_v2/traces/vendor_shape_matched_v4.json",
+  "num_requests": 4
+ },
+ "ceva": {
+  "execution_scope": "npm_core",
+  "engines_per_core": 4,
+  "target_name": "m32k_vpu500_dtcm64_8m_1024k_4e",
+  "local_memory_bytes": 8000000000,
+  "sys_reserve_bytes": 0,
+  "validation_report": "",
+  "parameter_sources": {
+   "ceva.local_memory_bytes": {
+    "origin": "assumption",
+    "evidence": "甲方标称每核 8 GB，未确认十进制/二进制口径，按 8,000,000,000 B 假设",
+    "unit": "byte",
+    "scope": "per npm core"
+   },
+   "ceva.engines_per_core": {
+    "origin": "ceva_measured",
+    "evidence": "CEVA env.sh 引用的目标 TDF 记录 Number Of Engines=4",
+    "unit": "count",
+    "scope": "per npm core"
+   },
+   "vendor_phase.device_factor_decode": {
+    "origin": "ceva_measured",
+    "evidence": "merged_ceva_20261115/run/performance_counters.txt 十步 decode 均值 18,846,471.6 cyc ÷ 32×1,043,458（L2A 分析器和）= 0.56442；分析器逐层串行求和未建模层间重叠",
+    "unit": "ratio",
+    "scope": "scheduler.vendor_device_factors.decode.factor",
+    "status": "已生效；round12 起系数为完整标定身份记录（绑定 shape Tq=1/KV=1024/float16、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），单层值仍是厂商口径，系数只修聚合口径"
+   },
+   "vendor_phase.device_factor_prefill": {
+    "origin": "ceva_measured",
+    "evidence": "同文件 prompt 971,130,435 cyc ÷ 32×10,661,972（prompt 图 seq=1024 分析器和）= 2.84636；分析器对大张量 L2 复用偏乐观",
+    "unit": "ratio",
+    "scope": "scheduler.vendor_device_factors.prefill.factor",
+    "status": "已生效；round12 起系数为完整标定身份记录（绑定 shape Tq=1024/KV=1024/float16、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），跨标定形状显式拒绝；prefill 档来自同 bundle prompt 图编译（gc_w13 28-11 profile）"
+   },
+   "vendor_phase.frequency_mhz": {
+    "origin": "gs_output",
+    "evidence": "M1 configuration.frequency=1250（GS 编译器输出）；vendor phase 时延换算用 sidecar 自带值（0.8ns）。conf 的 pim.clock_period_ns=1.3333 是甲方产品 750MHz 口径，保留给旧链路（U7）",
+    "unit": "MHz",
+    "scope": "GS 编译器输出",
+    "status": "两口径并存，对齐基准取 GS 输出，差异列厂商咨询清单"
+   },
+   "vendor_phase.engines_per_dpu": {
+    "origin": "gs_output",
+    "evidence": "M1 configuration.engine_count=4，与 ceva.engines_per_core=4 同值",
+    "unit": "count",
+    "scope": "per DPU",
+    "status": "已一致"
+   },
+   "vendor_phase.l1_mb": {
+    "origin": "gs_output",
+    "evidence": "M1 configuration.L1.size in MB=1.0",
+    "unit": "MB",
+    "scope": "per engine L1 SRAM",
+    "status": "已登记，genesim 侧无独立 L1 容量键"
+   },
+   "vendor_phase.l2_mb": {
+    "origin": "gs_output",
+    "evidence": "M1 configuration.L2.size in MB=8.0",
+    "unit": "MB",
+    "scope": "per npm core L2 SRAM",
+    "status": "已登记，与 ceva.local_memory_bytes 的 8GB DDR 口径不同域"
+   },
+   "vendor_phase.ddr_bytes_per_cycle": {
+    "origin": "gs_output",
+    "evidence": "M1 configuration.L2.bytes per cycle from DDR=162",
+    "unit": "byte/cycle",
+    "scope": "L2↔DDR 访存服务上界",
+    "status": "是否作为访存服务上界口径存疑，只登记不改数值，列厂商咨询清单"
+   },
+   "vendor_phase.weight_bit_count": {
+    "origin": "gs_output",
+    "evidence": "M1 configuration.weight_bit_count=8，与 W4A8 权重位宽一致",
+    "unit": "bit",
+    "scope": "权重存储位宽",
+    "status": "已一致"
+   },
+   "pim.clock_period_ns": {
+    "origin": "customer",
+    "evidence": "甲方产品口径 750 MHz，折 1.3333333333 ns；仿真平台 cnnha 的 frequencyOfNPM=1250 属另一时钟域",
+    "unit": "ns",
+    "scope": "npm core"
+   },
+   "pim.tensor_pu_config.multipliers": {
+    "origin": "ceva_measured",
+    "evidence": "L2A 分析器 hw_cfg/37016 三份配置一致 multipliers=8192（FP16 MAC 网格）",
+    "unit": "count",
+    "scope": "per tensor pu"
+   },
+   "pim.compile.tile_size": {
+    "origin": "assumption",
+    "evidence": "实际分块由算子编译器给出，此值只在模板路径使用",
+    "unit": "rows",
+    "scope": "per tile"
+   },
+   "pim.compile.chunk_size": {
+    "origin": "assumption",
+    "evidence": "softmax 分块模板参数，待按编译产物核对",
+    "unit": "elements",
+    "scope": "per chunk"
+   },
+   "pim.compile.mac_width": {
+    "origin": "assumption",
+    "evidence": "抽象计量粒度，不照抄 TDF 的 32K INT8 MAC",
+    "unit": "lanes",
+    "scope": "per instruction"
+   },
+   "pim.compile.bytes_per_element": {
+    "origin": "assumption",
+    "evidence": "FP16 联调口径；混合精度须按每个操作数的物理布局计量",
+    "unit": "byte",
+    "scope": "per element"
+   },
+   "pim.compile.max_bulk_transfer_bytes": {
+    "origin": "assumption",
+    "evidence": "当前 trace 的 14 位立即数分段上限，不是 CEVA SysDMA 硬件上限",
+    "unit": "byte",
+    "scope": "per dma"
+   },
+   "pim.compile.use_long_loop_counts": {
+    "origin": "assumption",
+    "evidence": "循环编码开关，按完整次数选择 24 位长循环；编码成本尚无 CEVA 侧测量",
+    "unit": "mode",
+    "scope": "per dynamic loop"
+   },
+   "pim.pim_trace_cycle_costs.MAC": {
+    "origin": "fitted",
+    "evidence": "矩阵计算单价 1/4096 工作单元（计算饱和样本实测 4096 wu/cycle = 32K INT8 MAC/cycle；prefill FFN 半利用率样本已剔除）：L2A 分析器 65 图逐任务数据拟合（test-results/ceva-calib/calib_report.json，训练 6020/留出 6016 样本；留出集分组绝对相对误差 中位数 decode/compute 0.0%/0.0%、decode/dma 17.9%/19.0%、prefill/compute 0.0%/0.0%、prefill/dma 18.1%/27.3%，阈值 30%/50% 全满足；报告因缺 host/通信证据保持 report_only，系数按阈值判定写回）",
+    "unit": "cycle",
+    "scope": "per work unit"
+   },
+   "pim.pim_trace_cycle_costs.LOADN": {
+    "origin": "fitted",
+    "evidence": "读 DMA 基值：L2A 分析器 65 图逐任务数据拟合（test-results/ceva-calib/calib_report.json，训练 6020/留出 6016 样本；留出集分组绝对相对误差 中位数 decode/compute 0.0%/0.0%、decode/dma 17.9%/19.0%、prefill/compute 0.0%/0.0%、prefill/dma 18.1%/27.3%，阈值 30%/50% 全满足；报告因缺 host/通信证据保持 report_only，系数按阈值判定写回）",
+    "unit": "cycle",
+    "scope": "per transfer"
+   },
+   "pim.pim_trace_cycle_costs.LOADN_PER_BYTE": {
+    "origin": "fitted",
+    "evidence": "读 DMA 每字节斜率 0.01307 cyc/B（有效供给约 76.5 B/cycle，含 L2 命中；cnnha 纯外部口径 32 BPC、规格上限 512 BPC）：L2A 分析器 65 图逐任务数据拟合（test-results/ceva-calib/calib_report.json，训练 6020/留出 6016 样本；留出集分组绝对相对误差 中位数 decode/compute 0.0%/0.0%、decode/dma 17.9%/19.0%、prefill/compute 0.0%/0.0%、prefill/dma 18.1%/27.3%，阈值 30%/50% 全满足；报告因缺 host/通信证据保持 report_only，系数按阈值判定写回）",
+    "unit": "cycle",
+    "scope": "per byte"
+   },
+   "pim.pim_trace_cycle_costs.STOREN": {
+    "origin": "fitted",
+    "evidence": "写 DMA 基值（tile=1 串行簇，L1_L2 口径近似）：L2A 分析器 65 图逐任务数据拟合（test-results/ceva-calib/calib_report.json，训练 6020/留出 6016 样本；留出集分组绝对相对误差 中位数 decode/compute 0.0%/0.0%、decode/dma 17.9%/19.0%、prefill/compute 0.0%/0.0%、prefill/dma 18.1%/27.3%，阈值 30%/50% 全满足；报告因缺 host/通信证据保持 report_only，系数按阈值判定写回）",
+    "unit": "cycle",
+    "scope": "per transfer"
+   },
+   "pim.pim_trace_cycle_costs.STOREN_PER_BYTE": {
+    "origin": "fitted",
+    "evidence": "写 DMA 每字节斜率 0.03033 cyc/B（串行簇约 33 B/cycle；真机 tile 并行写可达 116~256 B/cycle，口径差见报告）：L2A 分析器 65 图逐任务数据拟合（test-results/ceva-calib/calib_report.json，训练 6020/留出 6016 样本；留出集分组绝对相对误差 中位数 decode/compute 0.0%/0.0%、decode/dma 17.9%/19.0%、prefill/compute 0.0%/0.0%、prefill/dma 18.1%/27.3%，阈值 30%/50% 全满足；报告因缺 host/通信证据保持 report_only，系数按阈值判定写回）",
+    "unit": "cycle",
+    "scope": "per byte"
+   },
+   "pim.pim_trace_cycle_costs.LOOP_BEGIN": {
+    "origin": "assumption",
+    "evidence": "固定循环控制占位成本，待按实际指令流水校准",
+    "unit": "cycle",
+    "scope": "per loop"
+   },
+   "pim.pim_trace_cycle_costs.LOOP_BEGIN_INDIRECT": {
+    "origin": "assumption",
+    "evidence": "运行时绑定循环的占位成本，待按实际指令流水校准",
+    "unit": "cycle",
+    "scope": "per loop"
+   },
+   "pim.pim_trace_cycle_costs.LOOP_BEGIN_INDIRECT_LONG": {
+    "origin": "assumption",
+    "evidence": "长循环入口占位成本，待按实际指令流水校准",
+    "unit": "cycle",
+    "scope": "per loop"
+   },
+   "pim.pim_trace_cycle_costs.LOOP_END": {
+    "origin": "assumption",
+    "evidence": "循环出口占位成本，待按实际指令流水校准",
+    "unit": "cycle",
+    "scope": "per loop"
+   },
+   "pim.pim_trace_cycle_costs.SYNC": {
+    "origin": "assumption",
+    "evidence": "整核同步占位成本，待按实际同步行为校准",
+    "unit": "cycle",
+    "scope": "per sync"
+   },
+   "pim.zone_cycle_factors.weight": {
+    "origin": "assumption",
+    "evidence": "权重常驻区间，按单一周期计",
+    "unit": "ratio",
+    "scope": "weight region"
+   },
+   "pim.zone_cycle_factors.kv": {
+    "origin": "assumption",
+    "evidence": "KV 按 token 反复搬运，假设为权重的 2 倍",
+    "unit": "ratio",
+    "scope": "kv region"
+   },
+   "pim.zone_cycle_factors.activation": {
+    "origin": "assumption",
+    "evidence": "激活按 token 反复搬运，假设为权重的 2 倍",
+    "unit": "ratio",
+    "scope": "activation region"
+   },
+   "comm_config.host_relay_overhead_ns": {
+    "origin": "assumption",
+    "evidence": "HOST 中转固定开销未获甲方测量，沿用旧配置的 100 ns 假设",
+    "unit": "ns",
+    "scope": "per relayed transfer"
+   },
+   "comm_config.links": {
+    "origin": "customer",
+    "evidence": "分字段来源（round04 问题6 订正：不得把该条目当成全尺寸 customer 实测）。①HOST↔PIM bandwidth_gbps=256（=32 GB/s）：任务给定的 CEVA 客户实测大包渐近档（口径来源任务基准；round10 问题5 分域登记：111.png 是 UPMEM 论文的 CPU-DPU 带宽图，仅作带宽-尺寸敏感与多 DPU 拓扑的形状参考，图中最大明确标注 16.88 GB/s@64 DPU broadcast、无 32 GB/s 数值，不得作为该档的直接测量证据）；适用域为大包（≥32 MiB 量级），小尺寸段的有效带宽下降由 ②外推，无 CEVA 逐尺寸实测点。②latency_base_ns=500：assumption，未标定；与①组合得到的尺寸→有效带宽曲线（8B≈0.016、512B≈0.992、32MiB≈31.98 GB/s，夹具见 tests/sim/test_comm_lib.py）只是模型行为，形状参考 UPMEM 论文曲线（尺寸/DPU 数敏感），不是 CEVA 实测。③CPU↔HOST 64 Gbit/s、PIM_Inter_Cluster 128 Gbit/s：assumption（1121 设计假设值）。2026-11-28 对账结论：DPU 间链路无任何设备级数据可校准（merged_ceva_20261115 为单设备仿真，不含 DPU 间通信）；new_chain 实测多 DPU 拓扑下 260GB 传输（prefill 激活为主）、28379s 聚合排队等待，端到端 TPOT 与设备单流（15.1ms/步）的差距全部来自本模型——算子级已对齐（vendor_device_factors），残余误差集中在通信/编排参数，列厂商咨询最高优先级；补 CEVA Host 逐尺寸/逐方向（serial/broadcast）实测点前，本链路模型按「大包渐近 customer+小尺寸外推 assumption」口径使用",
+    "unit": "Gbit/s",
+    "scope": "HOST↔PIM large-packet tier customer-measured; size curve extrapolated (base latency uncalibrated); CPU↔HOST and PIM_Inter_Cluster assumptions"
+   },
+   "pim.inter_cluster_communication": {
+    "origin": "assumption",
+    "evidence": "甲方互连拓扑未确认，按跨簇直连（direct）假设",
+    "unit": "mode",
+    "scope": "inter-cluster"
+   },
+   "system.num_cpus": {
+    "origin": "assumption",
+    "evidence": "主机编排按单核整核等效假设，核数未获甲方确认",
+    "unit": "count",
+    "scope": "host cpu"
+   },
+   "cpu_model.base_latency_us": {
+    "origin": "assumption",
+    "evidence": "主机编排基础延迟未获测量，沿用通用缺省值 10 us 作为占位",
+    "unit": "us",
+    "scope": "per orchestration op"
+   },
+   "cpu_model.peak_flops": {
+    "origin": "assumption",
+    "evidence": "主机算力未获甲方确认，沿用通用缺省值 1 TFLOP/s 作为占位",
+    "unit": "flop/s",
+    "scope": "per host cpu"
+   },
+   "cpu_model.peak_bandwidth_gbs": {
+    "origin": "assumption",
+    "evidence": "主机带宽未获甲方确认，沿用通用缺省值 100 GB/s 作为占位",
+    "unit": "GB/s",
+    "scope": "per host cpu"
+   }
+  }
+ },
+ "weight_deployment": {
+  "strategy": "layer_type",
+  "mappings": [
+   {
+    "layer_type": "qkv_proj",
+    "device": "pim"
+   },
+   {
+    "layer_type": "attention",
+    "device": "pim"
+   },
+   {
+    "layer_type": "ffn",
+    "device": "pim"
+   }
+  ],
+  "pim_weight_replica": true
+ },
+ "cpu_model": {
+  "base_latency_us": 10.0,
+  "peak_flops": 1000000000000.0,
+  "peak_bandwidth_gbs": 100.0
+ },
+ "output": {
+  "results_dir": "/data2/jgfeng_data2/ywci/flagos-pim-compiler/test-results/vendor_phase_gt_v2/replay-results"
+ }
+}

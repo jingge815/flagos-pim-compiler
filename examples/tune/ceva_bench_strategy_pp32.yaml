@@ -1,0 +1,84 @@
+# 切分策略单候选（tp2_pp32），泳道清单由 run_ceva_bench.sh strategy 阶段统一驱动。
+# 同源拆分以便并行；tp16_pp4 直接复用 baseline 目录的同候选结果。
+version: 1
+run_name: ceva-bench-strategy-pp32
+model:
+  model_dir: null
+  ir: null
+  prefill_seq_len: 128
+  max_seq: null
+  trace:
+    path: ../../../genesim/traces/ceva_bench_64r_in128_out256.json
+    num_requests: 64
+    synthetic: null
+profile:
+  path: ../../contracts/profiles/ceva_64core_1e.json
+optimization:
+  constant_fold: true
+  cse: true
+  dce: true
+  loop_tiling: true
+space:
+  strategy:
+    enabled: true
+    num_dpus:
+    - 64
+    num_stages:
+    - 32
+  op:
+    enabled: true
+    num_tasklets:
+    - 4
+  optimization:
+    enabled: false
+    field: cse
+    values:
+    - true
+  hardware:
+    enabled: false
+    fields: {}
+placement:
+  enabled: false
+  algorithm: simulated_annealing
+  evaluation_backend: pipeline
+  validation_backend: pipeline
+  objective_metric: total_time_s
+  objective_weights:
+    compute: 0.5
+    communication: 0.25
+    memory: 0.25
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  seed: 0
+  moves:
+    max_segment_ops: 8
+    max_layer_block_layers: 4
+    weights: {}
+  algorithm_params: {}
+search:
+  algorithm: enumerate
+  seed: 0
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  layer_weights:
+    strategy: 1
+    op: 0
+    hardware: 0
+  algorithm_params: {}
+cache:
+  mode: fast
+simulation:
+  use_cost_sidecar: false
+calibration:
+  validation_report: null
+sweep:
+  core_policy: fixed_dpus
+  knee_improvement_threshold: 0.05
+  pareto:
+    resource: total_physical_memory_bytes
+    direction: minimize
+  fields: {}
+output:
+  dir: ../../test-results/ceva-bench/strategy-pp32

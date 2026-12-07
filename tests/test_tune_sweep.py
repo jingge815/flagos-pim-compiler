@@ -168,7 +168,8 @@ def test_use_all_clusters_sets_dpu_count_and_validates_tp(tmp_path):
 
 
 def test_invalid_point_keeps_reason(tmp_path):
-    cfg = _config(tmp_path, fields={"num_pim_devices": [1, 2]})
+    # 基画像 8x8：设备数 8 保持合法形状，2 组不出白名单形状被拒。
+    cfg = _config(tmp_path, fields={"num_pim_devices": [8, 2]})
     result = run_sweep(cfg, None, _best(cfg), evaluate_fn=_evaluator())
     invalid = [point for point in result.points if point.status == "invalid"]
     assert len(invalid) == 1
@@ -248,6 +249,29 @@ def test_pareto_compares_within_source_and_maturity_groups(tmp_path):
         assert "parameter_sources" in payload
         assert payload["objective_direction"] == "minimize"
         assert payload["resource_direction"] == "minimize"
+
+
+def test_sweep_point_json_carries_selected_attempt(tmp_path):
+    """round13 问题3：扫描序列化必须带出最终选中的 attempt 目录。
+
+    sim_key 只标识输入内容，不等于本次选择的 attempt；执行器每个评估
+    新建随机 attempt，序列化丢弃 paths.sim_dir 会让聚合端用目录排序
+    替代结果身份。
+    """
+    from tune.sweep import SweepPoint
+    record = RoundRecord(
+        sequence=0, candidate_id="c", compile_key="c", sim_key="sk",
+        cache="fast", status="success",
+        result_maturity="model_prediction", state=None, score=1.0,
+        metrics={"total_time_s": 1.0},
+        paths={"sim_dir": str(tmp_path / "sim" / "sk" / "attempt-z9")})
+    point = SweepPoint(values={}, state=None, record=record,
+                       compile_fields_changed=False)
+    assert point.to_json()["sim_dir"].endswith("/sim/sk/attempt-z9")
+    # 失败/未执行点无身份可带，落空串而不是猜测。
+    empty = SweepPoint(values={}, state=None, record=None,
+                       compile_fields_changed=False)
+    assert empty.to_json()["sim_dir"] == ""
 
 
 def test_scanned_link_and_cycle_values_are_downgraded_to_assumption(tmp_path):

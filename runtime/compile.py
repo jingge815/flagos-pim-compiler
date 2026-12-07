@@ -9,6 +9,7 @@ import torch
 from torch.fx import GraphModule
 
 from comm.plan import build_comm_plan
+from contracts.dtypes import WeightResidency
 from contracts.graph_meta import SPEC_META_KEY
 from contracts.op_contract import DpuShard, PIMHardwareConfig
 from contracts.pim_tensor_spec import RedistributeEdge
@@ -258,6 +259,7 @@ def compile_llama2(
     request_kv_tokens: tuple[int, ...] | None = None,
     batch_size: int = 1,
     per_slot_prefill: bool = False,
+    weight_residency: WeightResidency | None = None,
 ) -> CompiledModel:
     """编译 Llama 的两张图，返回共享内存蓝图的命令计划。
 
@@ -266,6 +268,8 @@ def compile_llama2(
     槽数：prefill 导出 `[B,S]`、decode 导出 `[B,1]`，KV 布局按 B 槽规划。
     `per_slot_prefill=True` 且 B>1 时额外导出一张 `[1,S]` 逐槽图并构建
     B 份槽位平移的 prefill 计划（每步 M=S、KV 落本槽段，R21-02a）。
+    `weight_residency` 给了就按部署常驻位宽核算权重容量，只供仿真评估；
+    此时主机编排器不能执行（`build_execution_plan` 会拒绝）。
     """
     cfg = model.config
     prefill_gm = export_annotated_graph(
@@ -298,9 +302,9 @@ def compile_llama2(
         optimize_graph(per_slot_gm, wram_bytes=hardware.wram_bytes_per_dpu,
                        tp_width=strategy.tp_width, merge_shape_ops=single_stage)
 
-    prefill_edges = propagate_specs(prefill_gm, strategy)
-    decode_edges = propagate_specs(decode_gm, strategy)
-    per_slot_edges = (propagate_specs(per_slot_gm, strategy)
+    prefill_edges = propagate_specs(prefill_gm, strategy, weight_residency=weight_residency)
+    decode_edges = propagate_specs(decode_gm, strategy, weight_residency=weight_residency)
+    per_slot_edges = (propagate_specs(per_slot_gm, strategy, weight_residency=weight_residency)
                       if per_slot_gm is not None else [])
 
     # 门控 silu 折进 linear，A 路编译内核按 activation 参数算。必须放在
@@ -444,12 +448,20 @@ def write_weight_shards(gm: GraphModule, mem_plans: dict[int, DPUPlan], backend,
 
     `dpu_id_offset` 把写入目标平移到副本 g 的物理块（g×num_dpus）——
     mem_plans 键仍是副本 0 的基数（spec 查询按基数），缺省 0 即原行为。
+
+    按部署常驻位宽规划出来的权重区放的是压缩后的字节，数值类型的完整分片
+    写进去会越界压到 KV 区，所以这类蓝图只供仿真评估，到这里直接拒绝。
     """
     by_target = {n.target: n for n in gm.graph.nodes if n.op == "get_attr"}
     for dpu_id, plan in mem_plans.items():
         for name, off in plan.weight.items():
             node = by_target[name]
-            detail = node.meta[SPEC_META_KEY].shard_map[dpu_id]
+            spec = node.meta[SPEC_META_KEY]
+            if spec.residency_bits is not None:
+                raise ValueError(
+                    f"权重 {name} 按部署位宽 {spec.residency_bits} 常驻，权重区放不下"
+                    "数值类型的完整分片；压缩常驻的蓝图只用于仿真评估，不能由主机编排器执行")
+            detail = spec.shard_map[dpu_id]
             obj = gm
             for part in name.split("."):
                 obj = getattr(obj, part)

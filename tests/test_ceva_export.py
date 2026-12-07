@@ -2040,6 +2040,24 @@ def test_cli_ceva_strategy_must_match_cores(monkeypatch, capsys) -> None:
         assert exc.value.code == 2
 
 
+def test_cli_ceva_tp2_rejects_non_1024_window(monkeypatch, capsys) -> None:
+    """round21 问题3：tp2 只支持 1024 编译窗口，非法组合须走 argparse
+    的清晰报错（退出码 2），不能变成 NameError 栈回溯。"""
+    import sys
+
+    import pytest
+
+    from scripts import export_gml
+
+    monkeypatch.setattr(sys, "argv", [
+        "export_gml.py", "--ceva-reference", "/r", "--use-opcompiler",
+        "--num-ceva", "2", "--strategy", "tp2", "--ceva-max-seq", "256"])
+    with pytest.raises(SystemExit) as exc:
+        export_gml.main()
+    assert exc.value.code == 2
+    assert "只支持 --ceva-max-seq 1024 编译窗口" in capsys.readouterr().err
+
+
 def test_cli_ceva_passes_strategy_to_bundle(monkeypatch, tmp_path) -> None:
     """_main_ceva 把 strategy 透传给 export_ceva_bundle。"""
     from types import SimpleNamespace

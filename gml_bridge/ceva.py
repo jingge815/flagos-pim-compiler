@@ -696,10 +696,70 @@ def renumber_vendor_order(nodes, edges, *, sources, sinks, weight_params=None,
     return nodes, edges, new_params, new_specs
 
 
-def align_to_vendor(nodes, edges, vendor: VendorGraph) -> dict[int, str]:
+def _seq_dims_equal(ours, theirs, seq_pair) -> bool:
+    """逐位比较两个维度序列：各位相等，或我方为编译窗口、厂商为参考窗口 1024。
+
+    序列维（seq）随编译窗口变化，其余维度（如 head_dim=128）必须逐位相等，
+    按位判定避免「值碰巧等于窗口」的误映射。维度既可能是 '1x1x128x4096'
+    这类字符串，也可能是列表。
+    """
+    if isinstance(ours, str) and isinstance(theirs, str):
+        # 形状有两种文本形态：'1x1x128x4096' 与 '[1, 1, 128, 4096]'。
+        if ours.startswith("[") and theirs.startswith("["):
+            parts_o = [p.strip() for p in ours.strip("[]").split(",")]
+            parts_t = [p.strip() for p in theirs.strip("[]").split(",")]
+        else:
+            parts_o, parts_t = ours.split("x"), theirs.split("x")
+        if len(parts_o) != len(parts_t):
+            return False
+        ours, theirs = parts_o, parts_t
+    if not isinstance(ours, (list, tuple)) or not isinstance(theirs, (list, tuple)):
+        return ours == theirs
+    if len(ours) != len(theirs):
+        return False
+    our_seq, ref_seq = seq_pair
+
+    def _dim_equal(a, b) -> bool:
+        if a == b:
+            return True
+        try:
+            return int(a) == our_seq and int(b) == ref_seq
+        except (TypeError, ValueError):
+            return False
+
+    return all(_dim_equal(a, b) for a, b in zip(ours, theirs))
+
+
+def _seq_value_equal(ours, theirs, seq_pair) -> bool:
+    """字段值的窗口感知比较：先过 _normal 归一，再按容器递归、维度序列逐位。
+
+    标量整数允许「我方=编译窗口、厂商=参考窗口」（如 global_pooling_group_size
+    这类随序列长度走的组大小），其余标量严格相等。
+    """
+    ours, theirs = _normal(ours), _normal(theirs)
+    if isinstance(ours, dict) and isinstance(theirs, dict):
+        return ours.keys() == theirs.keys() and all(
+            _seq_value_equal(ours[k], theirs[k], seq_pair) for k in ours)
+    if isinstance(ours, (list, tuple)) and isinstance(theirs, (list, tuple)):
+        return _seq_dims_equal(list(ours), list(theirs), seq_pair)
+    if isinstance(ours, str) and isinstance(theirs, str):
+        looks_shape = (ours.startswith("[") and theirs.startswith("[")) \
+            or ("x" in ours and "x" in theirs)
+        if looks_shape:
+            return _seq_dims_equal(ours, theirs, seq_pair)
+    if isinstance(ours, int) and isinstance(theirs, int) \
+            and not isinstance(ours, bool) and not isinstance(theirs, bool):
+        return ours == theirs or (ours == seq_pair[0] and theirs == seq_pair[1])
+    return ours == theirs
+
+
+def align_to_vendor(nodes, edges, vendor: VendorGraph,
+                     seq_pair=None) -> dict[int, str]:
     """两张图按同一规则编号后逐 id 核对：op_type 与入边（源、形状）都要一致。
 
     返回 `我方 node_id -> 厂商语义键`，导入参数按它取厂商字节。
+    `seq_pair=(我方窗口, 参考窗口)` 时入边形状按位允许序列维差异（补编
+    非参考窗口的档位用），None 时形状严格相等（既有行为）。
     """
     ours_in = {}
     for e in edges:
@@ -709,6 +769,20 @@ def align_to_vendor(nodes, edges, vendor: VendorGraph) -> dict[int, str]:
         theirs_in.setdefault(dst, set()).add((src, dims))
     if len(nodes) != len(vendor.by_id):
         raise ValueError(f"节点数不一致：我方 {len(nodes)}，厂商 {len(vendor.by_id)}")
+    if seq_pair is not None:
+        # 把我方入边改写成窗口归一形态（仅用于比较）：同源同长的厂商边里
+        # 找逐位等价者，找不到保留原样让差异照常暴露。
+        rewritten = {}
+        for target, edge_set in ours_in.items():
+            normalized = set()
+            for src, dims in edge_set:
+                match = next(
+                    (t for t in theirs_in.get(target, set())
+                     if t[0] == src and _seq_dims_equal(dims, t[1], seq_pair)),
+                    None)
+                normalized.add(match if match is not None else (src, dims))
+            rewritten[target] = normalized
+        ours_in = rewritten
     keys: dict[int, str] = {}
     for node in nodes:
         key = vendor.by_id.get(node.node_id)
@@ -791,8 +865,12 @@ def _comparable(fields: dict) -> dict:
             if not k.startswith("pim_") and not _IGNORED_FIELD.match(k)}
 
 
-def check_fields(nodes, keys: dict[int, str], vendor: VendorGraph) -> list[str]:
-    """逐节点比对字段集合与取值（含嵌套块与 contraction），返回差异描述。"""
+def check_fields(nodes, keys: dict[int, str], vendor: VendorGraph,
+                 seq_pair=None) -> list[str]:
+    """逐节点比对字段集合与取值（含嵌套块与 contraction），返回差异描述。
+
+    `seq_pair` 语义同 `align_to_vendor`：形状列表里的序列维按位允许窗口差异。
+    """
     problems = []
     for node in nodes:
         entry = vendor.nodes[keys[node.node_id]]
@@ -814,7 +892,9 @@ def check_fields(nodes, keys: dict[int, str], vendor: VendorGraph) -> list[str]:
                 if (a is None) != (b is None):
                     problems.append(f"{node.node_id} {keys[node.node_id]} {key}: 我方 {a!r} 厂商 {b!r}")
                 continue
-            if _normal(a) != _normal(b):
+            equal = (_seq_value_equal(a, b, seq_pair) if seq_pair is not None
+                     else _normal(a) == _normal(b))
+            if not equal:
                 problems.append(f"{node.node_id} {keys[node.node_id]} {key}: 我方 {a!r} 厂商 {b!r}")
     return problems
 
@@ -1011,9 +1091,11 @@ def export_ceva_graph(model, spec: CevaGraphSpec, out_dir: Path, *,
     # 要在重编号之后：入口的「第一个读者」按厂商编号定。
     apply_vendor_conventions(nodes, edges, stage=spec.stage, heads=spec.slots.heads)
     if vendor_align:
-        keys = align_to_vendor(nodes, edges, vendor)
+        # 非参考窗口的档位（如补编 prefill=128）：形状按位允许序列维差异。
+        seq_pair = (spec.slots.seq, 1024) if spec.slots.seq != 1024 else None
+        keys = align_to_vendor(nodes, edges, vendor, seq_pair=seq_pair)
         publish_vendor_labels(nodes, keys, vendor)
-        problems = check_fields(nodes, keys, vendor)
+        problems = check_fields(nodes, keys, vendor, seq_pair=seq_pair)
         if problems:
             raise ValueError(f"{len(problems)} 处字段与厂商不一致，首条：{problems[0]}")
 
@@ -1266,13 +1348,14 @@ def opcompiler_revision() -> str:
 
 
 def generation_digest(model, calibration, *, revision: str, opcompiler: str,
-                      use_opcompiler: bool) -> str:
-    """影响生成结果的输入摘要：checkpoint、整模型标定、两端编译器版本与是否接算子编译器。
+                      use_opcompiler: bool, max_seq: int = 1024) -> str:
+    """影响生成结果的输入摘要：checkpoint、整模型标定、两端编译器版本、是否接算子编译器与编译窗口。
 
-    同一个包里的图必须同一口径：prefill 写 cache 与 decode 读 cache 用的是同一个 scale。
+    同一个包里的图必须同一口径：prefill 写 cache 与 decode 读 cache 用的是同一个 scale，
+    编译窗口（max_seq）决定图的形状身份，不同窗口的图不能混在一个包里。
     """
     digest = hashlib.sha256(
-        f"{revision}|{opcompiler}|{use_opcompiler}|{calibration.kv}".encode())
+        f"{revision}|{opcompiler}|{use_opcompiler}|{max_seq}|{calibration.kv}".encode())
     tensors = [t for _, t in sorted(model.state_dict().items())] + list(calibration.head_inputs)
     for tensor in tensors:
         digest.update(tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
@@ -1281,13 +1364,15 @@ def generation_digest(model, calibration, *, revision: str, opcompiler: str,
 
 def export_ceva_bundle(model, reference_root: Path, out_dir: Path,
                        targets, *, use_opcompiler: bool = True, log=print,
-                       calibration=None, strategy: str | None = None) -> Path:
+                       calibration=None, strategy: str | None = None,
+                       max_seq: int = 1024) -> Path:
     """逐图导出并写 `bundle.json`。已完成的图在清单里登记，中断后重跑会覆盖。
 
     `calibration`（`quant.calibration.LlamaCalibration`）是整模型标定结果：每张层子图取
     本层的 KV scale，输出头取 final norm 的输入作标定样本。不给则在本模型上现标定。
     `strategy` 是级联策略：None/single 走单核旧行为；pp2 追加 cascade 节（层段均分、
-    lm_head 归末核），65 图本身不变。
+    lm_head 归末核），65 图本身不变。`max_seq` 是编译窗口（prefill Tq=decode KV 窗口），
+    非 1024 的窗口用于补编其他形状档位，一个包内只允许一种窗口。
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1302,12 +1387,13 @@ def export_ceva_bundle(model, reference_root: Path, out_dir: Path,
     manifest.update(schema_version=1, reference_root=str(reference_root), complete=False)
     # 先把 complete=false 落盘：本次在第一张图前失败也不能留下旧的 true。
     _write_manifest(manifest_path, manifest)
-    slots = CompileSlots.from_config(model.config, max_seq=1024)
+    slots = CompileSlots.from_config(model.config, max_seq=max_seq)
     if calibration is None:
         calibration = calibrate_model(model)
     opcompiler = opcompiler_revision() if use_opcompiler else "not-used"
     digest = generation_digest(model, calibration, revision=revision,
-                               opcompiler=opcompiler, use_opcompiler=use_opcompiler)
+                               opcompiler=opcompiler, use_opcompiler=use_opcompiler,
+                               max_seq=max_seq)
     # 口径变了只能整包重导：保留下来的旧图会和新图用不同的 scale 读写同一块 cache。
     kept_graphs = [g for g in manifest["graphs"]
                    if (g["stage"], g["layer_id"]) not in set(targets)]

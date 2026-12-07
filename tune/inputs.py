@@ -451,8 +451,10 @@ def _request_bound(request) -> RequestBound:
     initial = request.initial_kv_length
     initial = 0 if initial is None else int(initial)
     if request.is_prefill:
+        padded = getattr(request, "padded_query_length", None)
         return RequestBound(prompt_tokens=tokens, output_tokens=output,
-                            initial_kv=initial)
+                            initial_kv=initial,
+                            padded_prompt_tokens=0 if padded is None else int(padded))
     # decode 请求的 prefill 已经发生，本次前向只处理 1 个 token。
     return RequestBound(prompt_tokens=0, output_tokens=output,
                         initial_kv=max(initial, request.seq_len, tokens))

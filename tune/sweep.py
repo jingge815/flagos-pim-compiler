@@ -62,6 +62,10 @@ class SweepPoint:
             "candidate_id": None if self.record is None else self.record.candidate_id,
             "compile_key": None if self.record is None else self.record.compile_key,
             "sim_key": None if self.record is None else self.record.sim_key,
+            # 最终选中的 attempt 目录（round13 问题3）：sim_key 只标识输入
+            # 内容，聚合端须按它定位本次结果，不能按目录名猜。
+            "sim_dir": ("" if self.record is None
+                        else self.record.paths.get("sim_dir", "")),
             "metrics": {} if self.record is None else dict(self.record.metrics),
             "objective_direction": self.objective_direction,
             "resource_direction": self.resource_direction,

@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Literal
 
-from contracts.dtypes import validate_dtype
+from contracts.dtypes import RESIDENCY_BITS, validate_dtype
 from contracts.gml_quant import QuantLayout
 from contracts.mem_layout import check_elem_strides
 
@@ -80,12 +80,20 @@ class PIMTensorSpec:
     # 注意 dtype 是 FX 图这一层的数值类型（DQ 载体是 alias，所以继承源的类型），
     # 不是 GML 缓冲落盘类型 —— 后者由 gml_bridge 的 _stamp_dtypes 按 GML 语义补。
     quant: QuantLayout | None = None       # 量化布局；None = 未量化
+    # 部署时在器件本地存储里的常驻位宽，只给常驻 DPU 的权重；None 表示按 dtype 占满。
+    residency_bits: int | None = None
 
     def validate(self) -> None:
         self.placement.validate()
         if self.reduce_type != self.placement.reduce_type:
             raise ValueError("spec reduce_type must match placement reduce_type")
         self._validate_dtype()
+        if self.residency_bits is not None:
+            if self.residency_bits not in RESIDENCY_BITS:
+                raise ValueError(
+                    f"residency_bits={self.residency_bits!r} 不在 {sorted(RESIDENCY_BITS)}")
+            if self.device != "dpu" or self.residency != "pinned":
+                raise ValueError("residency_bits 只能标在常驻 DPU 的权重上")
         if self.device == "host":
             if self.shard_map:
                 raise ValueError("host spec must have an empty shard_map")

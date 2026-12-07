@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
@@ -208,6 +209,9 @@ def compile_key(cfg: TuneConfig, inputs: TuneInputs, state: TuneState) -> str:
         "request_kv_tokens": list(request_peaks),
         "max_inflight_requests": _max_inflight_requests(
             cfg, state, len(request_peaks)),
+        # 权重常驻位宽进编译身份：它改容量门禁结论与放置蓝图的权重区大小。
+        "weight_residency": (None if cfg.model.weight_residency is None
+                             else cfg.model.weight_residency.to_payload()),
         "strategy": {
             "num_dpus": state.strategy.num_dpus,
             "num_stages": state.strategy.num_stages,
@@ -225,10 +229,10 @@ def compile_key(cfg: TuneConfig, inputs: TuneInputs, state: TuneState) -> str:
 
 def sim_key(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
             compile_key_value: str, replay_placement: Path | None = None) -> str:
-    """仿真键：编译键 + 完整画像、S 源码、基配置与轨迹窗口。"""
+    """仿真键：编译键 + 完整画像、S 源码、基配置、轨迹窗口与代价来源。"""
     base = resolve_base_genesim_config(state.profile, cfg.profile_path)
     payload = {
-        "version": 1,
+        "version": 2,
         "compile_key": compile_key_value,
         "replay_placement_sha256": (
             None if replay_placement is None
@@ -242,6 +246,14 @@ def sim_key(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
         "trace_sha256": inputs.trace_sha256,
         "placement": _canonical(_placement_payload(cfg)),
         "cost_sidecar": cfg.simulation.use_cost_sidecar,
+        # 代价来源身份（round07 问题2）：vendor sidecar 的当前内容与规范化
+        # 设备系数都是仿真结果的一级输入——换 sidecar、同路径换内容或改系数
+        # 都必须换键重跑，只有内容完全相同才允许复用旧结果。
+        "vendor_phase_sha256": (
+            None if cfg.simulation.vendor_phase_file is None
+            else file_sha256(Path(cfg.simulation.vendor_phase_file))),
+        "vendor_device_factors": _canonical(dict(sorted(
+            (cfg.simulation.vendor_device_factors or {}).items()))),
         "validation_report_sha256": (
             None if cfg.calibration.validation_report is None
             else file_sha256(cfg.calibration.validation_report)),
@@ -742,6 +754,16 @@ def build_sim(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
         # 输出位置固定为本次 attempt；严格重放另用输入字段，两者不再混用。
         "effective_placement_file": str(sim_dir / "effective_placement.json"),
     }
+    if cfg.simulation.vendor_phase_file is not None:
+        # phase 域扫描接线（round06 问题5）：sidecar 与设备对齐系数随
+        # 扫描点进生效 conf；genesim 装载端校验运行域（Engine/精度）。
+        scheduler["vendor_phase_file"] = str(cfg.simulation.vendor_phase_file)
+        scheduler["vendor_device_factors"] = dict(
+            cfg.simulation.vendor_device_factors)
+    # 画像下发的 scheduler 键（vendor_phase_scaling，扫描点值）合并进
+    # 本侧调度键：直接整段覆盖会把画像携带的换算档丢掉，契约校验
+    # （生效配置 vs expected 树）随即拒载。
+    scheduler = {**overrides.get("scheduler", {}), **scheduler}
     overrides["scheduler"] = scheduler
     if replay_placement is not None:
         overrides["scheduler"]["replay_placement_file"] = str(replay_placement)
@@ -776,6 +798,9 @@ def build_sim(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
     if cfg.simulation.use_cost_sidecar:
         binding_artifacts["cost_sidecar_sha256"] = file_sha256(
             artifacts.cost_sidecar)
+    if cfg.simulation.vendor_phase_file is not None:
+        binding_artifacts["vendor_phase_sha256"] = file_sha256(
+            cfg.simulation.vendor_phase_file)
     contract = {
         "schema_version": 3,
         "profile_sha256": state.profile.profile_sha256(),
@@ -814,6 +839,12 @@ def build_sim(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
     overrides["scheduler"]["hardware_profile_file"] = str(contract_path)
     overrides["scheduler"]["hardware_profile_sha256"] = file_sha256(contract_path)
     resolved = base.override(**overrides).resolved_config()
+    if cfg.simulation.vendor_phase_file is not None:
+        # 系数记录必须整体替换（round12 问题2 同族旁路）：override 的深
+        # 合并会把扫描点只声明部分字段的记录与基础 conf 的记录按字段
+        # 杂交——继承的 M1 摘要/证据字段会拼出从未标定过的混合身份。
+        resolved["scheduler"]["vendor_device_factors"] = dict(
+            cfg.simulation.vendor_device_factors)
     config_path = sim_dir / "config.yaml"
     config_path.write_text(yaml.safe_dump(resolved, sort_keys=False))
     manifest = {
@@ -1018,8 +1049,8 @@ def _request_kv_tokens(requests) -> tuple[int, ...]:
     tokens = []
     for bound in requests:
         if bound.prompt_tokens > 0:
-            # prefill 的峰值出现在生成阶段：initial + prompt + output - 1。
-            value = (bound.initial_kv + bound.prompt_tokens
+            # prefill 的峰值出现在生成阶段：initial + 补齐后 prompt + output - 1。
+            value = (bound.initial_kv + bound.kv_prompt_tokens
                      + max(0, bound.output_tokens - 1))
         else:
             value = bound.initial_kv + bound.output_tokens
@@ -1052,7 +1083,7 @@ def _real_compile(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
     strategy = build_strategy(state, model_dims(inputs.model_dir))
     plan = _fixed_partition_plan(state)
     request_kv_tokens = _request_kv_tokens(inputs.trace.requests)
-    return export_placement_for_strategy(
+    result = export_placement_for_strategy(
         model, inputs.ir_path, out_dir,
         strategy=strategy, plan=plan,
         hw=state.profile.to_hw_budget(),
@@ -1066,7 +1097,15 @@ def _real_compile(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
         request_kv_tokens=request_kv_tokens,
         max_concurrent_requests=_max_inflight_requests(
             cfg, state, len(request_kv_tokens)),
+        weight_residency=cfg.model.weight_residency,
     )
+    # 编译产物只是磁盘路径，此后仿真不再需要 7B 权重；进程内常驻
+    # ~14GB/条会把 22 条并行泳道钉在 ~350GB（两次发射期整机崩溃的
+    # 根因），多候选搜索重编译时按需重载。
+    _MODEL_CACHE.clear()
+    del model
+    gc.collect()
+    return result
 
 
 def _real_refine(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
@@ -1427,8 +1466,10 @@ def _publish_sim_complete(
             raise RuntimeError(f"仿真完成清单缺少必需产物 {role}：{path}")
         files[role] = file_sha256(path)
     # trace 必须与最终执行图一一对应：挂 PU 的算子有 trace，其余没有。
-    for op_id, path in _completion_traces(root).items():
-        files[path.relative_to(root).as_posix()] = file_sha256(path)
+    # 逐相位产物让同一算子有多份 trace，全部登记。
+    for paths in _completion_traces(root).values():
+        for path in paths:
+            files[path.relative_to(root).as_posix()] = file_sha256(path)
     payload = {
         "schema_version": 1,
         "complete": True,
@@ -1452,17 +1493,18 @@ def _publish_sim_complete(
     os.replace(tmp, target)
 
 
-def _completion_traces(attempt: Path) -> dict[int, Path]:
-    """按算子编号索引完成清单里的 pim trace；重复或非法命名直接拒绝。"""
-    traces: dict[int, Path] = {}
+def _completion_traces(attempt: Path) -> dict[int, list[Path]]:
+    """按算子编号归并完成清单里的 pim trace；非法命名直接拒绝。
+
+    逐相位产物（prefill、decode 各档）让同一算子有多份 trace，是合法
+    形态；覆盖判据按编号集合，登记文件取全部轨迹。
+    """
+    traces: dict[int, list[Path]] = {}
     for path in sorted(Path(attempt).glob("pim_traces/op_*.pim_trace")):
         match = _SIM_TRACE_NAME.fullmatch(path.name)
         if match is None:
             raise RuntimeError(f"pim trace 文件名无法解析算子编号：{path.name}")
-        op_id = int(match.group(1))
-        if op_id in traces:
-            raise RuntimeError(f"算子 {op_id} 有多份 pim trace，无法确认执行图覆盖")
-        traces[op_id] = path
+        traces.setdefault(int(match.group(1)), []).append(path)
     return traces
 
 
@@ -1634,7 +1676,8 @@ def _validate_completion_payload(
     registered = {
         role for role in files if role.startswith("pim_traces/")}
     actual = {
-        path.relative_to(attempt).as_posix() for path in traces.values()}
+        path.relative_to(attempt).as_posix()
+        for paths in traces.values() for path in paths}
     if registered != actual:
         raise RuntimeError(
             "仿真完成清单登记的 trace 与磁盘上的 trace 集合不一致")

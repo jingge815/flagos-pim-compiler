@@ -1,0 +1,81 @@
+ts	phase	decision	why	evidence	result
+2026-11-25T21:45:32	W0	任务 worktree 就绪	每仓一个任务级 worktree，子任务不建	flagos-pim-compiler:main@1ec124f; genesim:fjg-dev@e7c2020; FlagTree:develop@a53187033	ok
+2026-11-25T21:48:25	S0	prompt 锐化完成	更深而非更大	/home/jgfeng/.cache/devflow/runs/phase-op-eval/20261125-214532-3254379/sharpened.md	ok
+2026-11-25T22:09:29	S1	需求文档门禁通过	含核心目标与验收标准	request-phase-op-eval-20261125.md	ok
+2026-11-25T22:09:29	S2	设计模式：single	任务配置指定	panel.arena 条目 2	single
+2026-11-25T22:40:25	S2	设计自评审第 1 轮完成	重读代码+对照核心目标+就地修复	design-phase-op-eval-20261125.md	ok
+2026-11-25T23:05:19	S2	设计自评审第 2 轮完成	重读代码+对照核心目标+就地修复	design-phase-op-eval-20261125.md	ok
+2026-11-25T23:19:08	S2	设计自评审第 3 轮完成	重读代码+对照核心目标+就地修复	design-phase-op-eval-20261125.md	ok
+2026-11-25T23:19:08	S2	设计文档门禁通过	含任务拆分（DAG 检查由评审阶段把关）	design-phase-op-eval-20261125.md	ok
+2026-11-26T00:40:00	S3	T1-T7 完成	TDD 逐单元推进；schema/采集/映射/装载/注入/conf 七单元全绿	contracts/vendor_phase.py + genesim 两仓改动	ok
+2026-11-26T00:45:00	S3	I1 dma 重叠口径	实测 68/422 层四类 dma 和>总量，删除 dma≤engine 契约（T1 偏差）	contracts/vendor_phase.py	ok
+2026-11-26T00:46:00	S3	I2 out_of_domain_ops	实测图域外 final norm 无层可映射，单列显式类别保端到端可闭合（T2 偏差，Q2 待拍板）	genesim_bridge/phase_mapping.py	marked
+2026-11-26T00:47:00	S3	I3 vendor 黑盒豁免峰值带宽断言	外部实测字节数不受内部模型不变量约束（T1 偏差）	genesim/src/vpu/vpu.py	ok
+2026-11-26T00:55:00	S3	T8-T10 完成	编排开关/端到端/对照脚本与冻结资产全绿	scripts/run_full_pipeline.py + vendor_phase_gt/	ok
+2026-11-26T01:00:00	S3	U9 冻结重放路径	端到端以同源三件套冻结重放跑通；--vendor-compile 代码保留不现场执行（License/只读区/小时级）	test-results/vendor_phase_gt/	marked
+2026-11-26T03:19:08	S3	阶段失败安全暂停	FlowStop/LoopStop	/home/jgfeng/.cache/devflow/runs/phase-op-eval/20261125-214532-3254379	[S3] TDD 实施 tdd-implement 调用失败：[worker.code] 调用超时（14400 秒）
+2026-11-26T03:19:33	watchdog	看门狗结束	心跳/存活性监控，无事故	watchdog-report-phase-op-eval.md	ok
+2026-11-26T03:19:45	W0	任务 worktree 就绪	每仓一个任务级 worktree，子任务不建	flagos-pim-compiler:main@1ec124f; genesim:fjg-dev@e7c2020; FlagTree:develop@a53187033	ok
+2026-11-26T03:34:11	review	round 1 评审完成	评审-修复自动迭代	review-phase-op-eval-20261126-round01.md	严重 1｜高 0｜中 2｜低 4
+2026-11-26T05:44:13	fix	round 1 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-26T05:54:39	review	round 2 评审完成	评审-修复自动迭代	review-phase-op-eval-20261126-round02.md	严重 0｜高 0｜中 0｜低 2
+2026-11-26T06:03:58	fix	round 2 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-26T06:11:02	S4	评审修复迭代通过	阻塞级清零后修完剩余问题	loop-config=loop-config.toml	ok；技术文档已生成
+2026-11-26T06:11:02	flow	全流程完成	一键 prompt→需求→设计→TDD→评审→技术文档	/home/jgfeng/.cache/devflow/runs/phase-op-eval/20261126-031945-3738999	ok
+2026-11-26T06:11:15	watchdog	看门狗结束	心跳/存活性监控，无事故	watchdog-report-phase-op-eval.md	ok
+2026-11-26T07:05:00	post	S3 超时处置：清进程、停老看门狗、stage 超时 240→420min、--resume	S3 内含两次全量回归（首次 2h07），4 小时上限不够	/tmp/.../b8xe3j3xg.output 安全暂停记录；resume 后 S3 门禁满足直入 S4	ok
+2026-11-26T07:58:00	post	用户拍板 Q1-Q7/K4/K5：Q1 重编、K5 重跑、其余接受现状	用户逐项裁决待确认事项	docs/implement-phase-op-eval-20261125.md 6.1 拍板记录	ok
+2026-11-26T07:58:00	Q1	现场厂商编译重编冻结基准（--vendor-compile ours_20261126）	验证厂商产物可现场复现，摆脱冻结基准依赖	run_full_pipeline 退出码 0；P2 编译 25s 成功；total_time_s=130.140 与冻结重放一致；见 implement 4.3.3	ok
+2026-11-26T07:58:00	K5	run_all.sh 双精化并行改串行并 --force 重跑核销	并行精化竞争共享编译缓存致 224 个 TP GEMM 系数漂移（870 vs 813）	genesim/run_all.sh diff；重跑结果见 implement 4.3.4	进行中
+2026-11-26T08:50:00	K5	串行化重跑核销结果：部分达成，新发现 K6（缓存状态演化致漂移）	串行化正确但 total≈870 未回 813 基准，pimir hash 003b0f8f96cc≠03b23b05e483，Q1 刚跑过全流程改变了缓存状态	implement 4.3.4；run_all.sh diff	部分关闭
+2026-11-28T14:13:36	review	round 3 评审完成	评审-修复自动迭代	review-phase-op-eval-20261128-round03.md	严重 2｜高 6｜中 1｜低 0
+2026-11-28T16:20:00	R3.1	round03 九项评审问题全部确认并修复（双档引用契约/带宽单位/身份绑定/双档主入口/结构计费/画像同步/画像切换/对照器按档/techdoc 刷新）	逐条以代码证据或复现确认后按根因修复	review-phase-op-eval-20261128-round03.md; implement 7.1 round03 各行	ok
+2026-11-28T16:20:00	R3.2	P2 默认编 decode+prompt 双图（偏离 design §4.4/U10 的单图默认）	完整负载需双档，评审 round03 问题4 判定单图默认是缺口	implement 5.2 偏差表	报备
+2026-11-28T16:20:00	R3.3	v1/v2 验证数字废止、另起 v3 复测（71.880s/112.466 tok/s 全词元）	32 Gbit/s 单位错误与结构归零双双失真，不回写改历史产物	implement 4.3.5、Q9	报备
+2026-11-28T16:20:14	fix	round 3 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-28T16:51:01	review	round 4 评审完成	评审-修复自动迭代	review-phase-op-eval-20261128-round04.md	严重 3｜高 4｜中 3｜低 0
+2026-11-28T18:40:00	R4.1	round04 十项评审问题全部确认并修复（形状身份全链贯通/场景入口统一/双工显式/聚合可重算/逐算子身份/Host 来源分域/报告分域与负载守卫/DMA 搬运数/INT8 核数/资产白名单）	逐条以代码证据或复现确认后按根因修复	review-phase-op-eval-20261128-round04.md; implement 7.1 round04 各行	ok
+2026-11-28T18:40:00	R4.2	sidecar 契约升 v2（结构化引用+形状身份+逐档 provenance+逐算子身份），prefill/decode 互退与 stage_fallbacks 台账废止	设计 4.1/4.3 契约本身不完整（评审 round04 问题1/4 判定根因在设计层），按评审方向补齐；形状门适用域口径（decode KV+查询≤kv_slots、prefill 初始 KV=0）为实现裁定列 Q11 追认	implement 5.2 偏差表、Q11	报备
+2026-11-28T18:40:00	R4.3	v3 复测数字废止（形状盲用）、另起 v4 形状匹配复测（16.290s/126.830 tok/s 全词元）	十个输入长度全≠1024，新契约下被运行时形状门拒绝；不回写改历史产物	implement 4.3.6、Q12	报备
+2026-11-28T18:40:00	R4.4	当前域六类扫描矩阵与旧链路同负载对照未执行（各约十小时级/50 分钟）	无人值守分钟级纪律不允许；跨域矛盾已删除、缺口显式登记不编造	implement Q10、7.2 round04 取舍	待排期
+2026-11-28T18:23:36	fix	round 4 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-28T18:45:04	review	round 5 评审完成	评审-修复自动迭代	review-phase-op-eval-20261128-round05.md	严重 2｜高 5｜中 2｜低 0
+2026-11-28T20:07:41	fix	round 5 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-28T20:36:43	review	round 6 评审完成	评审-修复自动迭代	review-phase-op-eval-20261128-round06.md	严重 2｜高 4｜中 1｜低 1
+2026-11-28T21:41:14	fix	round 6 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-28T22:04:47	review	round 7 评审完成	评审-修复自动迭代	review-phase-op-eval-20261128-round07.md	严重 1｜高 4｜中 1｜低 1
+2026-11-28T23:23:01	review	round 8 评审完成	评审-修复自动迭代	review-phase-op-eval-20261128-round08.md	严重 2｜高 1｜中 2｜低 0
+2026-11-29T00:12:55	fix	round 8 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T00:36:55	review	round 9 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round09.md	严重 1｜高 2｜中 1｜低 0
+2026-11-29T01:44:22	fix	round 9 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T02:08:21	review	round 10 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round10.md	严重 1｜高 3｜中 1｜低 0
+2026-11-29T02:50:47	fix	round 10 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T03:06:12	review	round 11 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round11.md	严重 1｜高 1｜中 2｜低 0
+2026-11-29T03:40:29	fix	round 11 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T03:54:42	review	round 12 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round12.md	严重 0｜高 2｜中 2｜低 0
+2026-11-29T04:41:20	fix	round 12 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T04:57:42	review	round 13 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round13.md	严重 0｜高 1｜中 3｜低 1
+2026-11-29T05:24:55	fix	round 13 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T05:41:35	review	round 14 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round14.md	严重 0｜高 3｜中 2｜低 1
+2026-11-29T06:07:39	fix	round 14 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T06:22:07	review	round 15 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round15.md	严重 0｜高 3｜中 2｜低 1
+2026-11-29T06:49:25	fix	round 15 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T07:06:03	review	round 16 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round16.md	严重 0｜高 2｜中 1｜低 0
+2026-11-29T07:18:27	review	round 17 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round17.md	严重 0｜高 2｜中 1｜低 1
+2026-11-29T08:13:12	fix	round 17 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T08:27:00	review	round 18 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round18.md	严重 0｜高 2｜中 0｜低 0
+2026-11-29T08:56:04	fix	round 18 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T09:12:54	review	round 19 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round19.md	严重 0｜高 2｜中 2｜低 0
+2026-11-29T09:50:24	fix	round 19 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T10:03:58	review	round 20 评审完成	评审-修复自动迭代	review-phase-op-eval-20261129-round20.md	严重 0｜高 2｜中 1｜低 0
+2026-11-29T10:48:59	fix	round 20 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-11-29T11:10:00	Q10裁决	基准路线=补编非1024 prefill档+设备校准	用户拍板（AskUserQuestion）	会话记录 2026-11-29	ok
+2026-11-29T11:10:00	Q10裁决	黑盒扫描=参数化换算显式实验模式	用户拍板（AskUserQuestion）	会话记录 2026-11-29	ok
+2026-11-29T11:24:00	补编档位	prefill=128 被厂商 L1A 分析器拒绝，改 256	退出码1无详情+厂商错误处理 NameError 掩码；256 同管线 266s 成功	gc_w13 processing log; ours_in256_20261129	ok
+2026-11-29T11:44:00	换算模型	分量权重 w_dma=dma/engine 截[0,1]，编译点 1250MHz/202.5GB/s 恒等	身份锚点不可破坏	vpu._vendor_phase_metrics + TestVendorPhaseScaling 9例	ok
+2026-11-29T11:52:00	矩阵形态	单点并行（64r 单点约5.6h墙钟，22点同时跑）	多点串行单lane需45h+	旧域基线实测 20:38→05:28≈9h; phase 域单请求 257 forwards=5m14s	ok
+2026-12-04T21:51:31	review	round 21 评审完成	评审-修复自动迭代	review-phase-op-eval-20261204-round21.md	严重 0｜高 2｜中 2｜低 1
+2026-12-04T23:31:17	fix	round 21 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-12-05T00:13:38	review	round 23 评审完成	评审-修复自动迭代	review-phase-op-eval-20261205-round23.md	严重 0｜高 0｜中 2｜低 2
+2026-12-05T00:38:11	fix	round 23 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
+2026-12-07T15:40:00	产物入库裁决	test-results 整体不入库	交付白名单加入后无一文件入库，评测路径每次重扫都变，入库只增历史噪声；证据改为仓外归档	docs/ceva-bench-evidence-policy-20261207.md; /data2/jgfeng_data2/ywci/evidence-archive/20261207	已实施

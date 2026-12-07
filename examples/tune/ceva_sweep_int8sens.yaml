@@ -1,0 +1,137 @@
+# INT8 敏感性对照（单点，成本缩放口径、非量化链路实测）：
+# 计算单价回到拟合的 INT8 网格值（/4）、DMA 斜率减半（int8 字节减半
+# 等效）、multipliers ×4（32K INT8 网格）。证据：analyzer 实测
+# 32,768 MAC/cycle 与量化打包字节。
+version: 1
+run_name: ceva-sweep-int8sens
+model:
+  model_dir: null
+  ir: null
+  prefill_seq_len: 128
+  max_seq: null
+  trace:
+    path: ../../../genesim/traces/ceva_bench_64r_in128_out256.json
+    num_requests: 64
+    synthetic: null
+profile:
+  path: ../../contracts/profiles/ceva_64core_1e.json
+optimization:
+  constant_fold: true
+  cse: true
+  dce: true
+  loop_tiling: true
+space:
+  strategy:
+    enabled: true
+    num_dpus:
+    - 64
+    num_stages:
+    - 4
+  op:
+    enabled: true
+    num_tasklets:
+    - 4
+  optimization:
+    enabled: false
+    field: cse
+    values:
+    - true
+  hardware:
+    enabled: false
+    fields: {}
+placement:
+  enabled: false
+  algorithm: simulated_annealing
+  evaluation_backend: pipeline
+  validation_backend: pipeline
+  objective_metric: total_time_s
+  objective_weights:
+    compute: 0.5
+    communication: 0.25
+    memory: 0.25
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  seed: 0
+  moves:
+    max_segment_ops: 8
+    max_layer_block_layers: 4
+    weights: {}
+  algorithm_params: {}
+search:
+  algorithm: enumerate
+  seed: 0
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  layer_weights:
+    strategy: 1
+    op: 0
+    hardware: 0
+  algorithm_params: {}
+cache:
+  mode: fast
+simulation:
+  use_cost_sidecar: false
+  # phase 域接线（round06 问题5、round07 问题5 补注）：填 vendor phase
+  # sidecar 路径即按厂商实测黑盒代价评估扫描点（设备对齐系数随档写
+  # vendor_device_factors）。注意三点：①vendor 命中的 Engine 内黑盒时延
+  # 按 sidecar 自带的 GS 编译频率（1250 MHz）换算，不读本扫描的 genesim
+  # 时钟/周期表——硬件档位敏感性须逐档 GS 编译的 sidecar（Q10 裁决路径
+  # A）或经设计与实测验证的参数化转换，直接把本文件的旧 cycle_costs 扫
+  # 描值配上 sidecar 只会改变未命中算子的代价；②当前双档 sidecar 只编了
+  # prefill=1024/decode 窗口 1024 的形状，本基准（in128/out256）会被运行
+  # 时形状门拒绝；③sidecar 是 4e/FP16 编译域，本文件 1e 画像配它会被告
+  # 装端运行域校验拒绝——补编 128 档/1e 档或冻结新基准的裁决见
+  # implement-phase-op-eval Q10，裁决前本键保持 null 走旧链路。
+  vendor_phase_file: null
+  vendor_device_factors: {}
+calibration:
+  validation_report: null
+sweep:
+  fields:
+    cycle_costs:
+    - LOAD: 12
+      STORE: 10
+      MAC: 0.000244140625
+      MUL: 1
+      REDUCE: 20
+      LUT: 6
+      QUANT: 4
+      GELU: 8
+      SILU: 6
+      RSQRT: 8
+      CONTEXT_MAC: 0.0009765625
+      SCORE_MAC: 0.0009765625
+      SCORE_TILE: 0
+      CONTEXT_TILE: 0
+      CONTEXT_SETUP: 0
+      SOFTMAX_SETUP: 0
+      GELU_SETUP: 0
+      SILU_SETUP: 0
+      RMSNORM_SETUP: 0
+      ROPE: 8
+      GATHER: 10
+      TRANSPOSE: 2
+      RESHAPE: 1
+      CONCAT: 2
+      SPLIT: 2
+      MASK: 2
+      LOADN: 37.414753066320955
+      STOREN: 0.3122843058080528
+      LOADN_PER_BYTE: 0.0065353319496504
+      STOREN_PER_BYTE: 0.015163344625890396
+      LOOP_BEGIN: 1
+      LOOP_BEGIN_INDIRECT: 1
+      LOOP_BEGIN_INDIRECT_LONG: 1
+      LOOP_END: 1
+      SYNC: 3
+    multipliers:
+    - 32768
+  core_policy: fixed_dpus
+  knee_improvement_threshold: 0.05
+  pareto:
+    resource: total_physical_memory_bytes
+    direction: minimize
+output:
+  dir: ../../test-results/ceva-bench/sweep-int8sens

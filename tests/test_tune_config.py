@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from contracts.dtypes import WeightResidency
 from contracts.op_contract import PimOptimizations
 from tune.config import (
     RequestBound,
@@ -100,6 +101,26 @@ def test_unknown_top_level_field_is_rejected(tmp_path):
     def mutate(data):
         data["mystery"] = 1
     with pytest.raises(ValueError, match="未知字段"):
+        load_config(write_config(tmp_path, mutate))
+
+
+def test_weight_residency_is_parsed_into_model_config(tmp_path):
+    def mutate(data):
+        data["model"]["weight_residency"] = {"linear": 4, "lm_head": 8, "embedding": 8}
+    cfg = load_config(write_config(tmp_path, mutate))
+    assert cfg.model.weight_residency == WeightResidency()
+    # 不写就是 None：权重按数值类型占满。
+    plain = load_config(write_config(tmp_path))
+    assert plain.model.weight_residency is None
+    # 生效配置只在给了策略时带这个键，未给时与原来逐字节一致。
+    assert cfg.to_json()["model"]["weight_residency"] == {"linear": 4, "lm_head": 8, "embedding": 8}
+    assert "weight_residency" not in plain.to_json()["model"]
+
+
+def test_weight_residency_rejects_unknown_bits(tmp_path):
+    def mutate(data):
+        data["model"]["weight_residency"] = {"linear": 4, "lm_head": 8, "embedding": 16}
+    with pytest.raises(ValueError, match="不在"):
         load_config(write_config(tmp_path, mutate))
 
 
@@ -346,7 +367,10 @@ def test_legal_128core_candidate_survives_base_profile_precheck(tmp_path):
         data["space"]["strategy"] = {
             "enabled": True, "num_dpus": [128], "num_stages": [16]}
         data["space"]["hardware"] = {
-            "enabled": True, "fields": {"clusters_per_device": [64, 128]}}
+            "enabled": True,
+            # 形状契约按 (设备×簇) 白名单校验；128 核合法形状是 1x128。
+            "fields": {"num_pim_devices": [1],
+                       "clusters_per_device": [64, 128]}}
     path = write_config(tmp_path, mutate)
     (tmp_path / "model" / "config.json").write_text(json.dumps({
         "num_attention_heads": 64, "num_key_value_heads": 8,
@@ -571,3 +595,58 @@ def test_frozen_optimization_layer_takes_exactly_one_value(tmp_path):
 
     with pytest.raises(ValueError, match="冻结"):
         load_config(write_config(tmp_path, mutate))
+
+
+def _factor_records():
+    # round11 问题2：设备系数是带标定身份的记录（与 genesim 4e conf 同构），
+    # 主仓解析只快检 factor 数值并原样透传。
+    return {
+        "decode": {"factor": 0.56442,
+                   "shape": {"query_tokens": 1, "kv_slots": 1024,
+                             "dtype": "float16"},
+                   "engines_per_dpu": 4, "engine_spec": "8k",
+                   "workload": "十步 decode 均值",
+                   "device_cycles": 18846471.6, "analyzer_cycles": 1043458,
+                   "analyzer_replicas": 32},
+        "prefill": {"factor": 2.84636,
+                    "shape": {"query_tokens": 1024, "kv_slots": 1024,
+                              "dtype": "float16"},
+                    "engines_per_dpu": 4, "engine_spec": "8k",
+                    "workload": "prompt seq=1024 单步",
+                    "device_cycles": 971130435, "analyzer_cycles": 10661972,
+                    "analyzer_replicas": 32}}
+
+
+def test_simulation_vendor_phase_fields_parse(tmp_path):
+    """round06 问题5：phase 域扫描接线——tune 配置显式携带 vendor phase
+    sidecar 与设备对齐系数（round11 起为带标定身份的记录，原样透传给
+    genesim 装载层），缺省不启用（旧链路零变化）。"""
+    records = _factor_records()
+    cfg = load_config(write_config(tmp_path, lambda data: data.update(
+        simulation={"use_cost_sidecar": False,
+                    "vendor_phase_file": "assets/vendor_phase.json",
+                    "vendor_device_factors": records})))
+    assert cfg.simulation.vendor_phase_file == (
+        tmp_path / "assets/vendor_phase.json")
+    assert dict(cfg.simulation.vendor_device_factors) == records
+
+
+def test_simulation_default_keeps_old_chain(tmp_path):
+    cfg = load_config(write_config(tmp_path))
+    assert cfg.simulation.vendor_phase_file is None
+    assert dict(cfg.simulation.vendor_device_factors) == {}
+
+
+def test_simulation_vendor_device_factor_must_be_positive(tmp_path):
+    # 记录形态错误（裸数值/负 factor）都在解析层拒绝：裸系数无法绑定
+    # 标定身份（round11 问题2），完整字段校验在 genesim 装载层。
+    with pytest.raises(ValueError, match="vendor_device_factors"):
+        load_config(write_config(tmp_path, lambda data: data.update(
+            simulation={"use_cost_sidecar": False,
+                        "vendor_phase_file": None,
+                        "vendor_device_factors": {"decode": -1.0}})))
+    with pytest.raises(ValueError, match="vendor_device_factors"):
+        load_config(write_config(tmp_path, lambda data: data.update(
+            simulation={"use_cost_sidecar": False,
+                        "vendor_phase_file": None,
+                        "vendor_device_factors": {"decode": 0.5}})))

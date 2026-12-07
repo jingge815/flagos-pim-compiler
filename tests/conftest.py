@@ -27,7 +27,7 @@ def pytest_configure(config):
 
 @pytest.fixture(scope="session", autouse=True)
 def _forbid_test_writes_to_real_ceva_workspace():
-    """测试不得写真实归档树：CEVA 工作区与本仓 runs/（round02 问题5、round03 问题1）。
+    """测试不得写真实归档树：CEVA 工作区、本仓 runs/ 与流水线默认工作目录。
 
     runs/ 归档树是验收证据，单测往里落文件会制造不可溯源的伪证据
     （如伪造的 PASS verdict）。要写工作区的测试必须 monkeypatch
@@ -40,9 +40,13 @@ def _forbid_test_writes_to_real_ceva_workspace():
     if not config.is_file():
         yield
         return
-    # (前缀, 报错文案)：工作区 + 本仓 runs/，两处都是真实归档树
+    # (前缀, 报错文案)：工作区 + 本仓 runs/ + 流水线默认工作目录，三处都是
+    # 真实运行会读写的目录。流水线配置在长仿真开始前写一次、收尾按哈希复核，
+    # 测试中途改写会让并行的仿真失败（2026-12-07 实发）；写测试请传 --log-dir。
     prefixes = [(json.loads(config.read_text())["ceva_workspace"], "测试不得写真实工作区"),
-                (str(config.parent / "runs"), "测试不得写仓内真实归档树")]
+                (str(config.parent / "runs"), "测试不得写仓内真实归档树"),
+                (str(config.parent / "test-results" / "full-pipeline"),
+                 "测试不得写流水线默认工作目录（传 --log-dir 隔离）")]
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC
 
     def _hook(event, args):

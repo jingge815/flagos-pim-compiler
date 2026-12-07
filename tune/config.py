@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 from dataclasses import dataclass, fields
@@ -15,6 +16,7 @@ from typing import Any, Mapping
 
 import yaml
 
+from contracts.dtypes import WeightResidency
 from contracts.hardware_profile import PROFILE_FIELDS, HardwareProfile, load_profile
 from contracts.op_contract import OPTIMIZATION_FIELDS, PimOptimizations
 from tune._genesim import build_algorithm
@@ -52,6 +54,8 @@ HARDWARE_FIELDS = frozenset({
     "tile_size", "mac_width", "chunk_size", "max_bulk_transfer_bytes",
     "use_long_loop_counts", "inter_cluster_communication",
     "host_relay_overhead_ns", "links", "cpu_model",
+    # phase 域实验专用：vendor 黑盒参数化换算档（None=固定黑盒）。
+    "vendor_phase_scaling",
 })
 _TOP_KEYS = frozenset({
     "version", "run_name", "model", "profile", "optimization", "space",
@@ -99,6 +103,8 @@ class ModelConfig:
     prefill_seq_len: int
     max_seq: int | None
     trace: TraceConfig
+    # 部署常驻位宽策略；None 表示权重按数值类型占满（FP16 评测的缺省）。
+    weight_residency: WeightResidency | None = None
 
 
 @dataclass(frozen=True)
@@ -179,6 +185,13 @@ class CacheConfig:
 @dataclass(frozen=True)
 class SimulationConfig:
     use_cost_sidecar: bool
+    # phase 域评估接线（round06 问题5）：声明 sidecar 后每个扫描点经
+    # scheduler.vendor_phase_file 消费厂商实测黑盒代价；设备对齐系数与
+    # sidecar 档位一同构成场景身份。缺省 None/空 = 旧链路零变化。
+    # round11 问题2 起系数为带标定身份的记录（档位→记录），原样透传给
+    # genesim 装载层做标定形状/硬件匹配。
+    vendor_phase_file: Path | None
+    vendor_device_factors: Mapping[str, Mapping[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -243,6 +256,9 @@ class TuneConfig:
                         }
                     ),
                 },
+                # 只在给了策略时写键：未给时生效配置与身份与原来逐字节一致。
+                **({} if self.model.weight_residency is None else {
+                    "weight_residency": self.model.weight_residency.to_payload()}),
             },
             "profile": {"path": str(self.profile_path)},
             "optimization": self.optimization.to_payload(),
@@ -297,7 +313,13 @@ class TuneConfig:
                 "algorithm_params": dict(self.search.algorithm_params),
             },
             "cache": {"mode": self.cache.mode},
-            "simulation": {"use_cost_sidecar": self.simulation.use_cost_sidecar},
+            "simulation": {
+                "use_cost_sidecar": self.simulation.use_cost_sidecar,
+                "vendor_phase_file": _path_text(
+                    self.simulation.vendor_phase_file),
+                "vendor_device_factors": dict(
+                    self.simulation.vendor_device_factors),
+            },
             "calibration": {
                 "validation_report": _path_text(self.calibration.validation_report),
             },
@@ -321,10 +343,17 @@ class RequestBound:
     prompt_tokens: int
     output_tokens: int
     initial_kv: int = 0
+    # 补齐后的 prefill 执行行数，0 表示轨迹未登记。厂商图按补齐行数执行，
+    # 补齐位置的 KV 同样占槽，KV 峰值与上下文上界按它计，提示长度仍按真实 token 计。
+    padded_prompt_tokens: int = 0
+
+    @property
+    def kv_prompt_tokens(self) -> int:
+        return max(self.prompt_tokens, self.padded_prompt_tokens)
 
     @property
     def context(self) -> int:
-        return self.initial_kv + self.prompt_tokens + self.output_tokens
+        return self.initial_kv + self.kv_prompt_tokens + self.output_tokens
 
 
 @dataclass(frozen=True)
@@ -374,7 +403,7 @@ def load_config(path: Path | str, overrides: Mapping[str, Any] | None = None) ->
             "autotune.enabled 必须为 false")
     search = _parse_search(raw["search"])
     cache = _parse_cache(raw["cache"])
-    simulation = _parse_simulation(raw["simulation"])
+    simulation = _parse_simulation(raw["simulation"], base)
     calibration = _parse_calibration(raw["calibration"], base)
     sweep = _parse_sweep(raw["sweep"])
     output = _parse_output(raw["output"], base)
@@ -505,10 +534,14 @@ def _parse_model(raw: Any, base: Path) -> ModelConfig:
     if trace_path is not None and not trace_path.is_file():
         raise FileNotFoundError(f"轨迹文件不存在：{trace_path}")
     num_requests = _int(trace_raw.get("num_requests"), "model.trace.num_requests")
+    residency_raw = raw.get("weight_residency")
+    weight_residency = (None if residency_raw is None
+                        else WeightResidency.from_payload(residency_raw))
     return ModelConfig(
         model_dir=model_dir, ir=ir, prefill_seq_len=prefill, max_seq=max_seq,
         trace=TraceConfig(path=trace_path, num_requests=num_requests,
                           synthetic=synthetic),
+        weight_residency=weight_residency,
     )
 
 
@@ -624,17 +657,23 @@ def _parse_optimization_space(raw: Any) -> OptimizationSpace:
 
 
 def _validate_hardware_fields(fields: Mapping[str, tuple], profile: HardwareProfile) -> None:
-    """硬件层字段值必须能派生出一份合法画像。"""
+    """硬件层字段组合必须能派生出合法画像。
+
+    候选层按多字段联合覆盖派生（`with_fields(**overrides)`），预检也按
+    同一笛卡尔积验证：形状类契约（设备×簇白名单）只有联合取值才有
+    合法性可言，逐字段单验会错杀合法组合。
+    """
     if not fields:
         return
-    for key, values in fields.items():
-        for value in values:
-            try:
-                profile.with_fields(**{key: value})
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"space.hardware.fields.{key}={value!r} 派生不出合法画像：{exc}"
-                ) from exc
+    keys = tuple(fields)
+    for values in itertools.product(*(fields[key] for key in keys)):
+        overrides = dict(zip(keys, values))
+        try:
+            profile.with_fields(**overrides)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"space.hardware.fields={overrides} 派生不出合法画像：{exc}"
+            ) from exc
 
 
 def _parse_placement(raw: Any) -> PlacementConfig:
@@ -744,12 +783,33 @@ def _parse_cache(raw: Any) -> CacheConfig:
     return CacheConfig(mode=mode)
 
 
-def _parse_simulation(raw: Any) -> SimulationConfig:
+def _parse_simulation(raw: Any, base: Path) -> SimulationConfig:
     _require_mapping(raw, "simulation")
     _check_keys(raw, SimulationConfig, "simulation")
+    factors_raw = raw.get("vendor_device_factors")
+    if factors_raw is None:
+        factors: Mapping[str, Mapping[str, Any]] = {}
+    elif isinstance(factors_raw, dict) and all(
+            isinstance(v, dict)
+            and isinstance(v.get("factor"), (int, float))
+            and not isinstance(v.get("factor"), bool)
+            and float(v["factor"]) > 0 for v in factors_raw.values()):
+        # round11 问题2：设备系数是带标定身份的记录（factor/shape/硬件/
+        # workload/证据），主仓只做 factor 数值快检并原样透传，完整标定
+        # 身份校验在 genesim 装载层（与直接 conf、主流程共用同一判据）。
+        factors = {str(k): dict(v) for k, v in factors_raw.items()}
+    else:
+        raise ValueError(
+            "simulation.vendor_device_factors 必须是档位→记录的映射"
+            "（记录含正数 factor 与标定身份字段，见 genesim "
+            "conf/ceva_64core_4e.yaml），收到 "
+            f"{factors_raw!r}")
     return SimulationConfig(
         use_cost_sidecar=_bool(raw.get("use_cost_sidecar"),
-                               "simulation.use_cost_sidecar"))
+                               "simulation.use_cost_sidecar"),
+        vendor_phase_file=_optional_path(raw.get("vendor_phase_file"),
+                                         base, "simulation.vendor_phase_file"),
+        vendor_device_factors=factors)
 
 
 def _parse_calibration(raw: Any, base: Path) -> CalibrationConfig:

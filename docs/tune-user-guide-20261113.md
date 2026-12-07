@@ -38,7 +38,7 @@
 scripts/tune_oneclick.sh
 ```
 
-　　脚本按顺序做三件事：先从 `paths.json` 找到并激活 Python 环境，再执行一次 dry-run 检查 16 个候选组合，最后正式跑图编译、算子编译、成本精化和 GeneSim 仿真。结果默认写到 `test-results/tune-quick-4d/`。
+　　脚本按顺序做三件事：先从 `paths.json` 找到并激活 Python 环境，再执行一次 dry-run 检查 16 个候选组合，最后正式跑图编译、算子编译、成本精化和 GeneSim 仿真。结果默认写到 `test-results/tune-quick-4d/`。该目录是本机运行产物，不随仓库保存，下游的续跑、严格复跑与硬件扫描命令都以上一次搜索生成的 `best.json` 为输入。
 
 　　如果只想看候选组合、不启动编译和仿真，可以加 `--dry-run`：
 

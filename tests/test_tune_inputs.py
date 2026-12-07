@@ -105,6 +105,21 @@ def test_snapshot_rejects_prefill_shorter_than_prompt(tmp_path):
         snapshot_inputs(cfg)
 
 
+def test_padded_prefill_extends_kv_context_but_not_prompt(tmp_path):
+    """补齐后的 prefill 行数进上下文上界（补齐位置占 KV 槽），提示长度仍按真实 token 计。"""
+    trace_path = tmp_path / "requests.json"
+    request = _request(0, 12, output=8)
+    request["padded_query_length"] = 256
+    _trace(trace_path, [request])
+    ir = tmp_path / "model.ir"
+    ir.write_text('{"operators": []}')
+    cfg = _config(tmp_path, trace_path=trace_path, prefill=16, ir=str(ir))
+    inputs = snapshot_inputs(cfg)
+    assert inputs.trace.requests[0].prompt_tokens == 12
+    assert inputs.trace.requests[0].kv_prompt_tokens == 256
+    assert inputs.max_seq == 256 + 8
+
+
 def test_dry_run_validation_does_not_generate_ir(tmp_path):
     trace_path = tmp_path / "requests.json"
     _trace(trace_path, [_request(0, 32)])

@@ -3,19 +3,19 @@
   "name": "ceva_64core_4e",
   "compiler_target": "pim:v1",
   "pim_type": "CEVA-NPM",
-  "num_pim_devices": 1,
-  "clusters_per_device": 64,
+  "num_pim_devices": 8,
+  "clusters_per_device": 8,
   "tensors_per_cluster": 1,
   "cluster_memory_bytes": 8000000000,
   "sys_reserve_bytes": 0,
   "wram_bytes_per_dpu": 65536,
   "dma_align": 64,
-  "clock_period_ns": 0.63,
-  "multipliers": 4,
+  "clock_period_ns": 1.3333333333,
+  "multipliers": 8192,
   "cycle_costs": {
     "LOAD": 12,
     "STORE": 10,
-    "MAC": 1,
+    "MAC": 0.000244140625,
     "MUL": 1,
     "REDUCE": 20,
     "LUT": 6,
@@ -23,8 +23,8 @@
     "GELU": 8,
     "SILU": 6,
     "RSQRT": 8,
-    "CONTEXT_MAC": 1,
-    "SCORE_MAC": 1,
+    "CONTEXT_MAC": 0.0009765625,
+    "SCORE_MAC": 0.0009765625,
     "SCORE_TILE": 0,
     "CONTEXT_TILE": 0,
     "CONTEXT_SETUP": 0,
@@ -39,10 +39,10 @@
     "CONCAT": 2,
     "SPLIT": 2,
     "MASK": 2,
-    "LOADN": 12,
-    "STOREN": 10,
-    "LOADN_PER_BYTE": 0.125,
-    "STOREN_PER_BYTE": 0.1,
+    "LOADN": 37.414753066320955,
+    "STOREN": 0.3122843058080528,
+    "LOADN_PER_BYTE": 0.0130706638993008,
+    "STOREN_PER_BYTE": 0.03032668925178079,
     "LOOP_BEGIN": 1,
     "LOOP_BEGIN_INDIRECT": 1,
     "LOOP_BEGIN_INDIRECT_LONG": 1,
@@ -67,21 +67,121 @@
       "name": "HOST_to_PIM",
       "src_domain": "HOST",
       "dst_domain": "PIM",
-      "bandwidth_gbps": 64.0,
+      "bandwidth_gbps": 2.16,
       "latency_base_ns": 500.0,
       "is_full_duplex": false,
       "intra_cluster_only": false,
-      "inter_cluster_only": false
+      "inter_cluster_only": false,
+      "bandwidth_table": [
+        {
+          "size_bytes": 8,
+          "bandwidth_gbps": 0.000384
+        },
+        {
+          "size_bytes": 32,
+          "bandwidth_gbps": 0.00154
+        },
+        {
+          "size_bytes": 128,
+          "bandwidth_gbps": 0.00771
+        },
+        {
+          "size_bytes": 512,
+          "bandwidth_gbps": 0.0463
+        },
+        {
+          "size_bytes": 2048,
+          "bandwidth_gbps": 0.231
+        },
+        {
+          "size_bytes": 8192,
+          "bandwidth_gbps": 0.579
+        },
+        {
+          "size_bytes": 32768,
+          "bandwidth_gbps": 1.23
+        },
+        {
+          "size_bytes": 131072,
+          "bandwidth_gbps": 1.74
+        },
+        {
+          "size_bytes": 524288,
+          "bandwidth_gbps": 2.04
+        },
+        {
+          "size_bytes": 2097152,
+          "bandwidth_gbps": 2.12
+        },
+        {
+          "size_bytes": 8388608,
+          "bandwidth_gbps": 2.16
+        },
+        {
+          "size_bytes": 33554432,
+          "bandwidth_gbps": 2.12
+        }
+      ]
     },
     {
       "name": "PIM_to_HOST",
       "src_domain": "PIM",
       "dst_domain": "HOST",
-      "bandwidth_gbps": 64.0,
+      "bandwidth_gbps": 0.96,
       "latency_base_ns": 500.0,
       "is_full_duplex": false,
       "intra_cluster_only": false,
-      "inter_cluster_only": false
+      "inter_cluster_only": false,
+      "bandwidth_table": [
+        {
+          "size_bytes": 8,
+          "bandwidth_gbps": 0.0008
+        },
+        {
+          "size_bytes": 32,
+          "bandwidth_gbps": 0.0024
+        },
+        {
+          "size_bytes": 128,
+          "bandwidth_gbps": 0.012
+        },
+        {
+          "size_bytes": 512,
+          "bandwidth_gbps": 0.064
+        },
+        {
+          "size_bytes": 2048,
+          "bandwidth_gbps": 0.36
+        },
+        {
+          "size_bytes": 8192,
+          "bandwidth_gbps": 0.72
+        },
+        {
+          "size_bytes": 32768,
+          "bandwidth_gbps": 0.784
+        },
+        {
+          "size_bytes": 131072,
+          "bandwidth_gbps": 0.84
+        },
+        {
+          "size_bytes": 524288,
+          "bandwidth_gbps": 0.896
+        },
+        {
+          "size_bytes": 2097152,
+          "bandwidth_gbps": 0.944
+        },
+        {
+          "size_bytes": 8388608,
+          "bandwidth_gbps": 0.96
+        },
+        {
+          "size_bytes": 33554432,
+          "bandwidth_gbps": 0.96
+        }
+      ]
     },
     {
       "name": "CPU_to_HOST",
@@ -133,14 +233,14 @@
       "scope": "per npm core"
     },
     "pim.clock_period_ns": {
-      "origin": "assumption",
-      "evidence": "时钟域未确认，沿用现有配置的 0.63 ns 假设",
+      "origin": "customer",
+      "evidence": "甲方产品口径 750 MHz，折 1.3333333333 ns；仿真平台 cnnha 的 frequencyOfNPM=1250 属另一时钟域",
       "unit": "ns",
       "scope": "npm core"
     },
     "pim.tensor_pu_config.multipliers": {
-      "origin": "assumption",
-      "evidence": "整核峰值参数的抽象占位值，待按精度和作用域确认",
+      "origin": "ceva_measured",
+      "evidence": "L2A 分析器 hw_cfg/37016 三份配置一致 multipliers=8192（FP16 MAC 网格）",
       "unit": "count",
       "scope": "per tensor pu"
     },
@@ -181,32 +281,32 @@
       "scope": "per dynamic loop"
     },
     "pim.pim_trace_cycle_costs.MAC": {
-      "origin": "assumption",
-      "evidence": "占位单价，待按整核目标、精度和阶段校准",
+      "origin": "fitted",
+      "evidence": "矩阵计算单价 1/4096 工作单元（计算饱和样本实测 4096 wu/cycle = 32K INT8 MAC/cycle；prefill FFN 半利用率样本已剔除）：L2A 分析器 65 图逐任务数据拟合（test-results/ceva-calib/calib_report.json，训练 6020/留出 6016 样本；留出集分组绝对相对误差 中位数 decode/compute 0.0%/0.0%、decode/dma 17.9%/19.0%、prefill/compute 0.0%/0.0%、prefill/dma 18.1%/27.3%，阈值 30%/50% 全满足；报告因缺 host/通信证据保持 report_only，系数按阈值判定写回）",
       "unit": "cycle",
       "scope": "per work unit"
     },
     "pim.pim_trace_cycle_costs.LOADN": {
-      "origin": "assumption",
-      "evidence": "占位启动成本，待按读测量拟合",
+      "origin": "fitted",
+      "evidence": "读 DMA 基值：L2A 分析器 65 图逐任务数据拟合（test-results/ceva-calib/calib_report.json，训练 6020/留出 6016 样本；留出集分组绝对相对误差 中位数 decode/compute 0.0%/0.0%、decode/dma 17.9%/19.0%、prefill/compute 0.0%/0.0%、prefill/dma 18.1%/27.3%，阈值 30%/50% 全满足；报告因缺 host/通信证据保持 report_only，系数按阈值判定写回）",
       "unit": "cycle",
       "scope": "per transfer"
     },
     "pim.pim_trace_cycle_costs.LOADN_PER_BYTE": {
-      "origin": "assumption",
-      "evidence": "占位每字节成本，待按读测量拟合",
+      "origin": "fitted",
+      "evidence": "读 DMA 每字节斜率 0.01307 cyc/B（有效供给约 76.5 B/cycle，含 L2 命中；cnnha 纯外部口径 32 BPC、规格上限 512 BPC）：L2A 分析器 65 图逐任务数据拟合（test-results/ceva-calib/calib_report.json，训练 6020/留出 6016 样本；留出集分组绝对相对误差 中位数 decode/compute 0.0%/0.0%、decode/dma 17.9%/19.0%、prefill/compute 0.0%/0.0%、prefill/dma 18.1%/27.3%，阈值 30%/50% 全满足；报告因缺 host/通信证据保持 report_only，系数按阈值判定写回）",
       "unit": "cycle",
       "scope": "per byte"
     },
     "pim.pim_trace_cycle_costs.STOREN": {
-      "origin": "assumption",
-      "evidence": "占位启动成本，待按写测量拟合",
+      "origin": "fitted",
+      "evidence": "写 DMA 基值（tile=1 串行簇，L1_L2 口径近似）：L2A 分析器 65 图逐任务数据拟合（test-results/ceva-calib/calib_report.json，训练 6020/留出 6016 样本；留出集分组绝对相对误差 中位数 decode/compute 0.0%/0.0%、decode/dma 17.9%/19.0%、prefill/compute 0.0%/0.0%、prefill/dma 18.1%/27.3%，阈值 30%/50% 全满足；报告因缺 host/通信证据保持 report_only，系数按阈值判定写回）",
       "unit": "cycle",
       "scope": "per transfer"
     },
     "pim.pim_trace_cycle_costs.STOREN_PER_BYTE": {
-      "origin": "assumption",
-      "evidence": "占位每字节成本，待按写测量拟合",
+      "origin": "fitted",
+      "evidence": "写 DMA 每字节斜率 0.03033 cyc/B（串行簇约 33 B/cycle；真机 tile 并行写可达 116~256 B/cycle，口径差见报告）：L2A 分析器 65 图逐任务数据拟合（test-results/ceva-calib/calib_report.json，训练 6020/留出 6016 样本；留出集分组绝对相对误差 中位数 decode/compute 0.0%/0.0%、decode/dma 17.9%/19.0%、prefill/compute 0.0%/0.0%、prefill/dma 18.1%/27.3%，阈值 30%/50% 全满足；报告因缺 host/通信证据保持 report_only，系数按阈值判定写回）",
       "unit": "cycle",
       "scope": "per byte"
     },
@@ -265,10 +365,10 @@
       "scope": "per relayed transfer"
     },
     "comm_config.links": {
-      "origin": "assumption",
-      "evidence": "甲方互连参数未提供，按共享链路假设",
-      "unit": "gbps",
-      "scope": "host and inter-core"
+      "origin": "fitted",
+      "evidence": "2026-12-01 用户指令改用查表邮政模型：Host↔DPU 带宽随单次传输尺寸查表获取，弃用旧「客户口径 32 GB/s 标量 + 500ns」公式（旧口径见 git 历史 round04/round10 各条）。①数据源：111.png 左图（单 DPU 点对点实测），用户读图给定峰值——CPU→DPU 0.27 GB/s、DPU→CPU 0.12 GB/s；12 档锚点（8B/32B/128B/512B/2KB/8KB/32KB/128KB/512KB/2MB/8MB/32MB）序列由用户提供，其中 CPU→DPU 序列按峰值锚定 0.27/0.56 整体缩放，DPU→CPU 序列峰值0.120 GB/s 与读图一致未缩放。②模型：经典邮政模型 T = α + s/B(s)，α=latency_base_ns=500ns（assumption，未标定）；锚点间 log-log 线性插值，s>32MB 统一用 32MB 饱和锚点，s<8B 用 8B 锚点——任意尺寸均映射到有限正带宽，评测无缺数据点。③标量 bandwidth_gbps 退化为峰值语义（HOST_to_PIM=2.16 Gbit/s=0.27 GB/s@8MB 锚点、PIM_to_HOST=0.96 Gbit/s=0.12 GB/s@8MB/32MB 饱和锚点），供链路摘要/特征提取消费，不再直接参与时延计算。④CPU↔HOST 64 Gbit/s、PIM_Inter_Cluster 128 Gbit/s：维持 1121 设计假设值，无表。⑤影响：相对旧 32/22.7 GB/s 标量模型，常用传输尺寸段通信时延放大 57~190 倍，通信从非瓶颈（占比 3.8%）转为显著项——以本模型重跑全部性能评测。",
+      "unit": "Gbit/s",
+      "scope": "HOST↔PIM lookup-table postal model fitted from 111.png left figure (single DPU); CPU↔HOST and PIM_Inter_Cluster remain assumptions"
     },
     "pim.inter_cluster_communication": {
       "origin": "assumption",
@@ -299,6 +399,68 @@
       "evidence": "主机带宽未获甲方确认，沿用通用缺省值 100 GB/s 作为占位",
       "unit": "GB/s",
       "scope": "per host cpu"
+    },
+    "vendor_phase.device_factor_decode": {
+      "origin": "ceva_measured",
+      "evidence": "merged_ceva_20261115/run/performance_counters.txt 十步 decode 均值 18,846,471.6 cyc ÷ 32×1,043,458（L2A 分析器和）= 0.56442；分析器逐层串行求和未建模层间重叠",
+      "unit": "ratio",
+      "scope": "scheduler.vendor_device_factors.decode.factor",
+      "status": "已生效；round12 起系数为完整标定身份记录（绑定 shape Tq=1/KV=1024/float16、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），单层值仍是厂商口径，系数只修聚合口径"
+    },
+    "vendor_phase.device_factor_prefill": {
+      "origin": "ceva_measured",
+      "evidence": "ours_in256_dev/run/performance_counters.txt prompt 257,750,590 cyc ÷ 32×2,620,437（in256 prompt 图 seq=256 分析器和）= 3.0738025518262795；分析器对大张量 L2 复用偏乐观",
+      "unit": "ratio",
+      "scope": "scheduler.vendor_device_factors.prefill.factor",
+      "status": "已生效；系数为完整标定身份记录（绑定 shape Tq=256/KV=256/float16、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），跨标定形状显式拒绝；prefill 档来自 ours_in256_20261129 bundle prompt 图编译（gc_w13 29-11 profile）。历史旧推导（seq=1024 档 2.84636，merged_ceva_20261115）已被 in256 档取代"
+    },
+    "vendor_phase.frequency_mhz": {
+      "origin": "gs_output",
+      "evidence": "M1 configuration.frequency=1250（GS 编译器输出）；vendor phase 时延换算用 sidecar 自带值（0.8ns）。conf 的 pim.clock_period_ns=1.3333 是甲方产品 750MHz 口径，保留给旧链路（U7）",
+      "unit": "MHz",
+      "scope": "GS 编译器输出",
+      "status": "两口径并存，对齐基准取 GS 输出，差异列厂商咨询清单"
+    },
+    "vendor_phase.engines_per_dpu": {
+      "origin": "gs_output",
+      "evidence": "M1 configuration.engine_count=4，与 ceva.engines_per_core=4 同值",
+      "unit": "count",
+      "scope": "per DPU",
+      "status": "已一致"
+    },
+    "vendor_phase.l1_mb": {
+      "origin": "gs_output",
+      "evidence": "M1 configuration.L1.size in MB=1.0",
+      "unit": "MB",
+      "scope": "per engine L1 SRAM",
+      "status": "已登记，genesim 侧无独立 L1 容量键"
+    },
+    "vendor_phase.l2_mb": {
+      "origin": "gs_output",
+      "evidence": "M1 configuration.L2.size in MB=8.0",
+      "unit": "MB",
+      "scope": "per npm core L2 SRAM",
+      "status": "已登记，与 ceva.local_memory_bytes 的 8GB DDR 口径不同域"
+    },
+    "vendor_phase.ddr_bytes_per_cycle": {
+      "origin": "gs_output",
+      "evidence": "M1 configuration.L2.bytes per cycle from DDR=162",
+      "unit": "byte/cycle",
+      "scope": "L2↔DDR 访存服务上界",
+      "status": "是否作为访存服务上界口径存疑，只登记不改数值，列厂商咨询清单"
+    },
+    "vendor_phase.weight_bit_count": {
+      "origin": "gs_output",
+      "evidence": "M1 configuration.weight_bit_count=8，与 W4A8 权重位宽一致",
+      "unit": "bit",
+      "scope": "权重存储位宽",
+      "status": "已一致"
+    },
+    "vendor_phase_scaling": {
+      "origin": "customer",
+      "unit": "GB/s",
+      "scope": "runtime on-die data access bandwidth for vendor-phase DMA component",
+      "evidence": "2026-12-01 用户指令：性能评测以 PIM 片内数据访问带宽 0.8 TB/s+ 为准。CEVA 分析器导出（sidecar hardware_context）的编译点锚点为 162 B/cycle × 1250 MHz = 202.5 GB/s；本字段把运行时片内访问带宽设为 800 GB/s，vendor 相位的 DMA 分量按 202.5/800 线性反比折算（计算分量与主频绑定不变），CEVA 导出产物与设备系数（0.56442/3.0738）完全不动。折算后总时延低于设备计数器实测值为该口径的有意切换（计数器设备不代表量产片片内带宽），属一阶工程估算：不重建计算/搬运重叠结构。clks 泳道的耦合值随 640 B/cycle × f 变化。"
     }
   },
   "base_genesim_config": "conf/ceva_64core_4e.yaml",
@@ -306,5 +468,8 @@
     "engines_per_core": 4,
     "target_name": "m32k_vpu500_dtcm64_8m_1024k_4e",
     "local_memory_bytes": 8000000000
+  },
+  "vendor_phase_scaling": {
+    "ddr_bandwidth_gbs": 800.0
   }
 }

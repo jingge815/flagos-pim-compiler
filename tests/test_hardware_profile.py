@@ -1,6 +1,7 @@
 """硬件画像的单一真源：单位换算、DPU 上限与摘要口径。"""
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -107,6 +108,86 @@ def test_ceva_constraints_reject_wrong_shape(tmp_path):
     path.write_text(json.dumps(raw))
     with pytest.raises(ValueError, match="CEVA"):
         load_profile(path)
+
+
+def test_ceva_machine_shape_whitelist(tmp_path):
+    """DIMM 即设备：8×8 与 4×16 是合法形状，2×32 等非物理形状被拒。"""
+    profile = load_profile(PROFILE_DIR / "ceva_64core_4e.json")
+    for devices, clusters in ((8, 8), (4, 16), (1, 64), (1, 128)):
+        raw = profile.to_json()
+        raw["num_pim_devices"] = devices
+        raw["clusters_per_device"] = clusters
+        shaped = build_profile(raw)
+        assert shaped.total_clusters == devices * clusters
+    raw = profile.to_json()
+    raw["num_pim_devices"] = 2
+    raw["clusters_per_device"] = 32
+    path = tmp_path / "bad_shape.json"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="1x1/1x64/1x128/8x8/4x16"):
+        load_profile(path)
+
+
+@pytest.mark.parametrize("tier", ["4e", "1e"])
+def test_ceva_profile_and_genesim_conf_stay_synchronized(tier):
+    """画像 genesim_overrides 投影与 genesim 基配置关键字段同源（4e/1e 双档）。"""
+    import yaml
+
+    from genesim_bridge.paths import genesim_root
+
+    name = f"ceva_64core_{tier}"
+    profile = load_profile(PROFILE_DIR / f"{name}.json")
+    conf = yaml.safe_load(
+        (genesim_root() / "conf" / f"{name}.yaml").read_text())
+    overrides = profile.genesim_overrides()
+    assert conf["system"]["num_pim_devices"] == profile.num_pim_devices
+    assert conf["pim"]["clusters_per_device"] == profile.clusters_per_device
+    assert conf["pim"]["clock_period_ns"] == profile.clock_period_ns
+    assert conf["pim"]["tensor_pu_config"]["multipliers"] == profile.multipliers
+    assert conf["pim"]["pim_trace_cycle_costs"] == dict(profile.cycle_costs)
+    # 链路经真实消费者 CommLink.from_dict 实例化后比较全部语义字段
+    # （round04 问题3）：测试不再自行补默认值——conf 省略布尔键时
+    # from_dict 补 True，与画像的半双工语义不一致当场暴露。主仓自身
+    # 也有 backend 包，按文件路径加载 genesim 的 comm_lib 避免同名冲突。
+    import importlib.util
+    genesim_src = str(genesim_root() / "src")
+    if genesim_src not in sys.path:
+        sys.path.insert(0, genesim_src)
+    spec = importlib.util.spec_from_file_location(
+        "_genesim_comm_lib", genesim_root() / "src" / "backend" / "comm_lib.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    CommLink = module.CommLink
+    conf_links = [CommLink.from_dict(link)
+                  for link in conf["comm_config"]["links"]]
+    profile_links = [CommLink.from_dict(link)
+                     for link in overrides["comm_config"]["links"]]
+    assert conf_links == profile_links
+    assert all(not link.is_full_duplex for link in conf_links)
+    assert conf["cpu_model"] == dict(profile.cpu_model)
+
+
+@pytest.mark.parametrize("tier", ["4e", "1e"])
+def test_ceva_profile_host_pim_link_is_32gbs_customer_tier(tier):
+    """HOST↔PIM 链路为查表邮政模型（111.png 左图单 DPU 拟合）。
+
+    CPU→DPU 峰值 0.27 GB/s = 2.16 Gbit/s（8MB 锚点），DPU→CPU 峰值
+    0.12 GB/s = 0.96 Gbit/s（8MB/32MB 饱和锚点）；两方向各 12 档锚点
+    尺寸严格递增，标量为峰值语义（= 表最大锚点）。单位语义与证据链
+    见 parameter_sources 的 comm_config.links 条目（2026-12-01 按用户
+    指令改查表模型）。
+    """
+    profile = load_profile(PROFILE_DIR / f"ceva_64core_{tier}.json")
+    links = {link.name: link for link in profile.links}
+    for name, peak in (("HOST_to_PIM", 2.16), ("PIM_to_HOST", 0.96)):
+        link = links[name]
+        assert link.bandwidth_gbps == peak
+        table = link.bandwidth_table
+        assert table is not None and len(table) == 12
+        sizes = [size for size, _ in table]
+        assert sizes == sorted(sizes)
+        assert sizes[0] == 8 and sizes[-1] == 32 * 1024 * 1024
+        assert max(gbps for _, gbps in table) == peak
 
 
 def test_unknown_field_is_rejected(tmp_path):
@@ -369,3 +450,58 @@ def test_to_pim_hardware_config_carries_the_optimization_switches():
         8, 4, optimizations=PimOptimizations(cse=False, loop_tiling=False))
     assert changed.optimizations == PimOptimizations(
         cse=False, loop_tiling=False)
+
+
+@pytest.mark.parametrize("key", ["MAC", "SCORE_MAC", "CONTEXT_MAC"])
+def test_same_precision_compute_prices_equal_across_engine_tiers(key):
+    """同精度下 1×32K 与 4×8K 总算力一致（round06 问题4）。
+
+    固定硬件基准：1 个量产 32K Engine 等价临时版 4 个 8K Engine；两档
+    画像同为 FP16 主线（bytes_per_element=2）、同 multipliers、同时钟，
+    计算单价必须一致——旧 1e 画像按 INT8/FP16 网格混算折 4 倍周期，把
+    等价硬件建模成四分之一算力。
+    """
+    p4 = load_profile(PROFILE_DIR / "ceva_64core_4e.json")
+    p1 = load_profile(PROFILE_DIR / "ceva_64core_1e.json")
+    assert p4.bytes_per_element == p1.bytes_per_element == 2
+    assert p4.multipliers == p1.multipliers
+    assert p4.clock_period_ns == p1.clock_period_ns
+    assert p1.cycle_costs[key] == p4.cycle_costs[key]
+
+
+def test_vendor_phase_scaling_defaults_to_absent():
+    """2026-12-01 起基线画像常驻 800 GB/s 片内折算档（用户口径 0.8 TB/s+）：
+    下发 scheduler 覆盖、to_json 往返，扫描点 with_fields 整段替换。"""
+    for tier in ("4e", "1e"):
+        profile = load_profile(PROFILE_DIR / f"ceva_64core_{tier}.json")
+        assert profile.vendor_phase_scaling == {"ddr_bandwidth_gbs": 800.0}
+        assert profile.to_json()["vendor_phase_scaling"] == {
+            "ddr_bandwidth_gbs": 800.0}
+        assert profile.genesim_overrides()["scheduler"] == {
+            "vendor_phase_scaling": {"ddr_bandwidth_gbs": 800.0}}
+        scaled = profile.with_fields(vendor_phase_scaling={"ddr_bandwidth_gbs": 24.0})
+        assert scaled.genesim_overrides()["scheduler"][
+            "vendor_phase_scaling"] == {"ddr_bandwidth_gbs": 24.0}
+
+
+def test_vendor_phase_scaling_emits_scheduler_override():
+    profile = load_profile(PROFILE_DIR / "ceva_64core_4e.json")
+    scaled = profile.with_fields(vendor_phase_scaling={"frequency_mhz": 500})
+    assert scaled.genesim_overrides()["scheduler"] == {
+        "vendor_phase_scaling": {"frequency_mhz": 500}}
+    # 换算档只影响仿真：编译摘要不受影响，完整内容摘要随档变化。
+    assert scaled.compile_profile_sha256() == profile.compile_profile_sha256()
+    assert scaled.profile_sha256() != profile.profile_sha256()
+    # with_fields 经 to_json 往返（扫描点派生同一路径）。
+    assert build_profile(scaled.to_json()).vendor_phase_scaling == {
+        "frequency_mhz": 500}
+
+
+def test_vendor_phase_scaling_rejects_bad_values():
+    profile = load_profile(PROFILE_DIR / "ceva_64core_4e.json")
+    with pytest.raises(ValueError, match="未知键"):
+        profile.with_fields(vendor_phase_scaling={"mhz": 500})
+    with pytest.raises(ValueError, match="frequency_mhz"):
+        profile.with_fields(vendor_phase_scaling={"frequency_mhz": 0})
+    with pytest.raises(ValueError, match="非空映射"):
+        profile.with_fields(vendor_phase_scaling={})

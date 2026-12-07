@@ -74,3 +74,12 @@ def test_rejects_non_positive_mram_bytes():
 def test_rejects_reserve_larger_than_capacity():
     with pytest.raises(SystemExit):
         _module.build_hw_budget(1 << 20, 1 << 20)
+
+
+def test_num_tasklets_defaults_to_four_and_accepts_override(monkeypatch):
+    """--num-tasklets 缺省 4 保持现行为；显式传值可跟随到导出链。"""
+    args = _parse(monkeypatch, "--num-stages", "4")
+    assert args.num_tasklets == 4
+    args = _parse(
+        monkeypatch, "--num-stages", "4", "--num-tasklets", "8")
+    assert args.num_tasklets == 8

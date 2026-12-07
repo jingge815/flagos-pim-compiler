@@ -10,6 +10,7 @@ from typing import Literal
 import torch
 from torch.fx import GraphModule, Node
 
+from contracts.dtypes import WeightResidency
 from contracts.gml_quant import WEIGHT_LAYOUT, QuantLayout
 from contracts.mem_layout import row_major_strides
 from contracts.graph_meta import (
@@ -163,6 +164,7 @@ def _dpu_spec(
     *,
     dtype: str = "",
     quant: QuantLayout | None = None,
+    residency_bits: int | None = None,
 ) -> PIMTensorSpec:
     spec = PIMTensorSpec(
         DEVICE_DPU,
@@ -173,6 +175,7 @@ def _dpu_spec(
         placement.reduce_type,
         dtype=dtype,
         quant=quant,
+        residency_bits=residency_bits,
     )
     spec.validate()
     return spec
@@ -248,12 +251,16 @@ def _consumers_through_slices(node: Node) -> list[Node]:
     return seen
 
 
-def _weight_spec(node: Node, strategy: ShardStrategy, num_layers: int) -> PIMTensorSpec:
+def _weight_spec(node: Node, strategy: ShardStrategy, num_layers: int,
+                 weight_residency: WeightResidency | None = None) -> PIMTensorSpec:
     """按策略为权重构造常驻的 host 或 DPU 张量规格。"""
     shape = tuple(node.meta["val"].shape)
     dt = _dtype_of(node)
     # 权重量化布局：定点权重按 WEIGHT_LAYOUT，浮点权重不带量化。
     qz = WEIGHT_LAYOUT if dt in ("int4", "int8") else None
+    # 部署常驻位宽：给了策略就按权重名归类，容量核算据此折算。
+    rb = (None if weight_residency is None
+          else weight_residency.bits_for(str(node.target)))
     dpus = _dpus_of_node(node, strategy, num_layers)
     # propagate_specs 的入口断言已保证全图每个节点都有 device，这里不必再容忍缺失
     dpu_users = [u for u in _consumers_through_slices(node)
@@ -267,11 +274,11 @@ def _weight_spec(node: Node, strategy: ShardStrategy, num_layers: int) -> PIMTen
             raise ValueError(f"权重 {node.target} 被 linear 消费，但策略未指定其切法")
         return _dpu_spec(
             Placement("Shard", 0 if mode == "col" else 1), shape, dpus,
-            residency="pinned", dtype=dt, quant=qz,
+            residency="pinned", dtype=dt, quant=qz, residency_bits=rb,
         )
     if dpu_users:
         return _dpu_spec(REPLICATE, shape, dpus, residency="pinned",
-                         dtype=dt, quant=qz)
+                         dtype=dt, quant=qz, residency_bits=rb)
     return _host_spec(dt)
 
 
@@ -634,8 +641,15 @@ def _diff_edge(
     )
 
 
-def propagate_specs(gm: GraphModule, strategy: ShardStrategy) -> list[RedistributeEdge]:
-    """原地写入节点规格和重分布标记，并返回全部重分布边。"""
+def propagate_specs(
+    gm: GraphModule, strategy: ShardStrategy, *,
+    weight_residency: WeightResidency | None = None,
+) -> list[RedistributeEdge]:
+    """原地写入节点规格和重分布标记，并返回全部重分布边。
+
+    `weight_residency` 给了就给常驻 DPU 的权重标上部署常驻位宽，内存规划
+    按它折算容量；不给时一切与原来逐字节一致。
+    """
     num_layers = _num_layers_of(gm)
     nodes = list(gm.graph.nodes)
     for node in nodes:
@@ -651,7 +665,8 @@ def propagate_specs(gm: GraphModule, strategy: ShardStrategy) -> list[Redistribu
         elif node.op == "get_attr":
             val = node.meta.get("val")
             if isinstance(val, torch.Tensor):  # 跳过非张量属性。
-                node.meta[SPEC_META_KEY] = _weight_spec(node, strategy, num_layers)
+                node.meta[SPEC_META_KEY] = _weight_spec(
+                    node, strategy, num_layers, weight_residency)
 
     # 2. 按拓扑顺序传播算子布局。
     edges: list[RedistributeEdge] = []

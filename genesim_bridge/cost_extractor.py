@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -612,10 +613,14 @@ def export_costs_to_genesim(
     decode_point = ShapePoint(tq=1, tp=seq_len)
 
     # 测量缓存由 _measure_unique_keys 预先填好：相同算子类型和形状只测一次。
+    # source_ir_sha256 是源模型的内容身份（round17 问题1）：路径会随结果包
+    # 迁移而失效，跨产物同源核验一律按这份摘要进行。
     sidecar: Dict[str, Any] = {
         "version": SIDECAR_VERSION,
         "ir_level": ir_level,
         "source_ir": str(ir_path),
+        "source_ir_sha256": hashlib.sha256(
+            Path(ir_path).read_bytes()).hexdigest(),
         "shape_points": {
             "prefill": {"Tq": prefill_point.tq, "Tp": prefill_point.tp},
             "decode": {"Tq": decode_point.tq, "Tp": decode_point.tp},

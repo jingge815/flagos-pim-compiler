@@ -202,6 +202,26 @@ def _tiny_ir(path, *, fused: bool) -> None:
 
 
 @pytest.mark.skipif(not _passes_available(), reason="当前 triton 没有 PIM pass")
+def test_sidecar_carries_source_ir_content_identity(tmp_path):
+    """round17 问题1：扩展 sidecar 必须携带源模型的内容身份。
+
+    source_ir 只是路径，结果包迁移后即失效；跨产物同源核验（对照报告的
+    oplevel 绑定）按 source_ir_sha256 进行。
+    """
+    import hashlib
+    from genesim_bridge.cost_extractor import export_costs_to_genesim
+
+    ir_path = tmp_path / "model.ir"
+    _tiny_ir(ir_path, fused=False)
+    sidecar = export_costs_to_genesim(
+        ir_path, tmp_path / "out.ir", tmp_path / "out.json",
+        seq_len=4, cross_validate=False, ir_level="oplevel",
+    )
+    assert sidecar["source_ir"] == str(ir_path)
+    assert sidecar["source_ir_sha256"] == hashlib.sha256(
+        ir_path.read_bytes()).hexdigest()
+
+
 def test_absorbed_activation_is_not_billed_twice(tmp_path):
     """gate 投影后接 silu 时，silu 的搬运不再单独计入汇总。
 
@@ -1057,5 +1077,8 @@ def test_refine_reruns_when_sidecar_level_disagrees(tmp_path, monkeypatch):
 
 
 def test_refine_skips_when_same_level_sidecar_exists(tmp_path, monkeypatch):
-    """IR 编号一致、本档位的 sidecar 在且档位相符：跳过，与原行为一致。"""
-    assert _refine_calls(tmp_path, monkeypatch, "oplevel", "oplevel") == []
+    """旧判据（编号一致+档位相符即跳过）已被 round07 问题4 判定不足：
+    无身份清单的既有产物必须重精化——这是评审「陈旧 pimir 被静默复用」
+    反例的主入口面；合法跳过（清单逐项一致）由 test_refine_identity.py
+    的四组场景用例覆盖。"""
+    assert len(_refine_calls(tmp_path, monkeypatch, "oplevel", "oplevel")) == 1

@@ -20,7 +20,7 @@ source "$(python3 -c 'import json; print(json.load(open("paths.json"))["pytorch_
 python scripts/tune_pipeline.py --config examples/tune/quick.yaml
 ```
 
-　　CEVA 64 核画像、一个真实请求、四维 16 个候选（DPU 数 × PP 段数 × tasklet 数 × 编译优化开关）。真实执行图编译、算子编译、成本精化与 pipeline 仿真，不使用 `--skip-simulation`，也不使用假目标。产物在 `test-results/tune-quick-4d/`。
+　　CEVA 64 核画像、一个真实请求、四维 16 个候选（DPU 数 × PP 段数 × tasklet 数 × 编译优化开关）。真实执行图编译、算子编译、成本精化与 pipeline 仿真，不使用 `--skip-simulation`，也不使用假目标。产物在 `test-results/tune-quick-4d/`，为本机运行产物，不随仓库保存，需要时重新运行上述命令生成。
 
 ### 2.2 策略搜索
 

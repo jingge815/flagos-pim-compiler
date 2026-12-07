@@ -309,6 +309,40 @@ def test_failed_candidate_leaves_no_complete_cache(tmp_path):
     assert not (cfg.output.dir / "cache" / "compile" / key).exists()
 
 
+def test_real_compile_releases_model_cache(tmp_path, monkeypatch):
+    """编译产物落盘后必须清空权重缓存再返回。
+
+    仿真不再需要 7B 权重；进程内常驻 ~14GB/条曾把 22 条并行泳道钉在
+    ~350GB，是两次发射期整机内存崩溃的根因（2026-12-01）。
+    """
+    import tune.steps as steps
+
+    monkeypatch.setattr(steps, "_load_model", lambda _dir: object())
+    monkeypatch.setattr(steps, "build_strategy", lambda *a, **k: object())
+    monkeypatch.setattr(steps, "model_dims", lambda _dir: {"hidden": 8})
+    monkeypatch.setattr(steps, "_fixed_partition_plan", lambda *a, **k: None)
+    monkeypatch.setattr(
+        steps, "_request_kv_tokens", lambda *a, **k: [4])
+    monkeypatch.setattr(
+        steps, "_max_inflight_requests", lambda *a, **k: 1)
+    import genesim_bridge.placement_export as placement_export
+    monkeypatch.setattr(
+        placement_export, "export_placement_for_strategy",
+        lambda *a, **k: "fake-artifacts")
+
+    cfg = _config(tmp_path)
+    inputs = _inputs(cfg)
+    state = _state(cfg)
+    steps._MODEL_CACHE.clear()
+    try:
+        result = steps._real_compile(
+            cfg, inputs, state, tmp_path / "compile-out", False)
+        assert result == "fake-artifacts"
+        assert steps._MODEL_CACHE == {}, "编译完成后权重缓存必须清空"
+    finally:
+        steps._MODEL_CACHE.clear()
+
+
 def test_compile_and_sim_keys_split_by_field(tmp_path):
     cfg = _config(tmp_path)
     inputs = _inputs(cfg)
@@ -976,7 +1010,7 @@ def test_build_sim_writes_strict_config_and_contract(tmp_path):
     assert config["pim"]["clock_period_ns"] == state.profile.clock_period_ns
     contract = json.loads(contract_path.read_text())
     assert contract["profile_sha256"] == state.profile.profile_sha256()
-    assert contract["expected"]["system.num_pim_devices"] == 1
+    assert contract["expected"]["system.num_pim_devices"] == 8
     assert contract["expected"]["ceva.local_memory_bytes"] == 8_000_000_000
 
 
@@ -2277,6 +2311,27 @@ def test_sim_completion_rejects_trace_outside_the_final_mapping(tmp_path):
         _publish_sim_complete(cfg, inputs, sim_dir, key, compile_key, output, "fixed")
 
 
+def test_sim_completion_accepts_phase_variant_traces(tmp_path):
+    """逐相位产物让同一算子有多份 trace（prefill、decode 档）。
+
+    覆盖判据按算子编号集合，登记文件取全部轨迹；多份相位轨迹不得被
+    当成重复而拒绝发布。
+    """
+    from tune.steps import _publish_sim_complete
+
+    cfg, inputs, sim_dir, output, key, compile_key = _built_sim(tmp_path)
+    for name in ("op_0_prefill_GEMM.pim_trace", "op_0_prefill_b1_GEMM.pim_trace"):
+        (sim_dir / "pim_traces" / name).write_text(json.dumps(
+            {"op_id": 0, "compile_signature": {"trace_source": "pimir"}}))
+    _publish_sim_complete(cfg, inputs, sim_dir, key, compile_key, output, "fixed")
+    files = json.loads((sim_dir / "completion.json").read_text())["files"]
+    assert {
+        "pim_traces/op_0_GEMM.pim_trace",
+        "pim_traces/op_0_prefill_GEMM.pim_trace",
+        "pim_traces/op_0_prefill_b1_GEMM.pim_trace",
+    } <= set(files)
+
+
 # ---- 评审 round09：trace 必须精确对应最终 PIM 执行目标 ----
 
 
@@ -2406,6 +2461,10 @@ def test_request_kv_tokens_follow_genesim_peak_offsets():
     assert _request_kv_tokens((
         RequestBound(prompt_tokens=4, output_tokens=1, initial_kv=2),
     )) == (6,)
+    # 补齐后的 prefill 行数占 KV 槽：128 补齐到 256、输出 64，峰值是 256+64-1。
+    assert _request_kv_tokens((
+        RequestBound(prompt_tokens=128, output_tokens=64, padded_prompt_tokens=256),
+    )) == (319,)
 
 
 def test_real_compile_passes_request_peaks_and_concurrency(
@@ -2534,7 +2593,8 @@ def test_compile_key_covers_effective_request_concurrency(tmp_path):
         base = (cfg.profile_path.parent / base).resolve()
     custom = tmp_path / "sim_concurrency.yaml"
     payload = yaml.safe_load(base.read_text())
-    payload.setdefault("scheduler", {})["max_inflight_requests"] = 2
+    # 基配置并发上限 128 会被 2 个请求截断，改小到 1 才真正改变生效并发。
+    payload.setdefault("scheduler", {})["max_inflight_requests"] = 1
     custom.write_text(yaml.safe_dump(payload, sort_keys=False))
     profile = replace(state.profile, base_genesim_config=str(custom))
     slower_admission = replace(state, profile=profile)
@@ -2935,3 +2995,148 @@ def test_cached_search_metrics_must_match_the_effective_config(tmp_path):
     completion["autotune_metrics_sha256"] = file_sha256(autotune_path)
     completion_path.write_text(json.dumps(completion))
     assert _find_cached_sim(cfg, _inputs(cfg), first.sim_key) is None
+
+
+def _config_with(tmp_path, **sections):
+    """在基础配置上覆盖顶层段（浅替换后重新加载）。"""
+    raw = {
+        "simulation": sections.get("simulation",
+                                   {"use_cost_sidecar": False}),
+    }
+    # 复用 _config 的完整构造：先造基础再改段
+    base = _config(tmp_path)
+    from dataclasses import replace as _replace
+    from tune.config import SimulationConfig
+    simulation = SimulationConfig(
+        use_cost_sidecar=raw["simulation"]["use_cost_sidecar"],
+        vendor_phase_file=raw["simulation"].get("vendor_phase_file"),
+        vendor_device_factors=raw["simulation"].get(
+            "vendor_device_factors", {}))
+    # vendor_phase_file 解析为 Path（与 _optional_path 语义一致）
+    from pathlib import Path as _P
+    if isinstance(simulation.vendor_phase_file, str):
+        simulation = _replace(
+            simulation, vendor_phase_file=_P(simulation.vendor_phase_file))
+    return _replace(base, simulation=simulation)
+
+
+def test_build_sim_wires_vendor_phase_domain(tmp_path):
+    """round06 问题5：声明 vendor phase sidecar 的扫描点经生效 conf 与
+    仿真契约携带 phase 域身份——sidecar 路径进 scheduler，sha256 进
+    binding 契约，设备对齐系数（round11 起为带标定身份记录）随档生效
+    并原样透传。"""
+    factors = {
+        "decode": {"factor": 0.56442,
+                   "shape": {"query_tokens": 1, "kv_slots": 1024,
+                             "dtype": "float16"},
+                   "engines_per_dpu": 4, "engine_spec": "8k",
+                   "workload": "十步 decode 均值",
+                   "device_cycles": 18846471.6, "analyzer_cycles": 1043458,
+                   "analyzer_replicas": 32},
+        "prefill": {"factor": 2.84636,
+                    "shape": {"query_tokens": 1024, "kv_slots": 1024,
+                              "dtype": "float16"},
+                    "engines_per_dpu": 4, "engine_spec": "8k",
+                    "workload": "prompt seq=1024 单步",
+                    "device_cycles": 971130435, "analyzer_cycles": 10661972,
+                    "analyzer_replicas": 32}}
+    sidecar = tmp_path / "assets" / "vendor_phase.json"
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    sidecar.write_text("{}")
+    cfg = _config_with(tmp_path, simulation={
+        "use_cost_sidecar": False,
+        "vendor_phase_file": str(sidecar),
+        "vendor_device_factors": factors})
+    inputs = _inputs(cfg)
+    state = _state(cfg)
+    artifacts = build_candidate(cfg, inputs, state, compile_fn=_fake_compile,
+                                refine_fn=_fake_refine)
+    sim_dir = cfg.output.dir / "sim" / "unit"
+    config_path, contract_path = build_sim(cfg, inputs, state, artifacts,
+                                           sim_dir)
+    config = yaml.safe_load(config_path.read_text())
+    assert config["scheduler"]["vendor_phase_file"] == str(sidecar)
+    assert config["scheduler"]["vendor_device_factors"] == factors
+    contract = json.loads(contract_path.read_text())
+    import hashlib
+    assert contract["compile"]["artifacts"]["vendor_phase_sha256"] == \
+        hashlib.sha256(sidecar.read_bytes()).hexdigest()
+
+
+def test_build_sim_without_vendor_phase_keeps_old_chain(tmp_path):
+    cfg = _config(tmp_path)
+    inputs = _inputs(cfg)
+    state = _state(cfg)
+    artifacts = build_candidate(cfg, inputs, state, compile_fn=_fake_compile,
+                                refine_fn=_fake_refine)
+    sim_dir = cfg.output.dir / "sim" / "unit"
+    config_path, contract_path = build_sim(cfg, inputs, state, artifacts,
+                                           sim_dir)
+    config = yaml.safe_load(config_path.read_text())
+    # 未声明时保持旧链路：vendor_phase_file 空（4e 基础 conf 自带的
+    # 设备系数保持原值、无 sidecar 时不消费），契约不新增 sha 键。
+    assert config["scheduler"]["vendor_phase_file"] == ""
+    assert "vendor_phase_sha256" not in json.loads(
+        contract_path.read_text())["compile"]["artifacts"]
+
+
+def test_sim_key_binds_vendor_phase_cost_identity(tmp_path):
+    """round07 问题2：仿真键必须绑定代价来源身份——旧链路、不同 sidecar
+    内容与设备系数变化都换键重跑，只有内容完全相同才允许复用旧结果。"""
+    sidecar = tmp_path / "assets" / "vendor_phase.json"
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    sidecar.write_bytes(b'{"sidecar": 1}')
+    other = tmp_path / "assets" / "vendor_phase_other.json"
+    other.write_bytes(b'{"sidecar": 2}')
+
+    from tune.config import SimulationConfig
+
+    def key_for(vpf=None, factors=None):
+        simulation = SimulationConfig(
+            use_cost_sidecar=False, vendor_phase_file=vpf,
+            vendor_device_factors=factors or {})
+        cfg = replace(_config(tmp_path), simulation=simulation)
+        return sim_key(cfg, _inputs(cfg), _state(cfg), "compile-key")
+
+    old_chain = key_for()
+    with_sidecar = key_for(sidecar, {"decode": 0.56})
+    same_content_other_path = key_for(other, {"decode": 0.56})
+    same_content = key_for(sidecar, {"decode": 0.56})
+    factors_changed = key_for(sidecar, {"decode": 56.0})
+    sidecar.write_bytes(b'{"sidecar": 1-changed}')
+    same_path_new_content = key_for(sidecar, {"decode": 0.56})
+
+    assert old_chain != with_sidecar, "旧链路与 phase 域必须分键"
+    assert with_sidecar == same_content, "完全相同的代价身份允许复用"
+    assert with_sidecar != same_content_other_path, "不同 sidecar 内容必须换键"
+    assert with_sidecar != factors_changed, "设备对齐系数变化必须换键"
+    assert with_sidecar != same_path_new_content, "同路径换内容必须换键"
+
+
+def test_fast_cache_misses_when_vendor_phase_identity_changes(tmp_path):
+    """round07 问题2 的端到端面：fast 缓存命中必须比较本次期望的代价
+    来源身份——sidecar 内容变化后不得复用旧仿真结果（仿真须重跑）。"""
+    sidecar = tmp_path / "assets" / "vendor_phase.json"
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    sidecar.write_bytes(b'{"sidecar": 1}')
+
+    def evaluate():
+        cfg = _config_with(tmp_path, simulation={
+            "use_cost_sidecar": False,
+            "vendor_phase_file": str(sidecar),
+            "vendor_device_factors": {"decode": 0.56}})
+        return evaluate_candidate(
+            cfg, _inputs(cfg), _state(cfg), sequence=0,
+            compile_fn=_fake_compile, refine_fn=_fake_refine, sim_fn=_fake_sim)
+
+    first = evaluate()
+    assert first.status == "success" and not first.sim_cache_hit
+    second = evaluate()
+    assert second.status == "success" and second.sim_cache_hit, (
+        "相同代价身份的第二次评估应命中缓存")
+    assert second.metrics["total_time_s"] == first.metrics["total_time_s"]
+
+    sidecar.write_bytes(b'{"sidecar": 1-changed}')
+    third = evaluate()
+    assert third.status == "success" and not third.sim_cache_hit, (
+        "sidecar 内容变化后必须重新仿真，不得复用旧结果")

@@ -15,6 +15,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from scripts.run_full_pipeline import SweepRun, aggregate_batch_report, parse_batch_list
 
+# 扫参用例的临时场景 conf 文件名（主流程里由 resolve_scenario 从画像解析）。
+SWEEP_CONF = "ceva_64core_4e.yaml"
+
 
 def test_parse_batch_list() -> None:
     assert parse_batch_list("1,2,4,8") == (1, 2, 4, 8)
@@ -514,7 +517,7 @@ def test_relative_log_dir_smoke(monkeypatch, tmp_path) -> None:
 
     genesim = tmp_path / "genesim"
     (genesim / "conf").mkdir(parents=True)
-    src = genesim / "conf" / fp.CEVA_SIM_CONFIG
+    src = genesim / "conf" / SWEEP_CONF
     src.write_text("scheduler: {}\n")
     config = fp.ceva_sim_config(
         src, log_dir / "ceva-config", tmp_path / "placement.json",
@@ -522,7 +525,7 @@ def test_relative_log_dir_smoke(monkeypatch, tmp_path) -> None:
     config_path = Path(config)
     assert config_path.is_absolute()
     # 相对配置才会被拼到 genesim/conf 下：断言落点在预期的日志目录里。
-    assert (log_dir / "ceva-config" / fp.CEVA_SIM_CONFIG).is_file()
+    assert (log_dir / "ceva-config" / SWEEP_CONF).is_file()
     loaded = yaml.safe_load(config_path.read_text())
     assert loaded["trace"]["path"] == str(log_dir / "closed.json")
 
@@ -566,7 +569,7 @@ def _fake_simulate_factory(fail_labels: dict[str, str]):
     """按档注入失败：label -> StepFailed 消息；其余档写产物并返回 summary。"""
 
     def simulate(genesim, config, log_dir, *, label, results_dir=None,
-                 max_requests=None):
+                 max_requests=None, **kwargs):
         from scripts.run_full_pipeline import StepFailed
 
         if label in fail_labels:
@@ -588,12 +591,35 @@ def _sweep_env(monkeypatch, tmp_path):
 
     genesim = tmp_path / "genesim"
     (genesim / "conf").mkdir(parents=True)
-    (genesim / "conf" / fp.CEVA_SIM_CONFIG).write_text(yaml.safe_dump(
+    (genesim / "conf" / SWEEP_CONF).write_text(yaml.safe_dump(
         {"scheduler": {}, "trace": {"num_requests": 4}}))
     monkeypatch.setattr(fp, "_REPO_ROOT", tmp_path)
     monkeypatch.setattr("tune._genesim.trace_api",
                         lambda: (_FakeTraceSource, None))
     return fp, genesim
+
+
+def test_sim_config_for_cores_switches_to_128core_sibling(tmp_path) -> None:
+    """DP 副本按物理核数换场景 conf：64 核沿用画像同档，128 核取同目录
+    同档位的兄弟文件；其余核数、或画像同档 conf 推不出兄弟文件时直接抛。"""
+    from scripts import run_full_pipeline as fp
+
+    conf = tmp_path / "conf"
+    conf.mkdir()
+    for name in ("ceva_64core_4e.yaml", "ceva_128core_4e.yaml",
+                 "ceva_64core_1e.yaml", "ceva_128core_1e.yaml",
+                 "ceva_single_core_4e.yaml"):
+        (conf / name).write_text("scheduler: {}\n")
+    base = conf / "ceva_64core_4e.yaml"
+    assert fp.sim_config_for_cores(64, base) == base
+    assert fp.sim_config_for_cores(128, base) == conf / "ceva_128core_4e.yaml"
+    # 档位跟着画像同档 conf 走：1e 画像的 DP 副本不会混到 4e 场景。
+    assert fp.sim_config_for_cores(
+        128, conf / "ceva_64core_1e.yaml") == conf / "ceva_128core_1e.yaml"
+    with pytest.raises(fp.StepFailed, match="没有对应的 CEVA 场景配置"):
+        fp.sim_config_for_cores(32, base)
+    with pytest.raises(fp.StepFailed, match="没有对应的 CEVA 场景配置"):
+        fp.sim_config_for_cores(128, conf / "ceva_single_core_4e.yaml")
 
 
 def test_sweep_capacity_wall_continues(monkeypatch, tmp_path) -> None:
@@ -610,6 +636,7 @@ def test_sweep_capacity_wall_continues(monkeypatch, tmp_path) -> None:
     args = Namespace(max_requests=4, replicas=1, pipeline_overlap=False,
                                num_dpus=64, kv_head_pin=False)
     scope = fp.run_batch_sweep(genesim, tmp_path / "logs", placement, (1, 2, 4), (1,), args,
+                               sim_config=genesim / "conf" / SWEEP_CONF,
                                trace_path=None, num_requests=4, max_seq=None)
     report = scope.read_text()
     assert "容量墙" in report and "B=4" in report
@@ -631,6 +658,7 @@ def test_sweep_all_batches_hit_wall(monkeypatch, tmp_path) -> None:
     scope = fp.run_batch_sweep(genesim, tmp_path / "logs", placement, (4,), (1,),
                                Namespace(max_requests=4, replicas=1, pipeline_overlap=False,
                                num_dpus=64, kv_head_pin=False),
+                               sim_config=genesim / "conf" / SWEEP_CONF,
                                trace_path=None, num_requests=4, max_seq=None)
     report = scope.read_text()
     assert "容量墙" in report and "B=4" in report
@@ -654,7 +682,8 @@ def test_sweep_non_capacity_failure_raises(monkeypatch, tmp_path) -> None:
         fp.run_batch_sweep(genesim, tmp_path / "logs", placement, (1, 2), (1,),
                            Namespace(max_requests=4, replicas=1, pipeline_overlap=False,
                                num_dpus=64, kv_head_pin=False),
-                           trace_path=None, num_requests=4, max_seq=None)
+                           sim_config=genesim / "conf" / SWEEP_CONF,
+                               trace_path=None, num_requests=4, max_seq=None)
 
 
 def test_sweep_wall_keeps_g_dimension(monkeypatch, tmp_path) -> None:
@@ -671,6 +700,7 @@ def test_sweep_wall_keeps_g_dimension(monkeypatch, tmp_path) -> None:
     scope = fp.run_batch_sweep(genesim, tmp_path / "logs", placement, (4,), (1, 4),
                                Namespace(max_requests=4, replicas=1, pipeline_overlap=False,
                                num_dpus=64, kv_head_pin=False),
+                               sim_config=genesim / "conf" / SWEEP_CONF,
                                trace_path=None, num_requests=4, max_seq=None)
     report = scope.read_text()
     # 失败组合 (4,4) 直接列出；成功的 (4,1) 不被反推成命中档。
@@ -697,6 +727,7 @@ def test_sweep_capacity_note_and_dp_estimate(monkeypatch, tmp_path) -> None:
     scope = fp.run_batch_sweep(genesim, tmp_path / "logs", placement, (1, 2), (1,),
                                Namespace(max_requests=4, replicas=1, pipeline_overlap=False,
                                num_dpus=64, kv_head_pin=False),
+                               sim_config=genesim / "conf" / SWEEP_CONF,
                                trace_path=None, num_requests=4, max_seq=795)
     report = scope.read_text()
     # B=1：100+400=500/1000=50%；B=2：900/1000=90%，最紧 DPU 是 dpu3。
@@ -725,7 +756,8 @@ def test_sweep_max_seq_mismatch_raises(monkeypatch, tmp_path) -> None:
         fp.run_batch_sweep(genesim, tmp_path / "logs", placement, (1, 2), (1,),
                            Namespace(max_requests=4, replicas=1, pipeline_overlap=False,
                                num_dpus=64, kv_head_pin=False),
-                           trace_path=None, num_requests=4, max_seq=795)
+                           sim_config=genesim / "conf" / SWEEP_CONF,
+                               trace_path=None, num_requests=4, max_seq=795)
 
 
 def test_sweep_capacity_without_max_seq_raises(monkeypatch, tmp_path) -> None:
@@ -745,7 +777,8 @@ def test_sweep_capacity_without_max_seq_raises(monkeypatch, tmp_path) -> None:
         fp.run_batch_sweep(genesim, tmp_path / "logs", placement, (1, 2), (1,),
                            Namespace(max_requests=4, replicas=1, pipeline_overlap=False,
                                num_dpus=64, kv_head_pin=False),
-                           trace_path=None, num_requests=4, max_seq=795)
+                           sim_config=genesim / "conf" / SWEEP_CONF,
+                               trace_path=None, num_requests=4, max_seq=795)
 
 
 def test_synthesize_closed_trace_feeds_max_seq(monkeypatch, tmp_path) -> None:
@@ -891,7 +924,7 @@ def test_sweep_passes_replicas_to_tier_configs(monkeypatch, tmp_path) -> None:
     real_simulate = fp.step_e_simulate
 
     def capture_simulate(genesim, config, log_dir, *, label, results_dir=None,
-                         max_requests=None):
+                         max_requests=None, **kwargs):
         written.append(Path(config))
         return _fake_simulate_factory({})(genesim, config, log_dir,
                                           label=label,
@@ -901,6 +934,7 @@ def test_sweep_passes_replicas_to_tier_configs(monkeypatch, tmp_path) -> None:
     args = Namespace(max_requests=4, replicas=2, pipeline_overlap=False,
                              num_dpus=64, kv_head_pin=False)
     scope = fp.run_batch_sweep(genesim, tmp_path / "logs", placement, (1, 2), (1,), args,
+                               sim_config=genesim / "conf" / SWEEP_CONF,
                                trace_path=None, num_requests=4, max_seq=None)
     assert len(written) == 2
     for config in written:
@@ -1056,7 +1090,8 @@ def test_sweep_report_writes_named_scope_file_and_index(
     args = Namespace(max_requests=4, replicas=1, pipeline_overlap=False,
                      num_dpus=64, kv_head_pin=False, report_name="b-curve")
     scope = fp.run_batch_sweep(genesim, tmp_path / "logs", placement, (1, 2), (1,),
-                               args, trace_path=None, num_requests=4, max_seq=None,
+                               args, sim_config=genesim / "conf" / SWEEP_CONF,
+                               trace_path=None, num_requests=4, max_seq=None,
                                report_name=args.report_name)
     out_dir = tmp_path / "test-results" / "batch-sweep"
     assert scope == out_dir / "report-b-curve.md" and scope.is_file()
@@ -1072,7 +1107,8 @@ def test_sweep_report_writes_named_scope_file_and_index(
         genesim, tmp_path / "logs", placement, (1, 2), (1,),
         Namespace(max_requests=4, replicas=1, pipeline_overlap=False,
                                num_dpus=64, kv_head_pin=False),
-        trace_path=None, num_requests=4, max_seq=None)
+        sim_config=genesim / "conf" / SWEEP_CONF,
+                               trace_path=None, num_requests=4, max_seq=None)
     assert scope_auto == out_dir / "report-b1-2g1.md" and scope_auto.is_file()
 
 
@@ -1121,7 +1157,7 @@ def test_sweep_labels_replica_tiers_separately(monkeypatch, tmp_path) -> None:
     real_simulate = fp.step_e_simulate
 
     def capture(genesim, config, log_dir, *, label, results_dir=None,
-                max_requests=None):
+                max_requests=None, **kwargs):
         labels.append(label)
         return _fake_simulate_factory({})(genesim, config, log_dir, label=label,
                                          results_dir=results_dir)
@@ -1130,7 +1166,8 @@ def test_sweep_labels_replica_tiers_separately(monkeypatch, tmp_path) -> None:
     fp.run_batch_sweep(genesim, tmp_path / "logs", placement, (4,), (2,),
                        Namespace(max_requests=4, replicas=2, pipeline_overlap=False,
                              num_dpus=64, kv_head_pin=False),
-                       trace_path=None, num_requests=4, max_seq=None)
+                       sim_config=genesim / "conf" / SWEEP_CONF,
+                               trace_path=None, num_requests=4, max_seq=None)
     assert labels == ["b4g2dp2"]
     assert (tmp_path / "logs" / "sweep" / "b4g2dp2" / "batch_metrics.json").is_file()
 
@@ -1212,7 +1249,7 @@ def test_sweep_report_identity_separates_kv_head_pin_states(
     labels: list[str] = []
 
     def simulate(genesim, config, log_dir, *, label, results_dir=None,
-                 max_requests=None):
+                 max_requests=None, **kwargs):
         labels.append(label)
         assert results_dir is not None
         results_dir.mkdir(parents=True, exist_ok=True)
@@ -1230,7 +1267,8 @@ def test_sweep_report_identity_separates_kv_head_pin_states(
                         (tmp_path / "logs-ms", {"max_seq": 795})):
         fp.run_batch_sweep(genesim, logs, placement, (4,), (1,),
                            Namespace(**common, **extra),
-                           trace_path=None, num_requests=4, max_seq=None)
+                           sim_config=genesim / "conf" / SWEEP_CONF,
+                               trace_path=None, num_requests=4, max_seq=None)
     out_dir = tmp_path / "test-results" / "batch-sweep"
     plain = (out_dir / "report-b4g1.md").read_text()
     pinned = (out_dir / "report-b4g1khp.md").read_text()
@@ -1376,7 +1414,8 @@ def test_sweep_weight_reuse_paired_runs(monkeypatch, tmp_path) -> None:
                      num_dpus=64, kv_head_pin=False, weight_reuse=True,
                      max_seq=None)
     scope = fp.run_batch_sweep(genesim, tmp_path / "logs", placement,
-                               (2,), (1,), args, trace_path=None,
+                               (2,), (1,), args, sim_config=genesim / "conf" / SWEEP_CONF,
+                               trace_path=None,
                                num_requests=4, max_seq=None)
     report = scope.read_text()
     # 两态产物目录互不覆盖（wr 后缀），报告带成对对比段。
@@ -1580,9 +1619,16 @@ def test_main_export_includes_per_slot_for_overlap_and_reuse(
     monkeypatch.setattr(fp, "llama2_7b_model_dir", lambda: tmp_path / "model")
     monkeypatch.setattr(
         fp, "step_a_model_ir",
-        lambda genesim, model_dir, log_dir: tmp_path / "m.ir")
+        lambda genesim, model_dir, log_dir, **kwargs: tmp_path / "m.ir")
     monkeypatch.setattr(fp, "step_a2_refine_pimir_ir", lambda *a, **k: None)
     monkeypatch.setattr(fp, "step_bcd_export", fake_export)
+    # 场景 conf 由画像解析（merge 自 ceva 侧）：临时 genesim 没有画像配对，
+    # 直接给出场景 conf 路径。
+    scenario_conf = tmp_path / "genesim" / "conf" / SWEEP_CONF
+    scenario_conf.parent.mkdir(parents=True)
+    scenario_conf.write_text("scheduler: {}\n")
+    monkeypatch.setattr(
+        fp, "resolve_scenario", lambda genesim, profile: scenario_conf)
 
     def run_main(extra: list[str]) -> None:
         argv = ["run_full_pipeline.py", "--num-stages", "4",

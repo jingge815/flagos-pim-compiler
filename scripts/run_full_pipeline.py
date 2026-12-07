@@ -61,17 +61,17 @@ from typing import Any, Dict, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from contracts.vendor_phase import verify_phase_results_contract
 from genesim_bridge.paths import (ceva_reference_dir, ceva_workspace, genesim_models_dir,
                                   genesim_root, llama2_7b_model_dir)
+from genesim_bridge.refine_identity import (refine_identity,
+                                            refine_identity_matches)
+from genesim_bridge.vendor_phase_costs import parse_profile_filename
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-# 默认走 GeneSim 的 CEVA 64 核 4e 画像：编译预算必须与画像一致，否则严格门禁会拒绝产物。
-CEVA_MRAM_BYTES = 8_000_000_000
-CEVA_SYS_RESERVE_BYTES = 0
-CEVA_SIM_CONFIG = "ceva_64core_4e.yaml"
-# DP 副本按物理核数选 CEVA 场景：G=2 × 64 DPU = 128 核配置（R8 多 batch 并行）。
-CEVA_SIM_CONFIGS_BY_CORES = {64: CEVA_SIM_CONFIG, 128: "ceva_128core_4e.yaml"}
-# DPU 数缺省也从这份画像推导（64）；与 export_pp_placement.py 同源。
+# 场景由 --profile 一份输入解析（round04 问题2）：DPU 数、编译预算与仿真
+# conf 都从同一画像推导；MRAM/预留字节不再用独立常量，避免画像换了预算
+# 还是旧档（与 export_pp_placement.apply_profile_defaults 同源）。
 DEFAULT_PROFILE = _REPO_ROOT / "contracts" / "profiles" / "ceva_64core_4e.json"
 # 七个投影，缺一个都说明 IR 或匹配退化了。
 _EXPECTED_ROLES = {
@@ -891,6 +891,7 @@ def _ir_op_ids(ir_path: Path) -> list[int]:
 
 def step_a2_refine_pimir_ir(
     genesim: Path, ir_path: Path, log_dir: Path, placement: Path | None = None,
+    *, models_dir: Path | None = None,
 ) -> Path:
     """(A2) 从刚生成的图骨架 IR 精化出仿真要加载的 pimir 成本 IR。
 
@@ -901,31 +902,33 @@ def step_a2_refine_pimir_ir(
     （2026-10-07 的 6144 个模板 trace 就是这么来的）。放进主流程后，图骨架
     与精化 IR 永远是同一次运行里的同一套编号。
 
-    已存在且编号序列与图骨架一致时跳过重新精化：refine 只回填成本、不改
-    结构，结构一致就是同一份。注意成本口径不在比对范围——工具链重编后
-    想强制重算成本，删掉这份文件再跑即可。
+    复用判据是内容寻址身份清单（round07 问题4）：源 IR 全文、画像、放置
+    （融合清单来源）、序列长度、ir_level 与工具源码任一项变化都重新精化，
+    「编号序列相同」不再代表「成本场景相同」。想强制重算成本，删掉产物或
+    清单再跑即可。
     """
     print("\n[A2] 图骨架 IR → 精化 pimir 成本 IR（仿真加载的那份）")
-    pimir_ir = genesim / "models" / _PIMIR_IR_NAME
-    fusion_requested = False
-    if placement is not None and Path(placement).is_file():
-        placement_data = json.loads(Path(placement).read_text())
-        fusion_requested = bool(placement_data.get("fused_activations"))
+    # models_dir 缺省是共享的 genesim/models；主流程传本流程工作目录，
+    # 与并行运行的 ./run_all.sh（也精化同名产物）各写各的。
+    models_dir = Path(models_dir) if models_dir is not None else genesim / "models"
+    pimir_ir = models_dir / _PIMIR_IR_NAME
     # sidecar 按实际档位命名：无 GPU 时走 oplevel，不能覆盖 pimir 那份。
     ir_level = _refine_ir_level()
-    sidecar = genesim / "models" / f"llama2_7b_{ir_level}_extensions.json"
-    # 跳过还要求本档位的 sidecar 在且自报档位相符：换了档位（有无 GPU）就重新精化。
-    sidecar_ok = (sidecar.is_file()
-                  and json.loads(sidecar.read_text()).get("ir_level") == ir_level)
-    if (pimir_ir.is_file() and _ir_op_ids(pimir_ir) == _ir_op_ids(ir_path)
-            and not fusion_requested and sidecar_ok):
-        print(f"    精化 IR 与图骨架同套编号（{pimir_ir.name}），{ir_level} sidecar 在，跳过重新精化")
+    sidecar = models_dir / f"llama2_7b_{ir_level}_extensions.json"
+    identity = refine_identity(
+        ir_path, seq_len=int(_REFINE_SEQ_LEN), ir_level=ir_level,
+        profile=_ACTIVE_PROFILE, fusion_from=placement)
+    if refine_identity_matches(pimir_ir, sidecar, identity):
+        print(f"    精化 IR 的输入身份与清单一致（{pimir_ir.name}，"
+              f"{ir_level} sidecar 在），跳过重新精化")
         return pimir_ir
     cmd = [
         "python", "scripts/refine_ir_with_flagtree.py",
         "--ir", str(ir_path), "--out-ir", str(pimir_ir),
         "--sidecar", str(sidecar),
         "--seq-len", _REFINE_SEQ_LEN, "--ir-level", ir_level,
+        # 精化与导出/仿真共用同一画像：场景身份贯通到成本测量（round04 问题2）。
+        "--profile", str(_ACTIVE_PROFILE),
     ]
     # 放置 sidecar 里带图编译器的融合清单。没有它就按未融合算，会把已被吸收的
     # 激活再计一遍——所以必须在放置导出之后跑，并且把这份 sidecar 传进来。
@@ -943,20 +946,27 @@ def step_a2_refine_pimir_ir(
     return pimir_ir
 
 
-def sim_config_for_cores(physical_dpus: int) -> str:
-    """按物理核数选 CEVA 场景配置；没有对应配置时直接抛。"""
-    config = CEVA_SIM_CONFIGS_BY_CORES.get(physical_dpus)
-    if config is None:
+def sim_config_for_cores(physical_dpus: int, base_config: Path) -> Path:
+    """按物理核数选 CEVA 场景配置；没有对应配置时直接抛。
+
+    单副本（64 核）用画像同档 conf；DP 副本 ×2（128 核，R8 多 batch 并行）
+    取同目录同档位的 128 核兄弟 conf（ceva_64core_4e → ceva_128core_4e）。
+    """
+    if physical_dpus == 64:
+        return base_config
+    config = base_config.with_name(
+        base_config.name.replace("64core", "128core"))
+    if physical_dpus != 128 or config.name == base_config.name:
         raise StepFailed(
             f"物理 DPU 数 {physical_dpus} 没有对应的 CEVA 场景配置"
-            f"（可用核数：{sorted(CEVA_SIM_CONFIGS_BY_CORES)}）；DP 副本形态"
-            "当前只覆盖 64/128 核。")
+            f"（画像同档 conf {base_config.name}）；DP 副本形态当前只覆盖"
+            " 64/128 核。")
     return config
 
 
 def step_zero_pu_mapping(
     genesim: Path, ir_path: Path, num_stages: int, num_dpus: int, log_dir: Path,
-    *, replicas: int = 1, sim_config: str = CEVA_SIM_CONFIG,
+    *, replicas: int = 1, sim_config: Path, out_dir: Path | None = None,
 ) -> Path:
     """(0) GeneSim 给出固定 PU 映射，核对逐段的 Cluster 归属合理。
 
@@ -971,12 +981,13 @@ def step_zero_pu_mapping(
     stem = f"llama2_7b_tp{tp_width}_pp{num_stages}_plan.json"
     if replicas > 1:
         stem = f"llama2_7b_tp{tp_width}_pp{num_stages}_dp{replicas}_plan.json"
-    plan_path = genesim / "models" / stem
+    out_dir = Path(out_dir) if out_dir is not None else genesim / "models"
+    plan_path = out_dir / stem
     mapping_args = [] if replicas == 1 else ["--replicas", str(replicas)]
     _run(
         ["python", "scripts/export_fixed_pu_mapping.py",
          "--num-stages", str(num_stages), "--num-dpus", str(num_dpus),
-         "--config", f"conf/{sim_config}",
+         "--config", str(sim_config),
          "--ir", str(ir_path), "--out", str(plan_path), *mapping_args],
         cwd=genesim, log_path=log_dir / "0_pu_mapping.log",
     )
@@ -1086,11 +1097,14 @@ def step_bcd_export(
     num_stages: int, num_dpus: int, log_dir: Path,
     *, plan_path: Optional[Path] = None, batch_sizes: tuple[int, ...] = (1,),
     max_seq: Optional[int] = None, replicas: int = 1, kv_head_pin: bool = False,
-    per_slot_prefill: bool = False,
+    per_slot_prefill: bool = False, profile: Path = DEFAULT_PROFILE,
+    models_dir: Optional[Path] = None, ir_path: Optional[Path] = None,
 ) -> Path:
     """(B)(C)(D) 图编译 + 算子编译 + 导出 sidecar，核对各类字段都写了。
 
-    `plan_path` 给了就按 GeneSim 的方案编译（段数由方案决定），否则用 --num-stages。
+    `plan_path` 给了就按 GeneSim 的方案编译（段数由方案决定），否则用
+    --num-stages。编译预算（MRAM/预留）由画像推导，不再用独立常量——
+    画像换档时预算必须跟着换（round04 问题2）。
     `batch_sizes` 非单档 1 时把档列表透传给导出脚本（逐相位逐档产物）。
     `max_seq` 给了就透传给导出脚本作 KV 布局与容量表的序列长度口径
     （扫参必须与仿真 trace 同源；经典单档路径不传、沿用导出脚本缺省）。
@@ -1109,16 +1123,21 @@ def step_bcd_export(
     replica_args = ([] if replicas == 1 else ["--replicas", str(replicas)])
     pin_args = ["--kv-head-pin"] if kv_head_pin else []
     slot_args = ["--per-slot-prefill"] if per_slot_prefill else []
+    # 展开产物目录缺省是共享的 <genesim>/models；主流程传本流程工作目录，
+    # 子进程的输入 IR 与输出 sidecar/placed.ir 都不再落到共享目录。
+    path_args = ([] if ir_path is None else ["--ir", str(ir_path)])
+    out_args = ([] if models_dir is None else ["--out-dir", str(models_dir)])
     _run(
         ["python", "scripts/export_pp_placement.py",
          *strategy_args, "--measure-kernel-tiles",
-         "--mram-bytes", str(CEVA_MRAM_BYTES),
-         "--sys-reserve-bytes", str(CEVA_SYS_RESERVE_BYTES),
+         "--profile", str(profile),
+         *path_args, *out_args,
          *batch_args, *max_seq_args, *replica_args, *pin_args, *slot_args],
         cwd=_REPO_ROOT, log_path=log_dir / "bcd_export.log",
     )
 
-    models_dir = genesim_models_dir()
+    models_dir = (Path(models_dir) if models_dir is not None
+                  else genesim_models_dir())
     tp_width = num_dpus // num_stages
     name = f"tp{tp_width}_pp{num_stages}"
     if replicas > 1:
@@ -1271,11 +1290,15 @@ def ceva_sim_config(source: Path, conf_dir: Path, placement: Path, *,
                     trace_path: str | None = None,
                     pipeline_overlap: bool | None = None,
                     dp_replicas: int | None = None,
-                    weight_reuse: bool | None = None) -> Path:
+                    weight_reuse: bool | None = None,
+                    ir_path: str | Path | None = None,
+                    results_dir: str | Path | None = None,
+                    pim_traces_dir: str | Path | None = None) -> Path:
     """复制 CEVA 场景，把放置 sidecar 指向本流程刚生成的产物，原文件不动。
 
     扫参参数（组大小/组数/请求数/trace 路径/流水重叠/DP 副本/权重复用）
     只在显式给出时写入：经典单档路径产出的配置与改动前逐字节一致。
+    输入/输出路径参数用于把仿真锁进本流程目录，同样只在显式给出时写入。
     """
     import yaml
 
@@ -1297,10 +1320,284 @@ def ceva_sim_config(source: Path, conf_dir: Path, placement: Path, *,
         trace["num_requests"] = num_requests
     if trace_path is not None:
         trace["path"] = trace_path
+    if ir_path is not None:
+        loaded.setdefault("model", {})["ir_path"] = str(ir_path)
+    if results_dir is not None or pim_traces_dir is not None:
+        output = loaded.setdefault("output", {})
+        if results_dir is not None:
+            output["results_dir"] = str(results_dir)
+        if pim_traces_dir is not None:
+            output["pim_traces_dir"] = str(pim_traces_dir)
     conf_dir.mkdir(parents=True, exist_ok=True)
     out = conf_dir / source.name
     out.write_text(yaml.safe_dump(loaded, sort_keys=False))
     return out
+
+
+def _phase_sim_config(source: Path, conf_dir: Path, vendor_sidecar: Path) -> Path:
+    """复制临时 conf，把 scheduler.vendor_phase_file 指向 phase sidecar，原文件不动。"""
+    import yaml
+
+    loaded = yaml.safe_load(source.read_text())
+    loaded.setdefault("scheduler", {})["vendor_phase_file"] = str(vendor_sidecar)
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    out = conf_dir / source.name
+    out.write_text(yaml.safe_dump(loaded, sort_keys=False))
+    return out
+
+
+def stage_trace_input(genesim: Path, config: str | Path, out_dir: Path) -> Path:
+    """把场景配置引用的轨迹复制进本流程目录。
+
+    仿真收尾会按加载时的哈希复核轨迹；GeneSim 侧 ./run_all.sh 可能重新
+    生成共享 traces/，复制一份私有字节后两边各跑各的，互不改写。
+    """
+    import yaml
+
+    config_path = config if isinstance(config, Path) else genesim / "conf" / config
+    loaded = yaml.safe_load(config_path.read_text()) or {}
+    relative = (loaded.get("trace") or {}).get("path")
+    if not relative:
+        raise StepFailed(f"场景配置没有 trace.path：{config_path}")
+    source = Path(relative) if Path(relative).is_absolute() else genesim / relative
+    if not source.is_file():
+        raise StepFailed(f"场景配置引用的轨迹不存在：{source}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    staged = out_dir / source.name
+    if not staged.is_file() or staged.read_bytes() != source.read_bytes():
+        shutil.copy2(source, staged)
+    return staged
+
+
+def verify_vendor_phase_freshness(genesim: Path, config: str | Path) -> None:
+    """conf 指向的 vendor phase sidecar 必须与磁盘 bundle 是同一套。
+
+    sidecar 的 provenance 记着产出它的 bundle 路径与 generation_digest；
+    bundle 被重导之后旧表还在被仿真消费，就是「表与 GML 不是一套」。
+    conf 没有启用 vendor_phase_file 时没有对象可核对，直接返回。
+    """
+    config_text = _config_text(genesim, config)
+    if config_text is None:
+        return
+    import yaml
+    loaded = yaml.safe_load(config_text) or {}
+    vendor_value = (loaded.get("scheduler") or {}).get("vendor_phase_file")
+    if not vendor_value:
+        return
+    vendor_path = Path(vendor_value)
+    if not vendor_path.is_absolute():
+        vendor_path = genesim / vendor_value
+    if not vendor_path.is_file():
+        raise StepFailed(f"配置指向的 vendor phase sidecar 不存在：{vendor_path}")
+    bundle_info = (json.loads(vendor_path.read_text()).get("provenance")
+                   or {}).get("gml_bundle") or {}
+    bundle_path = bundle_info.get("path")
+    if not bundle_path:
+        return
+    manifest_path = Path(bundle_path) / "bundle.json"
+    if not manifest_path.is_file():
+        raise StepFailed(
+            f"vendor phase sidecar 记录的 bundle 不存在：{manifest_path}。"
+            "表与 GML 不是一套，请重新导出 sidecar。")
+    sidecar_digest = bundle_info.get("generation_digest")
+    manifest_digest = json.loads(manifest_path.read_text()).get(
+        "generation_digest")
+    if sidecar_digest != manifest_digest:
+        raise StepFailed(
+            f"vendor phase sidecar 与 bundle 不是同一套：sidecar 记录 "
+            f"generation_digest={sidecar_digest}，bundle.json 现为 "
+            f"{manifest_digest}。请重新导出 sidecar 或换回原 bundle。")
+
+
+def _find_main_log(profile_json: Path) -> Path:
+    """按 profile 文件名里的线程 ID 在同槽 logs/ 下唯一定位同次运行 main.log。"""
+    _, _, tid = parse_profile_filename(profile_json.name)
+    logs_dir = profile_json.parent.parent / "logs"
+    matches = []
+    for log_dir in sorted(logs_dir.glob("cdnn_net_logger_*")):
+        log = log_dir / "main.log"
+        if log.is_file() and str(tid) in log.read_text():
+            matches.append(log)
+    if len(matches) != 1:
+        raise StepFailed(
+            f"无法唯一定位 {profile_json.name} 的 main.log（候选 "
+            f"{len(matches)} 份）：profile 与日志不是可配对的一次运行。")
+    return matches[0]
+
+
+def _phase_export_bundle(args: argparse.Namespace, log_dir: Path,
+                         workspace: Path) -> Path:
+    """P1：复用 run_ceva 第 1 步命令整包导出（complete=true 才能进厂商脚本）。"""
+    bundle = workspace / "bundles" / args.phase_run_name
+    print(f"\n[P1/3] 图编译器导出整包 CEVA 子图 → {bundle}")
+    _run([sys.executable, "scripts/export_gml.py",
+          "--ceva-reference", str(ceva_reference_dir()),
+          "--use-opcompiler", "--out-dir", str(bundle)],
+         cwd=_REPO_ROOT, log_path=log_dir / "phase_export.log")
+    return bundle
+
+
+def _phase_vendor_compile(args: argparse.Namespace, bundle: Path,
+                          log_dir: Path, workspace: Path):
+    """P2：厂商工作区选图编译（GC+L2A），以槽目录快照差集定位本次产物。
+
+    双档默认编 decode 与 prompt 两张图（完整 prefill+decode 负载需要
+    双档 sidecar；round04 起档位按运行时形状精确匹配——单档输入时缺档
+    形状的负载会被形状门直接拒绝，不跨档回退，须补编相应档位）。
+    厂商脚本自管产物落盘，本侧对只读目录零写入；每图一槽一进程，产一份
+    profile JSON 与 main.log。
+    """
+    graphs = ("decode/model_layers_0_decode_v2",
+              "prompt/model_layers_0_prompt_v2")
+    before = {p for slot in workspace.glob("env/gc*/python")
+              for p in slot.glob("raw_profilers/*.json")}
+    print(f"\n[P2/3] 厂商工作区选图编译（{' '.join(graphs)}）")
+    _run(["bash", "-c",
+          f"source env.sh && python3 scripts/compile_gml.py "
+          f"{bundle} runs/{args.phase_run_name} {' '.join(graphs)}"],
+         cwd=workspace, log_path=log_dir / "phase_vendor_compile.log")
+    # 槽目录是厂商脚本按需新建的（gc_worker.sh mkdir -p），编译后须重取全量槽再扫差集
+    after = {p for slot in workspace.glob("env/gc*/python")
+             for p in slot.glob("raw_profilers/*.json")}
+    new_profiles = sorted(after - before)
+    if len(new_profiles) != len(graphs):
+        raise StepFailed(
+            f"厂商编译产物定位失败：快照差集里 profile JSON 有 "
+            f"{len(new_profiles)} 份（期望 {len(graphs)} 份，每图一份），"
+            "无法确定本次采集对象。")
+    return [(profile, _find_main_log(profile))
+            for profile in new_profiles]
+
+
+def _phase_export_costs(args: argparse.Namespace, bundle: Path,
+                        passes: list[tuple[Path, Path]], log_dir: Path,
+                        genesim: Path, placement: Path,
+                        models_dir: Path | None = None) -> Path:
+    """P3：采集 + 映射，产 sidecar 到本流程 models 目录。"""
+    models_dir = Path(models_dir) if models_dir is not None else genesim / "models"
+    out = models_dir / "llama2_7b_vendor_phase.json"
+    print(f"\n[P3/3] 采集 phase 代价并建映射（{len(passes)} 档）→ {out.name}")
+    argv = [sys.executable, "scripts/export_phase_costs.py",
+            "--bundle", str(bundle)]
+    for profile, main_log in passes:
+        argv += ["--profile-json", str(profile),
+                 "--main-log", str(main_log)]
+    argv += ["--ir", str(models_dir / _PIMIR_IR_NAME),
+             "--placement", str(placement),
+             "--out", str(out)]
+    _run(argv, cwd=_REPO_ROOT, log_path=log_dir / "phase_costs.log")
+    return out
+
+
+def _run_phase_cost_steps(args: argparse.Namespace, log_dir: Path,
+                          genesim: Path, placement: Path,
+                          models_dir: Path | None = None):
+    """phase 态的 P1→P2→P3 三步，返回 (sidecar_path, bundle_dir)。
+
+    --vendor-compile 走现场厂商编译（双档：decode+prompt）；否则要求
+    --profile-json（一份或多份）与 --phase-bundle 一起给出（冻结基准
+    重放，main.log 按线程 ID 自动配对）。缺输入显式报错退出——M1 只与
+    产出它的那份 gml 同源。
+    """
+    workspace = ceva_workspace()
+    if args.vendor_compile:
+        if not args.phase_run_name:
+            raise StepFailed(
+                "--vendor-compile 需要 --phase-run-name（厂商编译运行名）。")
+        bundle = _phase_export_bundle(args, log_dir, workspace)
+        passes = _phase_vendor_compile(args, bundle, log_dir, workspace)
+    elif args.profile_json and args.phase_bundle:
+        bundle = Path(args.phase_bundle)
+        profiles = [Path(p) for p in args.profile_json]
+        if not bundle.is_dir() or any(not p.is_file() for p in profiles):
+            raise StepFailed(
+                f"冻结重放输入不完整：bundle={bundle} "
+                f"profiles={[str(p) for p in profiles]}")
+        passes = [(profile, _find_main_log(profile))
+                  for profile in profiles]
+    else:
+        raise StepFailed(
+            "phase 链路需要 --vendor-compile（现场厂商编译）或成对的 "
+            "--profile-json/--phase-bundle（冻结基准重放）。")
+    sidecar = _phase_export_costs(args, bundle, passes, log_dir,
+                                  genesim, placement, models_dir)
+    return sidecar, bundle
+
+
+def _maybe_run_phase_steps(args: argparse.Namespace, log_dir: Path,
+                           genesim: Path, placement: Path,
+                           models_dir: Path | None = None):
+    """phase 态才进入 P1-P3；pimmlir 态（默认）完全不经过插入步骤。"""
+    if getattr(args, "cost_source", "pimmlir") != "phase":
+        return None
+    return _run_phase_cost_steps(args, log_dir, genesim, placement, models_dir)
+
+
+def resolve_scenario(genesim: Path, profile: Path) -> Path:
+    """场景解析入口：画像 → 同档仿真 conf（与 genesim 共用同一映射）。
+
+    画像驱动导出/精化/DPU 数，conf 驱动 genesim 仿真；映射经 genesim 的
+    config_loader.conf_for_profile 校验，无名 conf 的画像直接失败——
+    不再用两个模块常量自证一致（round04 问题2）。返回绝对 Path，
+    全流程的配置复制与仿真命令都从这一对象派生，调用方禁止再补目录
+    前缀（round05 问题1：相对串曾被拼出 conf/conf/ 双前缀）。
+    """
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "from config_loader import conf_for_profile; "
+         f"print(conf_for_profile({str(profile)!r}))"],
+        cwd=genesim, capture_output=True, text=True,
+        env={**os.environ, "PYTHONPATH": "src"})
+    if result.returncode != 0:
+        raise StepFailed(
+            f"画像 {profile} 解析仿真 conf 失败："
+            f"{result.stderr.strip().splitlines()[-1] if result.stderr.strip() else result.stderr}")
+    resolved = Path(result.stdout.strip().splitlines()[-1])
+    if not resolved.is_absolute():
+        # conf_for_profile 契约返回绝对路径；相对结果说明对端实现漂移。
+        raise StepFailed(
+            f"conf_for_profile 返回了相对路径 {resolved}：场景解析必须"
+            "给出绝对 conf 路径，调用方不再补目录前缀。")
+    return resolved
+
+
+def _verify_phase_eval_results(summary: Dict[str, Any],
+                               results_dir: Path,
+                               sidecar_path: Optional[Path] = None) -> None:
+    """E' 仿真后校验：phase 结果包契约（round13 问题4 起，round15 收敛）。
+
+    结果包判据与对照报告生成前共用 contracts.vendor_phase.
+    verify_phase_results_contract——两个公开入口不得各自维护简化版。
+    本函数只负责清单文件的装载（缺失/损坏/非对象即失败），字段契约由
+    共享函数执行：configured 严格为真、台账与输入登记 path 一致且摘要
+    同源、执行图落值正整数、两处 gaps 存在且为空。sidecar_path 给出时
+    （round17 问题1）把本次 P3 产物 sidecar 的内容摘要一并传入共享
+    契约——结果包消费的必须就是主流程刚导出的那一份。
+    """
+    if summary.get("cost_source") != "vendor_phase":
+        raise StepFailed(
+            "phase 链路仿真结果未声明 cost_source=vendor_phase（实际 "
+            f"{summary.get('cost_source')!r}）——vendor phase 通道没有生效。")
+    manifest_path = results_dir / "run_manifest.json"
+    if not manifest_path.is_file():
+        raise StepFailed(
+            f"phase 结果包缺 run_manifest.json（{manifest_path}）：端到端"
+            "身份与映射覆盖不可追溯，不能只凭 summary 的 cost_source 判"
+            "通过。")
+    try:
+        manifest = json.loads(manifest_path.read_text())
+    except json.JSONDecodeError as exc:
+        raise StepFailed(
+            f"phase 结果包的 run_manifest.json 损坏（{exc}）。") from exc
+    expected_sha256 = None
+    if sidecar_path is not None:
+        expected_sha256 = hashlib.sha256(
+            Path(sidecar_path).read_bytes()).hexdigest()
+    try:
+        verify_phase_results_contract(
+            summary, manifest, expected_vendor_sha256=expected_sha256)
+    except ValueError as exc:
+        raise StepFailed(f"phase 链路仿真结果{exc}") from exc
 
 
 def _genesim_sim_command(genesim: Path, config_path: Path) -> list[str]:
@@ -1395,8 +1692,13 @@ def relocate_manifest_to_tier(results_dir: Path) -> None:
 def step_e_simulate(
     genesim: Path, config: str | Path, log_dir: Path, *, label: str,
     results_dir: Optional[Path] = None, max_requests: Optional[int] = None,
+    sim_results: Optional[Path] = None, trace_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """(E) 跑仿真，核对 GEMM 的 trace 真的来自 pim mlir。"""
+    """(E) 跑仿真，核对 GEMM 的 trace 真的来自 pim mlir。
+
+    `sim_results`/`trace_dir` 缺省是共享的 genesim/results 与 pim_traces；
+    主流程传本流程工作目录，使并行运行的 ./run_all.sh 各用各的输出。
+    """
     print(f"\n[E] GeneSim 仿真（{label}）")
     config_path = Path(config)
     if not config_path.is_absolute():
@@ -1411,25 +1713,34 @@ def step_e_simulate(
     # 仿真 IR 与 sidecar 不是同一套算子编号时，注意力算子会整批退回手写
     # 模板，同样在启动前拦下。
     verify_sim_ir_matches_sidecar(genesim, config_path)
-    # trace 缓存按签名判新旧，但这里要的是"这一轮确实重编过"，所以先清掉。
-    traces = genesim / "pim_traces"
-    if traces.is_dir():
-        shutil.rmtree(traces)
+    # vendor phase sidecar 与其记录的 bundle 不是同一套时，实测代价会被
+    # 错绑到别的 GML 上，同样在启动前拦下。
+    verify_vendor_phase_freshness(genesim, config_path)
+    sim_results = (Path(sim_results) if sim_results is not None
+                   else genesim / "results")
+    trace_dir = (Path(trace_dir) if trace_dir is not None
+                 else genesim / "pim_traces")
+    # trace 缓存按签名判新旧，但这里要的是"这一轮确实重编过"，所以先清掉；
+    # 旧结果目录一并清掉，避免仿真中途失败时读到上一轮的 summary。
+    if trace_dir.is_dir():
+        shutil.rmtree(trace_dir)
+    if sim_results.is_dir():
+        shutil.rmtree(sim_results)
     _run(_genesim_sim_command(genesim, config_path),
          cwd=genesim, log_path=log_dir / f"e_sim_{label}.log")
 
     # 来源校验挂在仿真入口上，而不是只挂在主流程里。慢速仿真测试也走这里，
     # 整批 trace 退回手写模板时必须在这里失败，不能只在主流程里才看得见。
-    verify_trace_provenance(genesim)
+    verify_trace_provenance(genesim, trace_dir=trace_dir)
 
-    summary_path = genesim / "results" / "summary.json"
+    summary_path = sim_results / "summary.json"
     if not summary_path.is_file():
         raise StepFailed(f"仿真没产出 {summary_path}")
     summary = json.loads(summary_path.read_text())
     if results_dir is not None:
         if results_dir.exists():
             shutil.rmtree(results_dir)
-        shutil.copytree(genesim / "results", results_dir)
+        shutil.copytree(sim_results, results_dir)
         # 冻结落位（R21-06）：copytree 只带来字节副本，manifest 的 inputs
         # 仍指向 genesim/results/inputs 共享目录、pim_mlir 只记
         # .opcompiler_cache 原路径——重定位到本档并冻结 MLIR 副本后，
@@ -1709,6 +2020,7 @@ def synthesize_closed_trace(
     genesim: Path, log_dir: Path, batches: tuple[int, ...],
     max_requests: int | None,
     groups_list: tuple[int, ...] = (1,),
+    *, source_trace: Path | None = None,
 ) -> tuple[str | None, int | None, int]:
     """合成扫参共用的 closed trace，返回 (trace 路径, 容量口径 max_seq, 请求数)。
 
@@ -1723,13 +2035,15 @@ def synthesize_closed_trace(
     span = lcm(*batches)
     num_requests = (max(span, (max_requests // span) * span)
                     if max_requests else 4 * span)
+    trace_file = (Path(source_trace) if source_trace is not None
+                  else genesim / "traces" / "llama2_7b.trace")
     if max(batches) <= 1:
         if max(groups_list) <= 1:
             return None, None, num_requests
         from tune._genesim import trace_api
 
         trace_cls, _ = trace_api()
-        source = trace_cls.load_binary(genesim / "traces" / "llama2_7b.trace")
+        source = trace_cls.load_binary(trace_file)
         derived = closed_trace_max_seq(source.to_dict())
         print(f"\n[E] B=1 多组扫参：容量口径 max_seq={derived}"
               "（原始 trace 首请求 seq_len+output_length，不合成 closed trace）")
@@ -1737,7 +2051,7 @@ def synthesize_closed_trace(
     from tune._genesim import trace_api
 
     trace_cls, _ = trace_api()
-    source = trace_cls.load_binary(genesim / "traces" / "llama2_7b.trace")
+    source = trace_cls.load_binary(trace_file)
     source_dict = source.to_dict()
     closed = write_closed_batch_trace(
         source_dict, num_requests=num_requests,
@@ -1922,8 +2236,11 @@ def run_batch_sweep(
     batches: tuple[int, ...], groups_list: tuple[int, ...],
     args: argparse.Namespace,
     *, trace_path: str | None, num_requests: int, max_seq: int | None,
-    sim_config: str = CEVA_SIM_CONFIG,
+    sim_config: Path,
     report_name: str | None = None,
+    ir_path: Path | None = None,
+    sim_results: Path | None = None,
+    trace_dir: Path | None = None,
 ) -> Path:
     """按 (B, G) 笛卡尔积逐档仿真，聚合报告写 test-results/batch-sweep/。
 
@@ -1933,10 +2250,11 @@ def run_batch_sweep(
     其余失败直接抛。容量墙位由运行时捕获与编译期容量折算互为印证。
     专项聚合写 `report-<name>.md`（`--report-name` 或按档位自动命名），
     `report.md` 固定为索引；落盘后自检盘上报告的产物指纹。返回专项报告路径。
+    `sim_config` 是 `resolve_scenario` 给出的绝对场景 conf，各档配置从它派生。
     """
-    base_config = genesim / "conf" / sim_config
+    base_config = sim_config
     if not base_config.is_file():
-        raise StepFailed(f"没有 CEVA 场景配置 conf/{sim_config}")
+        raise StepFailed(f"没有 CEVA 场景配置 {sim_config}")
     # DP 副本开关写进每档仿真配置：genesim 按副本放置把不同组路由到不同
     # DPU 组（sidecar 的 dp_replicas 载荷与它互检）。
     dp_replicas_arg = (args.replicas if args.replicas > 1 else None)
@@ -1989,12 +2307,15 @@ def run_batch_sweep(
                         num_requests=num_requests, trace_path=trace_path,
                         pipeline_overlap=(True if overlap_on else None),
                         dp_replicas=dp_replicas_arg,
-                        weight_reuse=(False if not reuse_on else None))
+                        weight_reuse=(False if not reuse_on else None),
+                        ir_path=ir_path, results_dir=sim_results,
+                        pim_traces_dir=trace_dir)
                     try:
                         results_dir = log_dir / "sweep" / label
                         summary = step_e_simulate(
                             genesim, config, log_dir, label=label,
-                            results_dir=results_dir)
+                            results_dir=results_dir,
+                            sim_results=sim_results, trace_dir=trace_dir)
                     except StepFailed as exc:
                         # 按 genesim 容量溢出的稳定标记判类，不做消息语言嗅探：
                         # 真实报错是英文，中文「容量」字样反而来自产物契约失败。
@@ -2177,7 +2498,10 @@ def parse_args() -> argparse.Namespace:
                               "缺省按档位自动命名；report.md 固定为全量扫参"
                               "索引，不再被专项聚合覆盖"))
     parser.add_argument("--num-dpus", type=int, default=None,
-                        help="逻辑 DPU 数；缺省取 CEVA 画像的核数（64）")
+                        help="逻辑 DPU 数；缺省取 --profile 画像的核数（64）")
+    parser.add_argument("--profile", default=str(DEFAULT_PROFILE),
+                        help="硬件画像 JSON（场景身份：DPU 数、编译预算与"
+                             "仿真 conf 都从它推导；1e 分析切换用它）")
     parser.add_argument("--max-requests", type=int, default=None,
                         help="仿真的请求数上限。默认跟随配置；"
                              "慢速测试传 1，只要 prefill 与 decode 各一次")
@@ -2202,22 +2526,79 @@ def parse_args() -> argparse.Namespace:
             "传给导出与精化子进程。"
         ),
     )
+    parser.add_argument("--cost-source", choices=("pimmlir", "phase"),
+                        default="pimmlir",
+                        help="genesim 后端的代价来源：pimmlir=算子级推算（原链路）；"
+                             "phase=厂商 GS 编译 phase 级实测（需 vendor phase sidecar）")
+    parser.add_argument("--phase-run-name", default=None,
+                        help="phase 链路的厂商编译运行名（bundle 与运行目录按它命名）")
+    parser.add_argument("--vendor-compile", action="store_true",
+                        help="phase 链路在厂商工作区跑 GC+L2A 采集（不进设备仿真；"
+                             "默认编 decode+prompt 双档）")
+    parser.add_argument("--profile-json", default=None, action="append",
+                        help="直接给定厂商 raw_profilers profile JSON（跳过厂商"
+                             "编译）；可重复给出多个 stage（如 decode+prefill），"
+                             "main.log 按文件名线程 ID 自动配对")
+    parser.add_argument("--phase-bundle", default=None,
+                        help="与 --profile-json 成对的同源 gml bundle 目录（冻结基准重放，"
+                             "跳过 P1：M1 只与产出它的那份 gml 互核）")
     return parser.parse_args()
 
 
+# 场景画像的全局落点：步骤函数读它保持 argv 传递简单（main 里先解析）。
+_ACTIVE_PROFILE = DEFAULT_PROFILE
+
+
+def _normalize_input_paths(args: argparse.Namespace) -> None:
+    """公共入口的输入路径按调用者原始 cwd 一次性规范化为绝对（round06 问题7）。
+
+    相对画像曾被子进程按 genesim cwd 重查而误报不存在；相对 --log-dir 产出
+    相对 conf 再被 step_e 按 genesim/conf/ 拼接（K4）。规范化后所有子进程
+    与帮助函数只传绝对路径，不再各自假设相对基准。
+    """
+    args.profile = str(Path(args.profile).resolve())
+    if args.log_dir:
+        args.log_dir = str(Path(args.log_dir).resolve())
+    if args.profile_json:
+        args.profile_json = [str(Path(p).resolve()) for p in args.profile_json]
+    if args.phase_bundle:
+        args.phase_bundle = str(Path(args.phase_bundle).resolve())
+
+
 def main() -> int:
+    global _ACTIVE_PROFILE
     args = parse_args()
+    _normalize_input_paths(args)
+    profile_path = Path(args.profile)
+    if not profile_path.is_file():
+        print(f"错误: 画像不存在：{profile_path}", file=sys.stderr)
+        return 2
+    _ACTIVE_PROFILE = profile_path
     if args.num_dpus is None:
         from contracts.hardware_profile import load_profile
-        args.num_dpus = load_profile(DEFAULT_PROFILE).total_clusters
+        args.num_dpus = load_profile(profile_path).total_clusters
     if args.jobs < 1:
         print("错误: --jobs 至少为 1", file=sys.stderr)
         return 2
     # 并行度经环境变量下发给导出/精化子进程（opcompiler_bridge.parallel 读它）。
     os.environ["OPCOMPILER_JOBS"] = str(args.jobs)
+    # 模式组合集中校验（round07 问题3）：phase 态的 A/B 对照两侧代价源
+    # 不一致（ab conf 不叠 vendor sidecar），比值不能再解释为本地/全局
+    # 形状对照——不支持就显式拒绝，不给不可解释的数字。
+    if (getattr(args, "cost_source", "pimmlir") == "phase"
+            and getattr(args, "ab_compare", False)):
+        print("错误: --cost-source phase 暂不支持 --ab-compare：ab conf 不叠加"
+              " vendor phase sidecar，两侧代价源不一致的比值不可解释。",
+              file=sys.stderr)
+        return 2
     if args.backend == "ceva":
         if not args.run_name:
             print("错误: --backend ceva 需要 --run-name", file=sys.stderr)
+            return 2
+        if getattr(args, "cost_source", "pimmlir") == "phase":
+            print("错误: --cost-source phase 只在 genesim 后端生效；"
+                  "CEVA 后端走厂商 GC 与仿真，没有 genesim 代价通道。",
+                  file=sys.stderr)
             return 2
         if args.decode_steps < 1:
             print("错误: CEVA 全流程至少需要 1 步 decode", file=sys.stderr)
@@ -2268,10 +2649,37 @@ def main() -> int:
     if args.max_seq is not None and args.max_seq <= 0:
         print("错误: --max-seq 必须为正", file=sys.stderr)
         return 2
+    # phase 态的扫参同 ab 对照（round07 问题3）：逐档 conf 不叠 vendor
+    # sidecar，两侧代价源不一致，显式拒绝而不是给出不可解释的数字。
+    if sweep_mode and getattr(args, "cost_source", "pimmlir") == "phase":
+        print("错误: --cost-source phase 暂不支持 batch 扫参（--batch/--groups/"
+              "--sweep）：逐档 conf 不叠加 vendor phase sidecar，两侧代价源"
+              "不一致的数字不可解释。",
+              file=sys.stderr)
+        return 2
+    # 场景一次解析：画像 → 同档仿真 conf，无名 conf 的画像在这里失败。
+    # DP 副本按物理核数换场景 conf：G=2 × 64 DPU 走画像同档的 128 核 conf。
+    genesim_root_dir = genesim_root()
+    try:
+        base_config = resolve_scenario(genesim_root_dir, profile_path)
+        sim_config = sim_config_for_cores(
+            args.num_dpus * args.replicas, base_config)
+    except StepFailed as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+    if sim_config != base_config:
+        print(f"DP 副本 ×{args.replicas}：CEVA 场景切换为 {sim_config.name}")
 
     log_dir = Path(args.log_dir) if args.log_dir else _REPO_ROOT / "test-results" / "full-pipeline"
     log_dir = log_dir.resolve()  # 相对路径在下游各拼各的基准，入口统一归一
     log_dir.mkdir(parents=True, exist_ok=True)
+    # 本流程的全部 IR/放置/轨迹/仿真产物都放工作目录，不读写 genesim 共享的
+    # models/traces/results/pim_traces——并行运行的 ./run_all.sh 各写各的。
+    work_dir = log_dir / "work"
+    models_dir = work_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    sim_results = work_dir / "results"
+    sim_traces = work_dir / "pim_traces"
     genesim = genesim_root()
     model_dir = llama2_7b_model_dir()
     tp_width = args.num_dpus // args.num_stages
@@ -2280,22 +2688,25 @@ def main() -> int:
     print(f"Llama2-7B 全流程：tp{tp_width}_pp{args.num_stages}（{args.num_dpus} 台 DPU）")
     print(f"  图编译: {_REPO_ROOT}")
     print(f"  GeneSim: {genesim}")
+    print(f"  工作目录: {work_dir}")
     print("=" * 78)
 
     try:
-        ir_path = step_a_model_ir(genesim, model_dir, log_dir)
-        # DP 副本按物理核数选场景配置：G=2 × 64 DPU 走 128 核配置。
-        sim_config = sim_config_for_cores(args.num_dpus * args.replicas)
-        if sim_config != CEVA_SIM_CONFIG:
-            print(f"DP 副本 ×{args.replicas}：CEVA 场景切换为 conf/{sim_config}")
+        ir_path = step_a_model_ir(
+            genesim, model_dir, log_dir,
+            out_path=models_dir / "llama2_7b.ir")
         plan_path = None
         if not args.no_pu_mapping:
             plan_path = step_zero_pu_mapping(
                 genesim, ir_path, args.num_stages, args.num_dpus, log_dir,
                 replicas=args.replicas, sim_config=sim_config,
+                out_dir=models_dir,
             )
         # closed trace 与容量口径 max_seq 在导出之前备好：容量表必须按仿真
         # 同一条 trace 的序列长度建 KV 布局，容量墙才与真实序列同源。
+        # 轨迹先复制进工作目录：./run_all.sh 可能重生成共享 traces/。
+        staged_trace = (None if args.skip_simulation else
+                        stage_trace_input(genesim, sim_config, work_dir / "traces"))
         trace_path: str | None = None
         max_seq: int | None = args.max_seq
         num_requests = 0
@@ -2303,7 +2714,7 @@ def main() -> int:
             trace_path, derived_max_seq, num_requests = (
                 synthesize_closed_trace(
                     genesim, log_dir, batches, args.max_requests,
-                    groups_list=groups_list))
+                    groups_list=groups_list, source_trace=staged_trace))
             if derived_max_seq is not None and max_seq is None:
                 max_seq = derived_max_seq
             if max_seq is not None:
@@ -2318,40 +2729,72 @@ def main() -> int:
             per_slot_prefill=bool(
                 args.pipeline_overlap
                 or getattr(args, "weight_reuse", False)),
+            profile=profile_path,
+            models_dir=models_dir, ir_path=ir_path,
         )
         # 精化放在放置导出之后：融合清单随放置 sidecar 一起去，先跑就没有它。
-        step_a2_refine_pimir_ir(genesim, ir_path, log_dir, placement=placement)
+        pimir_ir = step_a2_refine_pimir_ir(
+            genesim, ir_path, log_dir, placement=placement,
+            models_dir=models_dir)
+
+        # phase 态的 P1-P3 先于任何成功返回（round07 问题3）：--skip-simulation
+        # 的契约是「只验证到 sidecar，不跑仿真」，编译与数据采集必须完成，
+        # 否则会输出「到 sidecar 为止的链路已验证」的假成功。
+        phase_steps = _maybe_run_phase_steps(
+            args, log_dir, genesim, placement, models_dir=models_dir)
 
         if args.skip_simulation:
-            print("\n跳过仿真（--skip-simulation）。到 sidecar 为止的链路已验证。")
+            if phase_steps is not None:
+                print(f"\n跳过仿真（--skip-simulation）。phase 链路已验证到 "
+                      f"sidecar：{phase_steps[0]}")
+            else:
+                print("\n跳过仿真（--skip-simulation）。到放置/精化为止的链路已验证。")
             print("\n全流程验证通过（未含仿真）。")
             return 0
 
         if sweep_mode:
             run_batch_sweep(genesim, log_dir, placement, sim_batches,
                             groups_list,
-                            args, trace_path=trace_path,
+                            args,
+                            trace_path=trace_path or str(staged_trace),
                             num_requests=num_requests, max_seq=max_seq,
                             sim_config=sim_config,
-                            report_name=getattr(args, "report_name", None))
+                            report_name=getattr(args, "report_name", None),
+                            ir_path=pimir_ir, sim_results=sim_results,
+                            trace_dir=sim_traces)
             print("\n" + "=" * 78)
             print("batch 扫参完成：图编译 → 算子编译（逐相位逐档）→ 逐档仿真 → 汇总报告")
             print("=" * 78)
             return 0
 
-        config_path = genesim / "conf" / sim_config
+        # sim_config 是 resolve_scenario 给出的绝对 Path（DP 副本时已换成
+        # 128 核场景）：所有下游（场景 conf 复制、E' 叠加、仿真命令）都从
+        # 它派生，不再补 conf/ 前缀。
+        config_path = sim_config
         if not config_path.is_file():
-            raise StepFailed(f"没有 CEVA 场景配置 conf/{sim_config}")
-        # CEVA 场景按物理核数选定；放置 sidecar 指向本流程刚生成的产物。
+            raise StepFailed(f"没有 CEVA 场景配置 {config_path}")
+        # CEVA 场景按物理核数选定；放置 sidecar、IR、轨迹与输出目录都指向
+        # 本流程工作目录，并行运行的 ./run_all.sh 读写共享目录互不影响。
         config_path = ceva_sim_config(
             config_path, log_dir / "ceva-config", placement,
             pipeline_overlap=(True if args.pipeline_overlap else None),
-            dp_replicas=(args.replicas if args.replicas > 1 else None))
+            dp_replicas=(args.replicas if args.replicas > 1 else None),
+            ir_path=pimir_ir, trace_path=str(staged_trace),
+            results_dir=sim_results, pim_traces_dir=sim_traces)
+        if phase_steps is not None:
+            # E'：临时 conf 增设 vendor_phase_file（沿用「临时配置放日志目录」约定）。
+            config_path = _phase_sim_config(config_path, log_dir / "ceva-config",
+                                            phase_steps[0])
         main_summary = step_e_simulate(
             genesim, config_path, log_dir, label="ceva",
             results_dir=Path("/tmp/full_pipeline_pimir"),
             max_requests=args.max_requests,
+            sim_results=sim_results, trace_dir=sim_traces,
         )
+        if phase_steps is not None:
+            _verify_phase_eval_results(main_summary,
+                                       Path("/tmp/full_pipeline_pimir"),
+                                       sidecar_path=phase_steps[0])
         # 来源校验在 step_e_simulate 里已经做过，这里不再重扫一遍 trace。
 
         if args.ab_compare:

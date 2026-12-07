@@ -7,7 +7,8 @@ paths.local.json
 # opcompiler_bridge 的编译产物缓存（.so/.c/.meta），按机器/shape 各自生成
 .opcompiler_cache/
 
-# pytest 每次执行生成的最新结果表格
+# pytest 每次执行生成的最新结果表格；评测产物也不入库，证据走仓外归档
+# （见 docs/ceva-bench-evidence-policy-20261207.md）
 test-results/
 
 # GML 导出产物：单次导出数百 MB 至数 GB，不入版本库

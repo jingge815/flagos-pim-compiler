@@ -1,0 +1,17 @@
+{
+  "enabled": false,
+  "replayed": false,
+  "algorithm": "simulated_annealing",
+  "stop_reason": "disabled",
+  "evaluations": 0,
+  "final_backend_evaluations": 1,
+  "total_backend_evaluations": 1,
+  "validation_backend": "pipeline",
+  "search_and_validation_backend_match": true,
+  "final_backend_matches_search": true,
+  "initial_objective": null,
+  "best_objective": null,
+  "initial_score": null,
+  "best_score": null,
+  "evaluation_backend": "pipeline"
+}

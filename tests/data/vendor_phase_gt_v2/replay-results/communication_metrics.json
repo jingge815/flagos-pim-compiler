@@ -1,0 +1,270 @@
+{
+  "model": "dependency_runtime_coefficients",
+  "contention_model": "shared_physical_link_class",
+  "time_semantics": "sum_of_transfer_service_times_across_directional_links",
+  "trace_recorded": false,
+  "total_bytes": 67630376000,
+  "total_transfer_time_s": 531.8201921871815,
+  "total_queue_wait_time_s": 192377.14048969233,
+  "total_actual_response_time_s": 192908.96068187951,
+  "contention_efficiency": 0.002756845458641968,
+  "total_compute_service_time_s": 10.37620872714711,
+  "total_modeled_service_time_s": 542.1964009143286,
+  "communication_ratio": 0.9808626381332498,
+  "communication_ratio_semantics": "cumulative_transfer_service_time_divided_by_cumulative_compute_plus_transfer_service_time",
+  "mean_transfer_time_s_per_request": 132.95504804679538,
+  "links": {
+    "LINK:('HOST',):(0, 0)": {
+      "bytes": 33816576,
+      "busy_time_s": 0.004230671999835067,
+      "cumulative_transfer_time_s": 0.004230671999999998,
+      "idle_time_s": 258.9238758440766,
+      "queue_wait_time_s": 0.007066989333281981,
+      "actual_response_time_s": 0.011297661333281979,
+      "utilization": 1.6339176371231033e-05
+    },
+    "PIM_EXTERNAL:0:0": {
+      "bytes": 256901120,
+      "busy_time_s": 1.096852970578983,
+      "cumulative_transfer_time_s": 1.096852970578983,
+      "idle_time_s": 257.8312535454974,
+      "queue_wait_time_s": 566.1110533525888,
+      "actual_response_time_s": 567.2079063231678,
+      "utilization": 0.004236129423481036
+    },
+    "PIM_EXTERNAL:0:2": {
+      "bytes": 256901120,
+      "busy_time_s": 1.096852970578983,
+      "cumulative_transfer_time_s": 1.096852970578983,
+      "idle_time_s": 257.8312535454974,
+      "queue_wait_time_s": 566.1110533525888,
+      "actual_response_time_s": 567.2079063231678,
+      "utilization": 0.004236129423481036
+    },
+    "PIM_EXTERNAL:0:4": {
+      "bytes": 256901120,
+      "busy_time_s": 1.096852970578983,
+      "cumulative_transfer_time_s": 1.096852970578983,
+      "idle_time_s": 257.8312535454974,
+      "queue_wait_time_s": 566.1110533525888,
+      "actual_response_time_s": 567.2079063231678,
+      "utilization": 0.004236129423481036
+    },
+    "PIM_EXTERNAL:0:6": {
+      "bytes": 256901120,
+      "busy_time_s": 1.096852970578983,
+      "cumulative_transfer_time_s": 1.096852970578983,
+      "idle_time_s": 257.8312535454974,
+      "queue_wait_time_s": 566.1110533525888,
+      "actual_response_time_s": 567.2079063231678,
+      "utilization": 0.004236129423481036
+    },
+    "PIM_EXTERNAL:0:0:rx": {
+      "bytes": 270540864,
+      "busy_time_s": 1.0587259259851862,
+      "cumulative_transfer_time_s": 1.0587259259820647,
+      "idle_time_s": 257.8693805900912,
+      "queue_wait_time_s": 1.027565138005457,
+      "actual_response_time_s": 2.0862910639875216,
+      "utilization": 0.00408887988341834
+    },
+    "PIM_EXTERNAL:0:0:tx": {
+      "bytes": 5588476416,
+      "busy_time_s": 47.566479929808736,
+      "cumulative_transfer_time_s": 47.566479929804515,
+      "idle_time_s": 211.36162658626768,
+      "queue_wait_time_s": 26237.652481152654,
+      "actual_response_time_s": 26285.218961082457,
+      "utilization": 0.1837053557832101
+    },
+    "PIM_INTER:0:0": {
+      "bytes": 2130444288,
+      "busy_time_s": 0.1452487679805472,
+      "cumulative_transfer_time_s": 0.14524876800005723,
+      "idle_time_s": 258.78285774809586,
+      "queue_wait_time_s": 2.117173359221738,
+      "actual_response_time_s": 2.2624221272217953,
+      "utilization": 0.0005609617663176668
+    },
+    "PIM_EXTERNAL_PAIR:0:0:0:1": {
+      "bytes": 2434793472,
+      "busy_time_s": 30.349102548480232,
+      "cumulative_transfer_time_s": 30.349102548500692,
+      "idle_time_s": 228.57900396759618,
+      "queue_wait_time_s": 985.8842628083248,
+      "actual_response_time_s": 1016.2333653568255,
+      "utilization": 0.11721053753813283
+    },
+    "PIM_EXTERNAL:0:1:tx": {
+      "bytes": 5588476416,
+      "busy_time_s": 47.566479929808736,
+      "cumulative_transfer_time_s": 47.5664799298045,
+      "idle_time_s": 211.36162658626768,
+      "queue_wait_time_s": 27338.592259927857,
+      "actual_response_time_s": 27386.15873985766,
+      "utilization": 0.1837053557832101
+    },
+    "PIM_EXTERNAL_PAIR:0:0:0:2": {
+      "bytes": 16908288,
+      "busy_time_s": 0.2052351380157802,
+      "cumulative_transfer_time_s": 0.20523513801573584,
+      "idle_time_s": 258.72287137806063,
+      "queue_wait_time_s": 0.6902772472447509,
+      "actual_response_time_s": 0.8955123852604867,
+      "utilization": 0.0007926336803572828
+    },
+    "PIM_EXTERNAL:0:2:tx": {
+      "bytes": 5689712640,
+      "busy_time_s": 48.286779577142624,
+      "cumulative_transfer_time_s": 48.28677957714896,
+      "idle_time_s": 210.6413269389338,
+      "queue_wait_time_s": 19989.6725748089,
+      "actual_response_time_s": 20037.95935438605,
+      "utilization": 0.1864872076919335
+    },
+    "PIM_EXTERNAL_PAIR:0:2:0:3": {
+      "bytes": 2434793472,
+      "busy_time_s": 30.349102548483188,
+      "cumulative_transfer_time_s": 30.349102548500692,
+      "idle_time_s": 228.57900396759322,
+      "queue_wait_time_s": 959.049558173767,
+      "actual_response_time_s": 989.3986607222677,
+      "utilization": 0.11721053753814425
+    },
+    "PIM_INTER:0:2": {
+      "bytes": 2130444288,
+      "busy_time_s": 0.1452487679818546,
+      "cumulative_transfer_time_s": 0.14524876800005723,
+      "idle_time_s": 258.78285774809456,
+      "queue_wait_time_s": 2.309530299475284,
+      "actual_response_time_s": 2.4547790674753416,
+      "utilization": 0.0005609617663227161
+    },
+    "PIM_EXTERNAL:0:3:tx": {
+      "bytes": 5689712640,
+      "busy_time_s": 48.286779577142624,
+      "cumulative_transfer_time_s": 48.28677957714896,
+      "idle_time_s": 210.6413269389338,
+      "queue_wait_time_s": 20693.829193359248,
+      "actual_response_time_s": 20742.115972936397,
+      "utilization": 0.1864872076919335
+    },
+    "PIM_EXTERNAL:0:2:rx": {
+      "bytes": 270532608,
+      "busy_time_s": 1.0571997620327238,
+      "cumulative_transfer_time_s": 1.0571997620295732,
+      "idle_time_s": 257.8709067540437,
+      "queue_wait_time_s": 1.0272554477198241,
+      "actual_response_time_s": 2.0844552097493976,
+      "utilization": 0.004082985722398136
+    },
+    "PIM_EXTERNAL_PAIR:0:2:0:4": {
+      "bytes": 16908288,
+      "busy_time_s": 0.2052351380157802,
+      "cumulative_transfer_time_s": 0.20523513801573584,
+      "idle_time_s": 258.72287137806063,
+      "queue_wait_time_s": 0.6902772472448078,
+      "actual_response_time_s": 0.8955123852605436,
+      "utilization": 0.0007926336803572828
+    },
+    "PIM_EXTERNAL:0:4:tx": {
+      "bytes": 5689712640,
+      "busy_time_s": 48.28677957713825,
+      "cumulative_transfer_time_s": 48.28677957714896,
+      "idle_time_s": 210.64132693893816,
+      "queue_wait_time_s": 19989.672574807737,
+      "actual_response_time_s": 20037.959354384886,
+      "utilization": 0.1864872076919166
+    },
+    "PIM_EXTERNAL_PAIR:0:4:0:5": {
+      "bytes": 2434793472,
+      "busy_time_s": 30.349102548477276,
+      "cumulative_transfer_time_s": 30.349102548500692,
+      "idle_time_s": 228.57900396759914,
+      "queue_wait_time_s": 959.0495581736375,
+      "actual_response_time_s": 989.3986607221382,
+      "utilization": 0.11721053753812143
+    },
+    "PIM_INTER:0:4": {
+      "bytes": 2130444288,
+      "busy_time_s": 0.14524876798077457,
+      "cumulative_transfer_time_s": 0.14524876800005723,
+      "idle_time_s": 258.78285774809564,
+      "queue_wait_time_s": 2.309530299523658,
+      "actual_response_time_s": 2.4547790675237153,
+      "utilization": 0.000560961766318545
+    },
+    "PIM_EXTERNAL:0:5:tx": {
+      "bytes": 5689712640,
+      "busy_time_s": 48.28677957713887,
+      "cumulative_transfer_time_s": 48.28677957714896,
+      "idle_time_s": 210.64132693893754,
+      "queue_wait_time_s": 20693.829193357444,
+      "actual_response_time_s": 20742.115972934593,
+      "utilization": 0.186487207691919
+    },
+    "PIM_EXTERNAL:0:4:rx": {
+      "bytes": 270532608,
+      "busy_time_s": 1.057199762033406,
+      "cumulative_transfer_time_s": 1.0571997620295732,
+      "idle_time_s": 257.870906754043,
+      "queue_wait_time_s": 1.027255447719142,
+      "actual_response_time_s": 2.0844552097487155,
+      "utilization": 0.004082985722400771
+    },
+    "PIM_EXTERNAL_PAIR:0:4:0:6": {
+      "bytes": 16908288,
+      "busy_time_s": 0.2052351380157802,
+      "cumulative_transfer_time_s": 0.20523513801573584,
+      "idle_time_s": 258.72287137806063,
+      "queue_wait_time_s": 0.6902772472448646,
+      "actual_response_time_s": 0.8955123852606004,
+      "utilization": 0.0007926336803572828
+    },
+    "PIM_EXTERNAL:0:6:tx": {
+      "bytes": 6628122624,
+      "busy_time_s": 56.234214098691666,
+      "cumulative_transfer_time_s": 56.23421409871437,
+      "idle_time_s": 202.69389241738475,
+      "queue_wait_time_s": 25062.674316828667,
+      "actual_response_time_s": 25118.90853092738,
+      "utilization": 0.21718080302417914
+    },
+    "PIM_EXTERNAL_PAIR:0:6:0:7": {
+      "bytes": 2434793472,
+      "busy_time_s": 30.349102548476367,
+      "cumulative_transfer_time_s": 30.349102548500692,
+      "idle_time_s": 228.57900396760004,
+      "queue_wait_time_s": 959.0495581735998,
+      "actual_response_time_s": 989.3986607221005,
+      "utilization": 0.11721053753811791
+    },
+    "PIM_INTER:0:6": {
+      "bytes": 2130444288,
+      "busy_time_s": 0.14524876797895558,
+      "cumulative_transfer_time_s": 0.14524876800005723,
+      "idle_time_s": 258.78285774809746,
+      "queue_wait_time_s": 2.309530299515245,
+      "actual_response_time_s": 2.4547790675153025,
+      "utilization": 0.0005609617663115199
+    },
+    "PIM_EXTERNAL:0:7:tx": {
+      "bytes": 6611214336,
+      "busy_time_s": 56.09082147380286,
+      "cumulative_transfer_time_s": 56.09082147382547,
+      "idle_time_s": 202.83728504227355,
+      "queue_wait_time_s": 26228.507750240147,
+      "actual_response_time_s": 26284.598571713974,
+      "utilization": 0.21662700982336297
+    },
+    "PIM_EXTERNAL:0:6:rx": {
+      "bytes": 270532608,
+      "busy_time_s": 1.0571997620336333,
+      "cumulative_transfer_time_s": 1.0571997620295732,
+      "idle_time_s": 257.8709067540428,
+      "queue_wait_time_s": 1.0272554477191989,
+      "actual_response_time_s": 2.0844552097487723,
+      "utilization": 0.004082985722401649
+    }
+  }
+}

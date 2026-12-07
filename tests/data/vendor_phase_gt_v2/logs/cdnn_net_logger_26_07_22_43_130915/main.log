@@ -1,0 +1,55 @@
+CRITICAL:{log_utils.py, log_info, 50, MainThread, 129527279253312}: Git info:
+{'Branch Name': {'Value': 'main'}, 'Latest Commit Message': {'Value': 'multi ceva support\n'}, 'Latest Commit Date & Time': {'Value': '11/20/2026, 10:13:59'}, 'hexsha': {'Value': 'aee2b1ee15ae62f9a201d0065a72d11d86aacdbb'}, 'Execution Date & Time': '11/26/2026, 07:22:43'}
+CRITICAL:{log_utils.py, log_info, 53, MainThread, 129527279253312}: PYTHONHASHSEED: 0
+INFO:{main_l2a.py, main_L2A, 184, MainThread, 129527279253312}: ['/data/fjg/ceva/env/gc_w13/L2A/main_l2a.py', '-i', '/tmp/ceva_gc/ra218225b8d5e_decode_model_layers_0_decode_v2/parser_output/tvmgen_default_nprm_main_0/runtime_files/relay2gml_graph.gml', '-o', '/tmp/ceva_gc/ra218225b8d5e_decode_model_layers_0_decode_v2/l2a_output/tvmgen_default_nprm_main_0', '--cnnha-path', '/home/jgfeng/ceva/392111_E2E_Llama2_package/full_release_package/gc_release_package/vbu_targets/NPRM/m32k_vpu500_dtcm64_8m_1024k_4e/cnnha_upd_b.cfg', '--test-app-path', '/home/jgfeng/ceva/392111_E2E_Llama2_package/full_release_package/gc_release_package/npm_device/bin/sp500/ceva_test_app', '--bin-input', '/tmp/ceva_gc/ra218225b8d5e_decode_model_layers_0_decode_v2/parser_output/tvmgen_default_nprm_main_0/runtime_files', '--layer_by_layer', 'False', '--final-dump-json-location', '/tmp/ceva_gc/ra218225b8d5e_decode_model_layers_0_decode_v2/l2a_output/tvmgen_default_nprm_main_0/dumps', '--static-weights-memory', 'False', '--static-params-memory', 'True', '-ccp', '4', '--copy_bins', 'True', '--l1_layer_by_layer', 'False']
+WARNING:{version.py, get_l2a_version, 38, MainThread, 129527279253312}: release_version.txt not found in /data/fjg/ceva/env/gc_w13/python, trying to get dev version from git tags
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 326, MainThread, 129527279253312}: reorder succ edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+WARNING:{networkx_graph_extended.py, reorder_edges_from_G, 307, MainThread, 129527279253312}: reorder pred edges failed
+INFO:{L2.py, L2Logicv2, 738, MainThread, 129527279253312}: Performing L2 logic
+INFO:{L2.py, single_tile_analyze, 1405, MainThread, 129527279253312}: Performing single tile analysis
+INFO:{L2.py, preanalyze_l1, 1193, MainThread, 129527279253312}: Performing L1 pre analysis
+INFO:{L2.py, preanalyze_l1, 1211, MainThread, 129527279253312}: Calling send2processor with arguments CustomDiGraph with 883 nodes and 1121 edges, only_subseq=True, kwargs={'save_to': None, 'capture_l2_alloc_snapshot': True}
+Use l1a_logger for further logs
+INFO:{L2.py, preanalyze_l1, 1225, MainThread, 129527279253312}: L1A succeeded, updating input graph according to l1a suggestion
+INFO:{L2.py, single_tile_analyze, 1421, MainThread, 129527279253312}: Using buffer logic
+INFO:{L2.py, single_tile_analyze, 1423, MainThread, 129527279253312}: Calling fit_using_cache_logic with CustomDiGraph with 583 nodes and 821 edges
+For further logs use buffer_logger
+INFO:{L2.py, L2Logicv2, 816, MainThread, 129527279253312}: Successfully fit full model with residuals
+INFO:{L2.py, get_l2_overhead, 521, MainThread, 129527279253312}: Calculating l2 cycles and BW overhead
+INFO:{L2.py, get_l2_overhead, 521, MainThread, 129527279253312}: Calculating l2 cycles and BW overhead
+INFO:{L2.py, get_l2_overhead, 521, MainThread, 129527279253312}: Calculating l2 cycles and BW overhead
+INFO:{util.py, calculate_network_total_size, 1465, MainThread, 129527279253312}: Calculating network size

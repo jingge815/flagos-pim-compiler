@@ -27,6 +27,9 @@ COMPILER_TARGET = PIM_COMPILER_TARGET
 # 与 GeneSim 通信库同一组路由模式与资源域；CEVA 不允许 GPU 数据通路。
 ROUTE_MODES = ("direct", "host_relay")
 CEVA_LINK_DOMAINS = ("HOST", "PIM", "CPU")
+# 正式 CEVA 机器的合法 (设备数, 每设备簇数) 组合，与 genesim
+# config_loader.CEVA_MACHINE_SHAPES 同一契约；总核数为机器身份。
+CEVA_MACHINE_SHAPES = ((1, 1), (1, 64), (1, 128), (8, 8), (4, 16))
 
 # 参与编译键的字段。时钟、周期、链路和基配置只影响仿真。
 _COMPILE_FIELDS = (
@@ -39,7 +42,11 @@ _COMPILE_FIELDS = (
 
 @dataclass(frozen=True)
 class LinkSpec:
-    """一条链路的带宽与基础延迟，单位 Gbit/s、ns。"""
+    """一条链路的带宽与基础延迟，单位 Gbit/s、ns。
+
+    bandwidth_table 非空时按查表邮政模型计费（T = α + s/B(s)），
+    标量 bandwidth_gbps 退化为峰值语义；锚点为 (size_bytes, Gbit/s)。
+    """
 
     name: str
     src_domain: str
@@ -49,9 +56,10 @@ class LinkSpec:
     is_full_duplex: bool = True
     intra_cluster_only: bool = False
     inter_cluster_only: bool = False
+    bandwidth_table: tuple[tuple[float, float], ...] | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out = {
             "name": self.name,
             "src_domain": self.src_domain,
             "dst_domain": self.dst_domain,
@@ -61,6 +69,11 @@ class LinkSpec:
             "intra_cluster_only": self.intra_cluster_only,
             "inter_cluster_only": self.inter_cluster_only,
         }
+        if self.bandwidth_table is not None:
+            out["bandwidth_table"] = [
+                {"size_bytes": size, "bandwidth_gbps": gbps}
+                for size, gbps in self.bandwidth_table]
+        return out
 
 
 @dataclass(frozen=True)
@@ -111,6 +124,8 @@ class HardwareProfile:
     parameter_sources: Mapping[str, Mapping[str, str]]
     base_genesim_config: str
     ceva: CevaProfile | None = None
+    # phase 域实验专用：vendor 黑盒的参数化换算档（None=固定黑盒，行为不变）。
+    vendor_phase_scaling: Mapping[str, float] | None = None
 
     def __post_init__(self) -> None:
         # 加载时复制映射，候选通过 replace 修改，不共享可变状态。
@@ -121,6 +136,9 @@ class HardwareProfile:
             self, "parameter_sources",
             {key: dict(value) for key, value in self.parameter_sources.items()},
         )
+        if self.vendor_phase_scaling is not None:
+            object.__setattr__(self, "vendor_phase_scaling",
+                               dict(self.vendor_phase_scaling))
         object.__setattr__(self, "links", tuple(self.links))
         _validate_profile(self)
 
@@ -236,6 +254,10 @@ class HardwareProfile:
             },
             "cpu_model": dict(self.cpu_model),
         }
+        if self.vendor_phase_scaling is not None:
+            overrides["scheduler"] = {
+                "vendor_phase_scaling": dict(self.vendor_phase_scaling),
+            }
         if self.ceva is not None:
             overrides["ceva"] = {
                 "execution_scope": "npm_core",
@@ -248,8 +270,12 @@ class HardwareProfile:
         return overrides
 
     def to_json(self) -> dict[str, Any]:
-        """完整画像的 JSON 形态，供落盘和内容键使用。"""
-        return {
+        """完整画像的 JSON 形态，供落盘和内容键使用。
+
+        vendor_phase_scaling 未设置时不输出该键：既有画像的内容摘要与
+        JSON 形态保持逐字节不变。
+        """
+        payload = {
             "version": self.version,
             "name": self.name,
             "compiler_target": self.compiler_target,
@@ -281,6 +307,9 @@ class HardwareProfile:
             "base_genesim_config": self.base_genesim_config,
             "ceva": None if self.ceva is None else self.ceva.to_json(),
         }
+        if self.vendor_phase_scaling is not None:
+            payload["vendor_phase_scaling"] = dict(self.vendor_phase_scaling)
+        return payload
 
     def with_fields(self, **changes: Any) -> "HardwareProfile":
         """按字段派生新画像，用于硬件层候选和扫描。
@@ -307,7 +336,7 @@ def build_profile(raw: Mapping[str, Any], overrides: Mapping[str, Any] | None = 
     unknown = set(data) - PROFILE_FIELDS
     if unknown:
         raise ValueError(f"画像里有未知字段：{sorted(unknown)}")
-    missing = PROFILE_FIELDS - set(data) - {"ceva"}
+    missing = PROFILE_FIELDS - set(data) - {"ceva", "vendor_phase_scaling"}
     if missing:
         raise ValueError(f"画像缺少必填字段：{sorted(missing)}")
     if overrides:
@@ -321,10 +350,19 @@ def build_profile(raw: Mapping[str, Any], overrides: Mapping[str, Any] | None = 
             if isinstance(ceva_raw, Mapping):
                 data["ceva"] = {**ceva_raw,
                                 "local_memory_bytes": int(overrides["cluster_memory_bytes"])}
-    data["links"] = tuple(
-        LinkSpec(**link) if isinstance(link, Mapping) else link
-        for link in data["links"]
-    )
+    # 查表锚点从 [{size_bytes, bandwidth_gbps}] 归一化为 (size, gbps) 元组。
+    normalized_links = []
+    for link in data["links"]:
+        if isinstance(link, Mapping):
+            table = link.get("bandwidth_table")
+            if table is not None:
+                link = {**link, "bandwidth_table": tuple(
+                    (float(anchor["size_bytes"]),
+                     float(anchor["bandwidth_gbps"]))
+                    for anchor in table)}
+        normalized_links.append(
+            LinkSpec(**link) if isinstance(link, Mapping) else link)
+    data["links"] = tuple(normalized_links)
     ceva = data.get("ceva")
     if isinstance(ceva, Mapping):
         unknown = set(ceva) - set(CevaProfile.__dataclass_fields__)
@@ -417,6 +455,18 @@ def _validate_profile(profile: HardwareProfile) -> None:
             f"不能按 {profile.tensors_per_cluster} 个 PU 均分")
     _require_positive_float(profile.clock_period_ns, "clock_period_ns")
     _require_float(profile.host_relay_overhead_ns, "host_relay_overhead_ns")
+    if profile.vendor_phase_scaling is not None:
+        scaling = profile.vendor_phase_scaling
+        if not isinstance(scaling, Mapping) or not scaling:
+            raise ValueError(
+                "vendor_phase_scaling 必须是非空映射（frequency_mhz/"
+                "ddr_bandwidth_gbs 至少一项），收到 "
+                f"{scaling!r}")
+        unknown = set(scaling) - {"frequency_mhz", "ddr_bandwidth_gbs"}
+        if unknown:
+            raise ValueError(f"vendor_phase_scaling 有未知键：{sorted(unknown)}")
+        for key, value in scaling.items():
+            _require_positive_float(value, f"vendor_phase_scaling.{key}")
     if not isinstance(profile.use_long_loop_counts, bool):
         raise ValueError("use_long_loop_counts 必须是布尔值")
     for name, mapping in (
@@ -507,12 +557,13 @@ def _validate_zone_cycle_factors(factors: Mapping[str, float]) -> None:
 
 
 def _validate_ceva(profile: HardwareProfile) -> None:
-    """CEVA 的既有约束：单设备、64/128 核、每簇一个 TensorPU。"""
-    if profile.num_pim_devices != 1:
-        raise ValueError("CEVA 画像只允许单台 PIM 设备")
-    if profile.clusters_per_device not in (64, 128):
+    """CEVA 的既有约束：形状白名单、每簇一个 TensorPU。"""
+    if (profile.num_pim_devices, profile.clusters_per_device) not in (
+            CEVA_MACHINE_SHAPES):
         raise ValueError(
-            f"CEVA 画像每设备只支持 64 或 128 核，收到 {profile.clusters_per_device}")
+            "CEVA 机器形状 (设备×簇) 必须是 "
+            f"{'/'.join(f'{d}x{c}' for d, c in CEVA_MACHINE_SHAPES)}，"
+            f"收到 {profile.num_pim_devices}x{profile.clusters_per_device}")
     if profile.tensors_per_cluster != 1:
         raise ValueError("CEVA 画像每簇只允许一个 TensorPU")
     ceva = profile.ceva
