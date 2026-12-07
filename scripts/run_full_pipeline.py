@@ -182,23 +182,83 @@ def _validate_moe_identity(
             "top-k 与专家宽度不进入权重字节总量，只靠参数量校验发现不了。")
 
 
+def _emit_self_skeleton(
+    model_dir: Path, arch: Architecture, out_ir: Path, *,
+    num_stages: int, num_dpus: int,
+    num_request_slots: Optional[int] = None,
+    batch_size: Optional[int] = None,
+) -> Path:
+    """编译器仓自产骨架：进程内编译一次，从 FX 图发射 genesim schema 的 IR。
+
+    整图模式的 (A) 步骤用这条路径替代 genesim 的 model_parser，去掉对仿真器
+    仓前端的调用依赖；编译参数与 export_pp_placement 同源（seq 包络与并发
+    旋钮），骨架产物落 out_ir 供 [0]/[B+C+D] 消费。
+    """
+    import argparse
+
+    import torch
+
+    from scripts.export_pp_placement import (
+        MAX_SEQ, NUM_TASKLETS, PREFILL_SEQ_LEN, concurrency_kwargs,
+        resolve_strategy,
+    )
+    from genesim_bridge.skeleton_emit import emit_skeleton_ir
+    from memory.mem_planner import default_site_capacity
+    from runtime.compile import compile_llama2
+
+    torch.set_grad_enabled(False)
+    model = arch.load(str(model_dir))
+    args = argparse.Namespace(
+        num_stages=num_stages, num_dpus=num_dpus, partition_plan=None,
+        num_request_slots=num_request_slots if num_request_slots else 1,
+        act_pool_slots=None, num_parallel_slots=None,
+        batch_size=batch_size if batch_size else 1)
+    strategy, num_dpus, _plan = resolve_strategy(
+        args, arch, model.config, out_ir, model_dir)
+    hw, hardware = default_site_capacity(
+        num_dpus=num_dpus, num_tasklets=NUM_TASKLETS)
+    compiled = compile_llama2(
+        model, strategy, prefill_seq_len=PREFILL_SEQ_LEN, max_seq=MAX_SEQ,
+        hw=hw, hardware=hardware, **concurrency_kwargs(args))
+    ir = emit_skeleton_ir(compiled, model.config)
+    out_ir.parent.mkdir(parents=True, exist_ok=True)
+    out_ir.write_text(json.dumps(ir, indent=2))
+    return out_ir
+
+
 def step_a_model_ir(
     genesim: Path, model_dir: Path, log_dir: Path,
     model_type: str, arch: Architecture, moe_execution: str = "",
     out_dir: Path | None = None,
+    whole_graph: bool = False,
+    num_request_slots: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    num_stages: int = 1,
+    num_dpus: int = 8,
 ) -> Path:
-    """(A) 从 HF config 生成 GeneSim 图骨架，核对模型身份与投影身份。"""
-    print(f"\n[A] HuggingFace config → GeneSim 图骨架 IR（model_type={model_type}）")
+    """(A) 从 HF config 生成 GeneSim 图骨架，核对模型身份与投影身份。
+
+    整图模式（whole_graph=True）改由编译器仓从编译产物自产骨架，不再
+    subprocess 调 genesim 的 model_parser；旧链模式保持原样。
+    """
     models_dir = Path(out_dir) if out_dir is not None else genesim / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
     ir_path = models_dir / f"{arch.artifact}.ir"
-    # 图编译器统一以 fp16 加载执行；检查点声明 bf16 时，若不告诉 parser 执行
-    # dtype，图骨架会按 bf16 生成四节点注意力，而执行侧走融合 PAGED_ATTN，
-    # 两段的注意力结构对不上。
-    parser_cmd = ["python", "scripts/model_parser.py",
-                  "--model_name", str(model_dir), "--output", str(ir_path),
-                  "--execution_dtype", "float16"]
-    _run(parser_cmd, cwd=genesim, log_path=log_dir / "a_model_parser.log")
+    if whole_graph:
+        print(f"\n[A] 编译产物 FX 图 → 自产图骨架 IR（model_type={model_type}）")
+        _emit_self_skeleton(
+            model_dir, arch, ir_path,
+            num_stages=num_stages, num_dpus=num_dpus,
+            num_request_slots=num_request_slots, batch_size=batch_size)
+    else:
+        print(f"\n[A] HuggingFace config → GeneSim 图骨架 IR（model_type={model_type}）")
+        # 图编译器统一以 fp16 加载执行；检查点声明 bf16 时，若不告诉 parser 执行
+        # dtype，图骨架会按 bf16 生成四节点注意力，而执行侧走融合 PAGED_ATTN，
+        # 两段的注意力结构对不上。
+        parser_cmd = ["python", "scripts/model_parser.py",
+                      "--model_name", str(model_dir), "--output", str(ir_path),
+                      "--execution_dtype", "float16"]
+        _run(parser_cmd, cwd=genesim, log_path=log_dir / "a_model_parser.log")
 
     ir = json.loads(ir_path.read_text())
     # 图骨架的执行语义必须就是主链选定的那一份：两种语义的专家计费差 16 倍，
@@ -3066,7 +3126,9 @@ def main() -> int:
     try:
         ir_path = step_a_model_ir(
             genesim, model_dir, run_dir, model_type, arch, moe_execution,
-            out_dir=artifacts_dir)
+            out_dir=artifacts_dir, whole_graph=args.whole_graph,
+            num_request_slots=args.max_requests, batch_size=args.batch_size,
+            num_stages=args.num_stages, num_dpus=args.num_dpus)
         plan_path = None
         if not args.no_pu_mapping:
             plan_path = step_zero_pu_mapping(

@@ -3590,6 +3590,130 @@ def _whole_graph_main(tmp_path, monkeypatch) -> tuple[int, dict]:
     return pipeline.main(), calls
 
 
+def _self_skeleton_model_dir(tmp_path: Path) -> Path:
+    """造一个 1 层微型 llama 模型目录（只有 config.json，不加载权重）。"""
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({
+        "model_type": "llama", "num_hidden_layers": 1,
+        "num_attention_heads": 4, "num_key_value_heads": 4,
+        "head_dim": 16, "hidden_size": 64, "intermediate_size": 128,
+        "vocab_size": 128, "torch_dtype": "float16",
+    }))
+    return model_dir
+
+
+def _hand_skeleton_ir(model_dir: Path) -> dict:
+    """手造一份能过 step_a 校验的最小骨架（等价于 model_parser 的产物面）。"""
+    from scripts.run_full_pipeline import fingerprint_ir as _fp
+
+    roles = [("q_proj", 64, 64), ("k_proj", 64, 64), ("v_proj", 64, 64),
+             ("o_proj", 64, 64), ("gate_proj", 64, 128), ("up_proj", 64, 128),
+             ("down_proj", 128, 64)]
+    operators = [{"op_id": i, "op_type": "GEMM", "semantic_role": role,
+                  "input_shapes": [["Tq", fin]], "output_shapes": [["Tq", fout]]}
+                 for i, (role, fin, fout) in enumerate(roles)]
+    operators.append({
+        "op_id": len(operators), "op_type": "GEMM", "semantic_role": "lm_head",
+        "input_shapes": [["Tq", 64]], "output_shapes": [["Tq", 128]]})
+    num_parameters = 32000 * 64 + 1 * (4 * 64 * 64 + 2 * 64 * 128
+                                       + 64 * 128 + 2 * 64) + 128 * 64
+    ir = {
+        "model_id": "llama:hand", "model_type": "llama", "num_layers": 1,
+        "num_heads": 4, "num_kv_heads": 4, "head_dim": 16, "hidden_size": 64,
+        "vocab_size": 128, "operators": operators, "dependencies": [],
+        "subgraphs": [[op["op_id"] for op in operators]],
+        "parameter_bytes": num_parameters * 2, "num_parameters": num_parameters,
+        "hf_repo_url": "", "execution_dtype": "float16",
+        "tie_word_embeddings": False, "model_fingerprint": "",
+        "moe_num_experts": 0, "moe_top_k": 0,
+        "moe_intermediate_size": 0, "moe_execution": "",
+    }
+    ir["model_fingerprint"] = _fp(ir)
+    return ir
+
+
+def test_step_a_whole_graph_uses_self_skeleton(
+    tmp_path, monkeypatch,
+) -> None:
+    """U2：整图模式 step_a 自产骨架，不再 subprocess 调 genesim model_parser。"""
+    from types import SimpleNamespace
+
+    import scripts.run_full_pipeline as pipeline
+
+    model_dir = _self_skeleton_model_dir(tmp_path)
+    genesim = tmp_path / "genesim"
+    (genesim / "models").mkdir(parents=True)
+    artifacts = tmp_path / "artifacts"
+    calls: dict = {"runs": [], "emit": []}
+
+    def fake_run(cmd, **kwargs):
+        calls["runs"].append(str(cmd))
+
+    def fake_emit(*args, **kwargs):
+        calls["emit"].append((args, kwargs))
+        ir_path = kwargs.get("out_ir") or args[2]
+        ir_path.parent.mkdir(parents=True, exist_ok=True)
+        ir_path.write_text(json.dumps(_hand_skeleton_ir(model_dir)))
+        return ir_path
+
+    monkeypatch.setattr(pipeline, "_run", fake_run)
+    monkeypatch.setattr(pipeline, "_emit_self_skeleton", fake_emit)
+    arch = SimpleNamespace(artifact="m", required_roles=frozenset({
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj", "lm_head"}))
+
+    ir_path = pipeline.step_a_model_ir(
+        genesim, model_dir, tmp_path, "llama", arch,
+        out_dir=artifacts, whole_graph=True,
+        num_request_slots=1, batch_size=1, num_stages=1, num_dpus=4)
+
+    # 不调 genesim 脚本；骨架落在 artifacts 目录供 bcd 消费。
+    assert calls["runs"] == [], calls["runs"]
+    assert len(calls["emit"]) == 1
+    assert ir_path == artifacts / "m.ir"
+    assert ir_path.is_file()
+    assert calls["emit"][0][1]["num_dpus"] == 4
+
+
+def test_step_a_legacy_mode_still_calls_model_parser(
+    tmp_path, monkeypatch,
+) -> None:
+    """旧链模式保持原样：仍是 genesim model_parser 产骨架。"""
+    from types import SimpleNamespace
+
+    import scripts.run_full_pipeline as pipeline
+
+    model_dir = _self_skeleton_model_dir(tmp_path)
+    genesim = tmp_path / "genesim"
+    (genesim / "models").mkdir(parents=True)
+    artifacts = tmp_path / "artifacts"
+    calls: dict = {"runs": [], "emit": []}
+
+    def fake_run(cmd, **kwargs):
+        calls["runs"].append(str(cmd))
+        if "model_parser.py" in str(cmd):
+            out = Path(cmd[cmd.index("--output") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(_hand_skeleton_ir(model_dir)))
+
+    monkeypatch.setattr(pipeline, "_run", fake_run)
+    monkeypatch.setattr(
+        pipeline, "_emit_self_skeleton",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError(
+            "旧链模式不应调自产骨架")))
+    arch = SimpleNamespace(artifact="m", required_roles=frozenset({
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj", "lm_head"}))
+
+    pipeline.step_a_model_ir(
+        genesim, model_dir, tmp_path, "llama", arch,
+        out_dir=artifacts, whole_graph=False)
+
+    assert any("model_parser.py" in run for run in calls["runs"])
+    assert (artifacts / "m.ir").is_file()
+
+
 def test_whole_graph_mode_is_single_chain(tmp_path, monkeypatch) -> None:
     """T8-1：整图模式单链——跳过 a2 精化与旧链仿真腿，只跑整图腿并对账。"""
     code, calls = _whole_graph_main(tmp_path, monkeypatch)
