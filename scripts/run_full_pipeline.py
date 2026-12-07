@@ -1979,14 +1979,7 @@ def prepare_simulation_config(
             declared = int(declared)
             inflight_cap = (declared if inflight_cap is None
                             else min(inflight_cap, declared))
-    elif placement is not None:
-        scheduler_cfg["compiler_placement_file"] = str(Path(placement).resolve())
-        declared = ((json.loads(Path(placement).read_text()).get("concurrency")
-                     or {}).get("num_request_slots"))
-        if declared is not None:
-            declared = int(declared)
-            inflight_cap = (declared if inflight_cap is None
-                            else min(inflight_cap, declared))
+
     if inflight_cap is not None:
         current = int(scheduler_cfg.get("max_inflight_requests", inflight_cap))
         scheduler_cfg["max_inflight_requests"] = min(current, inflight_cap)
@@ -2041,13 +2034,6 @@ def prepare_simulation_config(
         if not declared or Path(declared).resolve() != Path(bundle_dir).resolve():
             raise StepFailed(
                 f"临时仿真配置没有绑定本次产物束：期望 {bundle_dir}，"
-                f"实际 {declared!r}。")
-    elif placement is not None:
-        declared = (written.get("scheduler") or {}).get(
-            "compiler_placement_file")
-        if not declared or Path(declared).resolve() != Path(placement).resolve():
-            raise StepFailed(
-                f"临时仿真配置没有绑定本次放置产物：期望 {placement}，"
                 f"实际 {declared!r}。")
     for section, key, wanted in (
             ("model", "ir_path", None if bundle_dir is not None else ir_path),

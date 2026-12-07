@@ -1143,14 +1143,12 @@ def test_prepare_simulation_config_binds_the_run_placement(tmp_path: Path) -> No
     results = tmp_path / "run" / "results_pimir"
 
     out = prepare_simulation_config(
-        source, tmp_path / "logs", max_requests=1, placement=fresh,
+        source, tmp_path / "logs", max_requests=1,
         ir_path=refined, traces_dir=traces, results_dir=results,
         output_name="sim_pimir.yaml")
     loaded = yaml.safe_load(out.read_text())
     assert out.name == "sim_pimir.yaml"
     assert loaded["trace"]["num_requests"] == 1
-    assert Path(loaded["scheduler"]["compiler_placement_file"]).resolve() == (
-        fresh.resolve())
     assert Path(loaded["model"]["ir_path"]).resolve() == refined.resolve()
     assert Path(loaded["output"]["pim_traces_dir"]).resolve() == traces.resolve()
     assert Path(loaded["output"]["results_dir"]).resolve() == results.resolve()
@@ -1159,49 +1157,6 @@ def test_prepare_simulation_config_binds_the_run_placement(tmp_path: Path) -> No
     assert yaml.safe_load(kept.read_text())[
         "scheduler"]["compiler_placement_file"] == "models/old.json"
 
-
-def test_prepare_simulation_config_caps_inflight_by_sidecar_slots(
-        tmp_path: Path) -> None:
-    """S-P0-1 配套接线：配置里的并发上限被压到编译槽位以内。
-
-    sidecar v4 声明了编译并发宽度，genesim 加载时核对 max_inflight_requests
-    不超它；全流程脚本自己选的槽位自己收口，模板里的 128 不能原样下发。
-    """
-    import yaml
-
-    from scripts.run_full_pipeline import prepare_simulation_config
-
-    source = tmp_path / "conf" / "sim.yaml"
-    source.parent.mkdir()
-    source.write_text(
-        'scheduler:\n  max_inflight_requests: 128\n'
-        'trace:\n  num_requests: 10\n')
-
-    def write_sidecar(concurrency: dict | None) -> Path:
-        path = tmp_path / f"sidecar_{len(concurrency or {})}.json"
-        sidecar = {"version": 4 if concurrency else 3}
-        if concurrency:
-            sidecar["concurrency"] = concurrency
-        path.write_text(json.dumps(sidecar))
-        return path
-
-    v4 = write_sidecar({"num_request_slots": 4})
-    out = prepare_simulation_config(source, tmp_path / "logs4", placement=v4)
-    assert yaml.safe_load(out.read_text())[
-        "scheduler"]["max_inflight_requests"] == 4
-
-    # --max-requests 再往下压：两者取小。
-    out = prepare_simulation_config(
-        source, tmp_path / "logs2", placement=v4, max_requests=2)
-    assert yaml.safe_load(out.read_text())[
-        "scheduler"]["max_inflight_requests"] == 2
-
-    # v3（无并发块）保持旧口径：只按 --max-requests 收。
-    v3 = write_sidecar(None)
-    out = prepare_simulation_config(
-        source, tmp_path / "logs3", placement=v3, max_requests=6)
-    assert yaml.safe_load(out.read_text())[
-        "scheduler"]["max_inflight_requests"] == 6
 
 
 def test_run_directory_is_derived_from_artifact_and_strategy(tmp_path: Path) -> None:
@@ -1247,10 +1202,14 @@ def test_simulation_step_never_deletes_shared_outputs(
     monkeypatch.setattr(
         pipeline, "_generate_synthetic_trace", _fake_trace_gen)
     log_dir = tmp_path / "logs"
+    ir_case, sidecar_case = _contract_case(tmp_path)
+    bundle = _finalize_bundle(tmp_path / "nb", ir_case, sidecar_case,
+                              placement_name="m_tp1_pp1_placement.json")
     summary = pipeline.step_e_simulate(
         genesim, "sim.yaml", log_dir, label="pimir",
-        placement=genesim / "models" / "qwen3_moe_tp1_pp4_placement.json",
-        plan_path=plan_path, num_dpus=4, num_stages=4, max_requests=1)
+        placement=bundle / "m_tp1_pp1_placement.json",
+        ir_path=bundle / "m_pimir.ir", bundle_dir=bundle,
+        plan_path=None, num_dpus=1, num_stages=1, max_requests=1)
 
     assert summary["total_time_s"] == 1.0
     assert sentinel.read_bytes() == b"another-task"
@@ -1287,17 +1246,19 @@ def test_interleaved_runs_keep_their_own_traces_and_summaries(
     monkeypatch.setattr(
         pipeline, "_generate_synthetic_trace", _fake_trace_gen)
     log_dir = tmp_path / "logs"
-    placement = genesim / "models" / "qwen3_moe_tp1_pp4_placement.json"
+    ir_case, sidecar_case = _contract_case(tmp_path)
+    bundle = _finalize_bundle(tmp_path, ir_case, sidecar_case,
+                              placement_name="m_tp1_pp1_placement.json")
     first = pipeline.step_e_simulate(
         genesim, "sim.yaml", log_dir, label="pimir",
-        placement=placement, plan_path=plan_path,
-        num_dpus=4, num_stages=4, max_requests=1,
-        ir_path=genesim / "models" / "sim.ir")
+        placement=bundle / "m_tp1_pp1_placement.json", plan_path=None,
+        num_dpus=1, num_stages=1, max_requests=1,
+        ir_path=bundle / "m_pimir.ir", bundle_dir=bundle)
     second = pipeline.step_e_simulate(
         genesim, "sim.yaml", log_dir, label="global",
-        placement=placement, plan_path=plan_path,
-        num_dpus=4, num_stages=4, max_requests=1,
-        ir_path=genesim / "models" / "sim.ir")
+        placement=bundle / "m_tp1_pp1_placement.json", plan_path=None,
+        num_dpus=1, num_stages=1, max_requests=1,
+        ir_path=bundle / "m_pimir.ir", bundle_dir=bundle)
 
     assert first["total_time_s"] == 1.0
     assert second["total_time_s"] == 2.0
@@ -1312,7 +1273,8 @@ def test_interleaved_runs_keep_their_own_traces_and_summaries(
         assert any(traces.glob("op_*.pim_trace"))
         assert json.loads(
             (results / "summary.json").read_text())["total_time_s"] == expected
-        assert Path(prepared["model"]["ir_path"]).is_file()
+        # 束模式 ir_path 为显式空串：入口 IR 在束内由回退取。
+        assert prepared["model"]["ir_path"] == ""
 
 
 def test_trace_provenance_reads_the_configured_trace_dir(tmp_path: Path) -> None:
@@ -1342,11 +1304,16 @@ def _fake_sim_run(genesim: Path, config_path: Path):
     loaded = yaml.safe_load(Path(config_path).read_text())
     traces = Path(loaded["output"]["pim_traces_dir"])
     results = Path(loaded["output"]["results_dir"])
-    ir_path = Path(loaded["model"]["ir_path"])
-    if not ir_path.is_absolute():
-        ir_path = genesim / ir_path
-    sidecar_path = Path(loaded["scheduler"]["compiler_placement_file"])
-    sidecar = json.loads(sidecar_path.read_text())
+    bundle_dir = Path(loaded["scheduler"]["product_bundle"])
+    manifest = json.loads((bundle_dir / "bundle.json").read_text())
+    # 束模式 ir_path 为显式空串：入口 IR 从束成员取。
+    configured_ir = str(loaded["model"].get("ir_path") or "")
+    ir_path = (Path(configured_ir) if configured_ir
+               else bundle_dir / manifest["entry_ir"])
+    if not configured_ir and not ir_path.is_absolute():
+        pass
+    manifest = json.loads((bundle_dir / "bundle.json").read_text())
+    sidecar = json.loads((bundle_dir / manifest["placement"]).read_text())
     absorbed = {int(op_id) for op_id in sidecar.get("absorbed_ops") or []}
     traces.mkdir(parents=True, exist_ok=True)
     for op in json.loads(ir_path.read_text())["operators"]:
@@ -1361,6 +1328,12 @@ def _fake_sim_run(genesim: Path, config_path: Path):
                 "num_instructions": 0 if source == "absorbed" else 1,
                 "trace_source": source,
                 "compile_signature": signature}
+        # 严格条目的编译单位（tokens 与本地形状）随 trace 落盘，来源核对才过：
+        # tokens 在 pimir 子块，形状镜像条目声明。
+        if entry.get("trace_tokens") is not None:
+            meta["pimir"] = {"tokens": int(entry["trace_tokens"])}
+            meta["input_shapes"] = list(entry.get("local_input_shapes") or [])
+            meta["output_shapes"] = list(entry.get("local_output_shapes") or [])
         body = json.dumps(meta).encode()
         header = b"PIMT" + struct.pack("<I", 1) + struct.pack("<Q", 0) \
             + struct.pack("<I", len(body))
@@ -1423,16 +1396,21 @@ def test_simulation_step_consumes_the_current_placement(
     log_dir = tmp_path / "logs"
     results = log_dir / "results_pimir"
 
+    ir_case, sidecar_case = _contract_case(tmp_path)
+    bundle = _finalize_bundle(tmp_path, ir_case, sidecar_case,
+                              placement_name="m_tp1_pp1_placement.json")
     summary = pipeline.step_e_simulate(
         genesim, "sim.yaml", log_dir, label="pimir",
-        placement=genesim / "models" / "qwen3_moe_tp1_pp4_placement.json",
-        plan_path=plan_path,
-        num_dpus=4, num_stages=4, results_dir=results, max_requests=1)
+        placement=bundle / "m_tp1_pp1_placement.json",
+        ir_path=bundle / "m_pimir.ir",
+        bundle_dir=bundle,
+        plan_path=None,
+        num_dpus=1, num_stages=1, results_dir=results, max_requests=1)
 
     assert summary["total_time_s"] == 1.0
     prepared = yaml.safe_load((log_dir / "sim_pimir.yaml").read_text())
-    assert Path(prepared["scheduler"]["compiler_placement_file"]).resolve() == (
-        (genesim / "models" / "qwen3_moe_tp1_pp4_placement.json").resolve())
+    assert Path(prepared["scheduler"]["product_bundle"]).resolve() == (
+        bundle.resolve())
     assert prepared["trace"]["num_requests"] == 1
     assert (results / "summary.json").is_file()
     assert Path(prepared["output"]["pim_traces_dir"]).resolve() == (
@@ -1942,16 +1920,18 @@ def _write_pimir_traces(genesim: Path, sidecar_path: Path | None = None) -> None
 # ── 产物束迁移第一步：仿真配置与复核入口的束分支 ─────────────────────
 
 
-def _finalize_bundle(tmp_path: Path, ir: dict, sidecar: dict) -> Path:
+def _finalize_bundle(tmp_path: Path, ir: dict, sidecar: dict,
+                     placement_name: str = "m_placement.json",
+                     run_tag: str = "run1") -> Path:
     """把 ir/sidecar 收进一份完整束（entry/extensions 同束），返回束目录。"""
     from genesim_bridge.product_bundle import (
         ProductBundle, compute_lineage_id)
 
-    bundle = ProductBundle(tmp_path / "products", "run1")
+    bundle = ProductBundle(tmp_path / "products", run_tag)
     (bundle.dir / "m_pimir.ir").write_text(json.dumps(ir))
-    (bundle.dir / "m_placement.json").write_text(json.dumps(sidecar))
+    (bundle.dir / placement_name).write_text(json.dumps(sidecar))
     (bundle.dir / "m_oplevel_extensions.json").write_text("{}")
-    for name in ("m_pimir.ir", "m_placement.json", "m_oplevel_extensions.json"):
+    for name in ("m_pimir.ir", placement_name, "m_oplevel_extensions.json"):
         bundle.register_member(name)
     inputs = {
         "model_id": "tiny", "ir_fingerprint": "a" * 64,
@@ -1961,7 +1941,7 @@ def _finalize_bundle(tmp_path: Path, ir: dict, sidecar: dict) -> Path:
     }
     return bundle.finalize(
         lineage_id=compute_lineage_id(**inputs), lineage_inputs=inputs,
-        entry_ir="m_pimir.ir", placement="m_placement.json",
+        entry_ir="m_pimir.ir", placement=placement_name,
         extensions="m_oplevel_extensions.json")
 
 
