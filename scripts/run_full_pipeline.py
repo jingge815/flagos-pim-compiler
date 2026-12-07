@@ -1875,18 +1875,6 @@ def _config_text(genesim: Path, config: str | Path) -> str:
     return path.read_text()
 
 
-def _sidecar_of(genesim: Path, config_text: str) -> Optional[Path]:
-    """从配置里取出 `compiler_placement_file`，没有就返回 None。"""
-    import yaml
-
-    config = yaml.safe_load(config_text) or {}
-    relative = (config.get("scheduler") or {}).get("compiler_placement_file")
-    if not relative:
-        return None
-    path = Path(relative)
-    return path if path.is_absolute() else genesim / path
-
-
 def _bundle_ctx_of(genesim: Path, config_text: str) -> Optional[tuple[Path, dict]]:
     """配置绑定产物束时核对束身份，返回 (束目录, 清单)；没绑束返回 None。
 
@@ -1945,7 +1933,7 @@ def prepare_simulation_config(
 ) -> Path:
     """复制一份配置到本次运行的日志目录，绑定本次放置与专属输出目录。
 
-    模板里的 `compiler_placement_file`、`model.ir_path` 与 `output.*` 都是
+    模板里的 `model.ir_path` 与 `output.*` 都是
     静态默认值；主链必须改成本次运行的产物与独立目录，并回读复核。否则
     `tp1_pp4` 会消费模板里写死的 `tp4_pp2` 产物，两次运行还会互删共享
     `pim_traces`/`results`。trace 目录必须是本次的空目录，仿真才会全量重编。
@@ -1957,18 +1945,19 @@ def prepare_simulation_config(
     import yaml
 
     loaded = yaml.safe_load(Path(source).read_text()) or {}
+    # 旧模板可能还带散文件键：genesim 侧已对它们直接拒载，绑定束前摘干净。
+    scheduler_cfg = loaded.setdefault("scheduler", {})
+    scheduler_cfg.pop("compiler_placement_file", None)
+    scheduler_cfg.pop("cost_sidecar_file", None)
     if max_requests is not None:
         loaded.setdefault("trace", {})["num_requests"] = max_requests
     # 并发上限与编译侧槽位对齐（S-P0-1）：sidecar v4 声明了编译并发宽度，
     # 配置里的 max_inflight_requests 超出它会被 genesim 在加载时拒绝。全流程
     # 脚本自己选的槽位自己收口，手动配错才交给 genesim 报错。
-    scheduler_cfg = loaded.setdefault("scheduler", {})
     inflight_cap: int | None = max_requests
     if bundle_dir is not None:
         manifest = load_product_manifest(Path(bundle_dir))
         scheduler_cfg["product_bundle"] = str(Path(bundle_dir).resolve())
-        scheduler_cfg.pop("compiler_placement_file", None)
-        scheduler_cfg.pop("cost_sidecar_file", None)
         # ir_path 显式置空而非摘键：genesim 默认表会把缺席键回填成
         # "models/model.ir"，非空值会挡住 resolve_entry_ir 的束回退。
         loaded.setdefault("model", {})["ir_path"] = ""
@@ -2425,15 +2414,12 @@ def verify_sidecar_freshness(genesim: Path, config: str | Path) -> None:
     config_strict = _config_requires_pimir(loaded)
     bundle_ctx = _bundle_ctx_of(genesim, config_text)
     ir_path: Optional[Path] = None
-    if bundle_ctx is not None:
-        bundle_dir, manifest = bundle_ctx
-        sidecar_path = bundle_dir / manifest["placement"]
-        ir_path = bundle_dir / manifest["entry_ir"]
-    else:
-        sidecar_path = _sidecar_of(genesim, config_text)
-    if sidecar_path is None:
-        _require_simulation_input("sidecar 配置键", config_strict)
+    if bundle_ctx is None:
+        _require_simulation_input("产物束配置键", config_strict)
         return
+    bundle_dir, manifest = bundle_ctx
+    sidecar_path = bundle_dir / manifest["placement"]
+    ir_path = bundle_dir / manifest["entry_ir"]
     if not sidecar_path.is_file():
         raise StepFailed(f"配置指向的 sidecar 不存在：{sidecar_path}")
     sidecar_data = json.loads(sidecar_path.read_text())
@@ -2485,17 +2471,12 @@ def verify_sim_ir_matches_sidecar(genesim: Path, config: str | Path) -> None:
     bundle_ctx = _bundle_ctx_of(genesim, config_text)
     sidecar_path: Optional[Path]
     ir_path: Optional[Path]
-    if bundle_ctx is not None:
-        bundle_dir, manifest = bundle_ctx
-        sidecar_path = bundle_dir / manifest["placement"]
-        ir_path = bundle_dir / manifest["entry_ir"]
-    else:
-        sidecar_path = _sidecar_of(genesim, config_text)
-        ir_rel = (loaded.get("model") or {}).get("ir_path")
-        ir_path = genesim / ir_rel if ir_rel else None
-    if sidecar_path is None:
-        _require_simulation_input("sidecar 配置键", config_strict)
+    if bundle_ctx is None:
+        _require_simulation_input("产物束配置键", config_strict)
         return
+    bundle_dir, manifest = bundle_ctx
+    sidecar_path = bundle_dir / manifest["placement"]
+    ir_path = bundle_dir / manifest["entry_ir"]
     if not sidecar_path.is_file():
         raise StepFailed(f"配置指向的 sidecar 不存在：{sidecar_path}")
     sidecar_data = json.loads(sidecar_path.read_text())
@@ -2848,17 +2829,12 @@ def verify_trace_provenance(
     bundle_ctx = _bundle_ctx_of(genesim, config_text)
     sidecar_path: Optional[Path]
     ir_path: Optional[Path]
-    if bundle_ctx is not None:
-        bundle_dir, manifest = bundle_ctx
-        sidecar_path = bundle_dir / manifest["placement"]
-        ir_path = bundle_dir / manifest["entry_ir"]
-    else:
-        sidecar_path = _sidecar_of(genesim, config_text)
-        ir_rel = (loaded.get("model") or {}).get("ir_path")
-        ir_path = genesim / ir_rel if ir_rel else None
-    if sidecar_path is None:
-        _require_simulation_input("sidecar 配置键", config_strict)
+    if bundle_ctx is None:
+        _require_simulation_input("产物束配置键", config_strict)
         return
+    bundle_dir, manifest = bundle_ctx
+    sidecar_path = bundle_dir / manifest["placement"]
+    ir_path = bundle_dir / manifest["entry_ir"]
     if not sidecar_path.is_file():
         raise StepFailed(f"配置指向的 sidecar 不存在：{sidecar_path}")
     sidecar = json.loads(sidecar_path.read_text())

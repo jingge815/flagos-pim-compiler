@@ -4,7 +4,6 @@
 链路：模型权重（注册表加载器）+ ShardStrategy
         → compile_llama2（图编译，给每个权重标注 PIMTensorSpec）
         → export_placement_to_genesim（读 shard_map，写 device_hint 和 dpu_id）
-        → GeneSim 的 scheduler.compiler_placement_file
 
 用法（先 source paths.json 里的 pytorch_env_script）：
 

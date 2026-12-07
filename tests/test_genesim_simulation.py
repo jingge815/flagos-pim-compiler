@@ -87,6 +87,21 @@ def test_limited_config_caps_the_request_count(tmp_path: Path) -> None:
     assert yaml.safe_load(source.read_text())["trace"]["num_requests"] == 10
 
 
+def _bundle_of_models(models: Path, root: Path) -> Path:
+    """把假 genesim 的 models/sim.ir + placement.json 收进束，返回束目录。
+
+    编译器侧复核只走清单身份等式，条目里的 pimir_path 可以是幻影路径。
+    """
+    _bundle_of_models.seq += 1
+    return _finalize_bundle(
+        root, json.loads((models / "sim.ir").read_text()),
+        json.loads((models / "placement.json").read_text()),
+        run_tag=f"vt{_bundle_of_models.seq:04d}")
+
+
+_bundle_of_models.seq = 0
+
+
 def _write_fake_sim_setup(tmp_path: Path, *, with_pimir: bool) -> tuple[Path, Path]:
     """搭一个最小的「仿真 IR + sidecar + 配置」三件套，返回 (假 genesim 根, 配置路径)。"""
     genesim = tmp_path / "genesim"
@@ -104,10 +119,11 @@ def _write_fake_sim_setup(tmp_path: Path, *, with_pimir: bool) -> tuple[Path, Pa
     if with_pimir:
         sidecar["operators"]["2"] = {"pimir_path": "/x/2.pimir.mlir"}
     (genesim / "models" / "placement.json").write_text(json.dumps(sidecar))
+    bundle = _bundle_of_models(genesim / "models", tmp_path / "prod")
     config = tmp_path / "sim.yaml"
     config.write_text(
-        'model:\n  ir_path: "models/sim.ir"\n'
-        'scheduler:\n  compiler_placement_file: "models/placement.json"\n'
+        'model:\n  ir_path: ""\n'
+        f'scheduler:\n  product_bundle: "{bundle}"\n'
     )
     return genesim, config
 
@@ -205,10 +221,11 @@ def _trace_provenance_setup(tmp_path: Path) -> tuple[Path, Path]:
             "2": {"pimir_path": "/x/2.pimir.mlir"},
         },
     }))
+    bundle = _bundle_of_models(models, tmp_path / "prod")
     config = tmp_path / "sim.yaml"
     config.write_text(
-        'model:\n  ir_path: "models/sim.ir"\n'
-        'scheduler:\n  compiler_placement_file: "models/placement.json"\n'
+        'model:\n  ir_path: ""\n'
+        f'scheduler:\n  product_bundle: "{bundle}"\n'
     )
     return genesim, config
 
@@ -603,10 +620,11 @@ def test_trace_provenance_rejects_an_exempted_router_gemm(tmp_path: Path) -> Non
             "reason": "GEMM 权重不在 DPU 上",
         }},
     }))
+    bundle = _bundle_of_models(models, tmp_path / "prod")
     config = tmp_path / "sim.yaml"
     config.write_text(
-        'model:\n  ir_path: "models/sim.ir"\n'
-        'scheduler:\n  compiler_placement_file: "models/placement.json"\n'
+        'model:\n  ir_path: ""\n'
+        f'scheduler:\n  product_bundle: "{bundle}"\n'
     )
     # 先给一条合法 trace 走到豁免校验；旧实现会把它从应覆盖集合里排除后放行。
     _write_trace(genesim / "pim_traces", 1, "GEMM", "pimir")
@@ -654,10 +672,11 @@ def test_sidecar_freshness_rejects_swapped_expert_identity(
                   "pimir_path": str(pimir), "pimir_sha256": digest},
         },
     }))
+    bundle = _bundle_of_models(models, tmp_path / "prod")
     config = tmp_path / "sim.yaml"
     config.write_text(
-        'model:\n  ir_path: "models/sim.ir"\n'
-        'scheduler:\n  compiler_placement_file: "models/placement.json"\n'
+        'model:\n  ir_path: ""\n'
+        f'scheduler:\n  product_bundle: "{bundle}"\n'
     )
     with pytest.raises(StepFailed, match="身份"):
         verify_sidecar_freshness(genesim, config)
@@ -698,10 +717,11 @@ def test_trace_provenance_rejects_swapped_expert_identity(
                   "pimir_path": "/x/2.pimir.mlir"},
         },
     }))
+    bundle = _bundle_of_models(models, tmp_path / "prod")
     config = tmp_path / "sim.yaml"
     config.write_text(
-        'model:\n  ir_path: "models/sim.ir"\n'
-        'scheduler:\n  compiler_placement_file: "models/placement.json"\n'
+        'model:\n  ir_path: ""\n'
+        f'scheduler:\n  product_bundle: "{bundle}"\n'
     )
     _write_trace(genesim / "pim_traces", 1, "GEMM", "pimir")
     _write_trace(genesim / "pim_traces", 2, "GEMM", "pimir")
@@ -1154,8 +1174,9 @@ def test_prepare_simulation_config_binds_the_run_placement(tmp_path: Path) -> No
     assert Path(loaded["output"]["results_dir"]).resolve() == results.resolve()
 
     kept = prepare_simulation_config(source, tmp_path / "logs2")
-    assert yaml.safe_load(kept.read_text())[
-        "scheduler"]["compiler_placement_file"] == "models/old.json"
+    # 散文件键属旧模板残留，任何模式都摘除（genesim 侧已拒载）。
+    assert "compiler_placement_file" not in yaml.safe_load(
+        kept.read_text())["scheduler"]
 
 
 
@@ -1670,11 +1691,33 @@ def _contract_genesim(tmp_path: Path, *, with_fingerprint: bool = False):
         tmp_path, with_fingerprint=with_fingerprint)
     (genesim / "models" / "sim.ir").write_text(json.dumps(ir))
     (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
-    config = genesim / "conf" / "sim.yaml"
-    config.write_text(
-        'model:\n  ir_path: "models/sim.ir"\n'
-        'scheduler:\n  compiler_placement_file: "models/sc.json"\n')
     return genesim, ir, sidecar
+
+
+def _contract_verify_config(tmp_root: Path, ir: dict, sidecar: dict,
+                            *, require: bool | None = None) -> Path:
+    """把（可能已变异的）契约内容收进束并写复核配置，返回配置路径。"""
+    _contract_verify_config.seq += 1
+    # 身份原料不含放置内容，变异重建会撞同名束：每次用独立根。
+    bundle = _finalize_bundle(
+        tmp_root / f"prod{_contract_verify_config.seq:04d}", ir, sidecar,
+        run_tag="cv")
+    genesim_conf = tmp_root / "genesim" / "conf"
+    genesim_conf.mkdir(parents=True, exist_ok=True)
+    # 散文件仅作测试夹具参考（trace 代写器读它），生产代码不再消费。
+    models_dir = tmp_root / "genesim" / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    (models_dir / "sc.json").write_text(json.dumps(sidecar))
+    text = 'model:\n  ir_path: ""\n' \
+        f'scheduler:\n  product_bundle: "{bundle}"\n'
+    if require is not None:
+        text += f'  require_compiler_pimir: {str(require).lower()}\n'
+    config = genesim_conf / "sim.yaml"
+    config.write_text(text)
+    return config
+
+
+_contract_verify_config.seq = 0
 
 
 @pytest.mark.parametrize("case,match", [
@@ -1700,16 +1743,17 @@ def test_freshness_uses_the_full_contract(
                   "device_hint": "cpu"}}
     else:
         sidecar["absorbed_ops"] = [1]
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar)
     with pytest.raises(StepFailed, match=match):
-        verify_sidecar_freshness(genesim, genesim / "conf" / "sim.yaml")
+        verify_sidecar_freshness(genesim, config)
 
 
 def test_freshness_accepts_the_complete_contract(tmp_path: Path) -> None:
     from scripts.run_full_pipeline import verify_sidecar_freshness
 
     genesim, _ir, _sidecar = _contract_genesim(tmp_path)
-    verify_sidecar_freshness(genesim, genesim / "conf" / "sim.yaml")
+    config = _contract_verify_config(tmp_path, _ir, _sidecar)
+    verify_sidecar_freshness(genesim, config)
 
 
 def test_sim_ir_check_uses_the_full_contract(tmp_path: Path) -> None:
@@ -1717,9 +1761,9 @@ def test_sim_ir_check_uses_the_full_contract(tmp_path: Path) -> None:
 
     genesim, _ir, sidecar = _contract_genesim(tmp_path)
     sidecar.pop("moe_config")
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar)
     with pytest.raises(StepFailed, match="moe_config"):
-        verify_sim_ir_matches_sidecar(genesim, genesim / "conf" / "sim.yaml")
+        verify_sim_ir_matches_sidecar(genesim, config)
 
 
 def test_trace_provenance_uses_the_full_contract(tmp_path: Path) -> None:
@@ -1730,7 +1774,7 @@ def test_trace_provenance_uses_the_full_contract(tmp_path: Path) -> None:
 
     genesim, _ir, sidecar = _contract_genesim(tmp_path)
     sidecar.pop("moe_config")
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar)
     traces = genesim / "pim_traces"
     traces.mkdir()
     for op_id, op_type in ((1, "GEMM"), (2, "GEMM"), (3, "SILU"),
@@ -1741,7 +1785,7 @@ def test_trace_provenance_uses_the_full_contract(tmp_path: Path) -> None:
             + struct.pack("<I", len(body))
         (traces / f"op_{op_id}_{op_type}.pim_trace").write_bytes(header + body)
     with pytest.raises(StepFailed, match="moe_config"):
-        verify_trace_provenance(genesim, genesim / "conf" / "sim.yaml")
+        verify_trace_provenance(genesim, config)
 
 
 # ── round12 问题1：严格性上下文必须贯穿编译器复核入口 ────────────────
@@ -1750,12 +1794,7 @@ def test_trace_provenance_uses_the_full_contract(tmp_path: Path) -> None:
 def _strict_contract_genesim(tmp_path: Path, *, require: bool = True):
     """契约夹具 + 显式严格/非严格仿真配置。"""
     genesim, ir, sidecar = _contract_genesim(tmp_path)
-    config = genesim / "conf" / "sim.yaml"
-    flag = "true" if require else "false"
-    config.write_text(
-        'model:\n  ir_path: "models/sim.ir"\n'
-        'scheduler:\n  compiler_placement_file: "models/sc.json"\n'
-        f'  require_compiler_pimir: {flag}\n')
+    config = _contract_verify_config(tmp_path, ir, sidecar, require=require)
     _write_pimir_traces(genesim)
     return genesim, ir, sidecar, config
 
@@ -1780,7 +1819,7 @@ def test_strict_config_requires_the_capacity_contract(
     genesim, _ir, sidecar, config = _strict_contract_genesim(tmp_path)
     sidecar.pop("requires_pimir")
     sidecar.pop("hw_budget")
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="hw_budget"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -1795,7 +1834,7 @@ def test_strict_config_rejects_a_sidecar_with_a_wrong_capacity(
     genesim, _ir, sidecar, config = _strict_contract_genesim(tmp_path)
     sidecar.pop("requires_pimir")
     sidecar["hw_budget"]["mram_bytes_per_dpu"] = capacity
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="mram_bytes_per_dpu|容量|不一致"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -1809,7 +1848,7 @@ def test_non_strict_config_keeps_the_legacy_compatibility_branch(
         tmp_path, require=False)
     sidecar.pop("requires_pimir")
     sidecar.pop("hw_budget")
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=False)
     verify_sidecar_freshness(genesim, config)
 
 
@@ -2053,12 +2092,7 @@ def test_post_refine_entries_require_absorbed_closure(
     (genesim / "models").mkdir(parents=True)
     (genesim / "conf").mkdir()
     ir, sidecar = _manifest_only_case(tmp_path)
-    (genesim / "models" / "sim.ir").write_text(json.dumps(ir))
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
-    config = genesim / "conf" / "sim.yaml"
-    config.write_text(
-        'model:\n  ir_path: "models/sim.ir"\n'
-        'scheduler:\n  compiler_placement_file: "models/sc.json"\n')
+    config = _contract_verify_config(tmp_path, ir, sidecar)
     _write_pimir_traces(genesim)
     call = {
         "freshness": lambda: verify_sidecar_freshness(genesim, config),
@@ -2096,12 +2130,7 @@ def test_post_refine_entries_reject_exemption_placement_contradictions(
     (genesim / "models").mkdir(parents=True)
     (genesim / "conf").mkdir()
     ir, sidecar = _exemption_contradiction_case(tmp_path)
-    (genesim / "models" / "sim.ir").write_text(json.dumps(ir))
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
-    config = genesim / "conf" / "sim.yaml"
-    config.write_text(
-        'model:\n  ir_path: "models/sim.ir"\n'
-        'scheduler:\n  compiler_placement_file: "models/sc.json"\n')
+    config = _contract_verify_config(tmp_path, ir, sidecar)
     _write_pimir_traces(genesim)
     call = {
         "freshness": lambda: verify_sidecar_freshness(genesim, config),
@@ -2491,39 +2520,31 @@ def test_export_step_uses_the_full_contract(tmp_path, monkeypatch) -> None:
 
 
 def _write_sim_config(
-    path: Path, *, ir: bool = True, sidecar: bool = True,
-    require: bool = True, ir_path: str = "models/sim.ir",
-    sidecar_path: str = "models/sc.json",
+    path: Path, *, bundle: bool = True, bundle_dir: Path | None = None,
+    require: bool = True,
 ) -> None:
-    """按需省略配置键，覆盖「缺键但配置仍显式严格」的绕过组合。"""
-    text = f'model:\n  ir_path: "{ir_path}"\n' if ir else ""
-    text += "scheduler:\n"
-    if sidecar:
-        text += f'  compiler_placement_file: "{sidecar_path}"\n'
-    text += f"  require_compiler_pimir: {'true' if require else 'false'}\n"
+    """按需省略束键或指向坏目录，覆盖「缺配置输入但显式严格」的绕过组合。"""
+    text = 'model:\n  ir_path: ""\nscheduler:\n'
+    if bundle:
+        text += f'  product_bundle: "{bundle_dir}"\n'
+    text += f'  require_compiler_pimir: {str(require).lower()}\n'
     path.write_text(text)
 
 
 @pytest.mark.parametrize("entry", ["freshness", "sim_ir", "trace"])
-@pytest.mark.parametrize("case", [
-    "no_sidecar_key", "no_ir_key", "missing_sidecar_file", "missing_ir_file"])
+@pytest.mark.parametrize("case", ["no_bundle_key", "broken_bundle_dir"])
 def test_strict_entry_requires_config_and_artifacts(
         tmp_path: Path, entry: str, case: str) -> None:
     """严格模式下删配置键或删产物文件，三个复核入口都必须失败。"""
     from scripts.run_full_pipeline import StepFailed
 
     genesim, _ir, _sidecar, config = _strict_contract_genesim(tmp_path)
-    if case == "no_sidecar_key":
-        _write_sim_config(config, sidecar=False)
-    elif case == "no_ir_key":
-        _write_sim_config(config, ir=False)
-    elif case == "missing_sidecar_file":
-        _write_sim_config(config, sidecar_path="models/nope.json")
+    if case == "no_bundle_key":
+        _write_sim_config(config, bundle=False)
     else:
-        _write_sim_config(config, ir_path="models/nope.ir")
-    with pytest.raises(
-            StepFailed,
-            match="sidecar 配置键|IR 配置键|sidecar 不存在|仿真 IR 不存在"):
+        _write_sim_config(
+            config, bundle_dir=tmp_path / "not_a_bundle")
+    with pytest.raises(StepFailed, match="产物束配置键|产物束没有清单"):
         _run_post_refine_entry(entry, genesim, config)
 
 
@@ -2539,17 +2560,6 @@ def test_strict_entry_rejects_a_missing_config_file(
         _run_post_refine_entry(entry, genesim, config)
 
 
-@pytest.mark.parametrize("entry", ["freshness", "sim_ir", "trace"])
-def test_sidecar_self_report_requires_the_ir_key(
-        tmp_path: Path, entry: str) -> None:
-    """配置非严格但 sidecar 自报严格时，缺 IR 键同样不能放行。"""
-    from scripts.run_full_pipeline import StepFailed
-
-    genesim, _ir, _sidecar, config = _strict_contract_genesim(
-        tmp_path, require=False)
-    _write_sim_config(config, ir=False, require=False)
-    with pytest.raises(StepFailed, match="IR 配置键"):
-        _run_post_refine_entry(entry, genesim, config)
 
 
 def test_non_strict_entry_keeps_the_no_sidecar_legacy_path(
@@ -2561,9 +2571,7 @@ def test_non_strict_entry_keeps_the_no_sidecar_legacy_path(
 
     genesim, _ir, sidecar, config = _strict_contract_genesim(
         tmp_path, require=False)
-    sidecar.pop("requires_pimir")
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
-    _write_sim_config(config, sidecar=False, require=False)
+    _write_sim_config(config, bundle=False, require=False)
     verify_sidecar_freshness(genesim, config)
     verify_sim_ir_matches_sidecar(genesim, config)
     verify_trace_provenance(genesim, config)
@@ -2653,7 +2661,10 @@ def _absorbed_genesim(tmp_path: Path):
         _write_trace(
             traces, op_id, op_type, "pimir",
             pimir_sha256=entry["pimir_sha256"], num_instructions=2)
-    return genesim, genesim / "conf" / "sim.yaml"
+    config = _contract_verify_config(tmp_path, ir, sidecar)
+    text = config.read_text() + f'output:\n  pim_traces_dir: "{traces}"\n'
+    config.write_text(text)
+    return genesim, config
 
 
 def test_trace_entry_accepts_a_proven_empty_absorbed_trace(
@@ -2704,6 +2715,12 @@ def test_trace_entry_rejects_an_absorbed_id_outside_the_sidecar(
         num_instructions=2)
     _write_trace(
         genesim / "pim_traces", 3, "SILU", "absorbed", num_instructions=0)
+    # 变异后的 sidecar 重建束配置，复核读到的才是本次产物。
+    ir = json.loads((genesim / "models" / "sim.ir").read_text())
+    config = _contract_verify_config(tmp_path, ir, sidecar)
+    text = config.read_text() + (
+        f'output:\n  pim_traces_dir: "{genesim / "pim_traces"}"\n')
+    config.write_text(text)
     with pytest.raises(StepFailed, match="没有吸收编号|没有 pimir 来源"):
         verify_trace_provenance(genesim, config)
 
@@ -2741,6 +2758,7 @@ def test_strict_entry_requires_a_valid_pimir_artifact(
 
     genesim, _ir, sidecar, config = _strict_contract_genesim(tmp_path)
     _break_pimir_artifact(genesim, sidecar, case)
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(
             StepFailed, match="pimir_path|pimir_sha256|读不到|哈希"):
         _run_post_refine_entry(entry, genesim, config)
@@ -2755,6 +2773,7 @@ def test_sidecar_self_report_requires_a_valid_pimir_artifact(
     genesim, _ir, sidecar, config = _strict_contract_genesim(
         tmp_path, require=False)
     _break_pimir_artifact(genesim, sidecar, "missing_file")
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=False)
     with pytest.raises(StepFailed, match="读不到|pimir_path"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -3109,7 +3128,7 @@ def test_strict_entries_require_a_complete_bpath_unit(
             if case == "missing" else ("local_output_shapes",))
     for key in keys:
         unit.pop(key)
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="编译单位|trace_tokens"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -3126,7 +3145,7 @@ def test_strict_entries_reject_units_that_drop_symbolic_dims(
     (genesim / "models" / "sim.ir").write_text(json.dumps(ir))
     sidecar["operators"]["3"]["local_input_shapes"] = [[1, 16]]
     sidecar["operators"]["3"]["local_output_shapes"] = [[1, 16]]
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="符号维|编译单位"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -3155,7 +3174,7 @@ def test_bpath_entry_with_a_fake_shard_is_rejected(
                        "local_out_features": 16}]
     for key in ("trace_tokens", "local_input_shapes", "local_output_shapes"):
         unit.pop(key)
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="非 GEMM 却带分片|编译单位"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -3168,7 +3187,7 @@ def test_device_gemm_without_shards_is_rejected(
 
     genesim, _ir, sidecar, config = _strict_contract_genesim(tmp_path)
     sidecar["operators"]["2"].pop("shards")
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="GEMM 却没有分片"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -3196,7 +3215,7 @@ def test_unit_tokens_must_match_the_pimir(
 
     genesim, _ir, sidecar, config = _strict_contract_genesim(tmp_path)
     sidecar["operators"]["3"]["trace_tokens"] = 128
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="traceTokens|编译单位"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -3210,7 +3229,7 @@ def test_unit_feature_width_must_match_the_pimir(
     genesim, _ir, sidecar, config = _strict_contract_genesim(tmp_path)
     sidecar["operators"]["3"]["local_input_shapes"] = [["Tq", 32]]
     sidecar["operators"]["3"]["local_output_shapes"] = [["Tq", 32]]
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="末维|编译单位"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -3236,7 +3255,7 @@ def test_unit_must_match_the_pimir_actually_referenced(
     sidecar["operators"]["3"]["pimir_path"] = str(old)
     sidecar["operators"]["3"]["pimir_sha256"] = hashlib.sha256(
         old.read_bytes()).hexdigest()
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="traceTokens|编译单位"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -3261,53 +3280,13 @@ def test_pimir_without_trace_tokens_is_rejected(
     sidecar["operators"]["3"]["pimir_path"] = str(old)
     sidecar["operators"]["3"]["pimir_sha256"] = hashlib.sha256(
         old.read_bytes()).hexdigest()
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="traceTokens|编译单位"):
         _run_post_refine_entry(entry, genesim, config)
 
 
 # ── round17 问题4：独立仿真入口的共享产物必须与编译默认一致 ─────────
 
-
-def test_checked_in_qwen3_standalone_products_match_the_compiler_default(
-) -> None:
-    """`conf/sim_qwen3_moe_pimir.yaml` 引用的共享产物必须可直接独立运行。
-
-    模板同时服务主链 E 阶段与 `./run.sh --config` 独立入口。共享 models/
-    若停在其他执行语义或旧单位契约上，独立入口会在启动预检阶段失败；产物
-    又不在模板注释给出的单步命令覆盖范围内，用户无从恢复。
-    """
-    import yaml
-
-    from genesim_bridge.paths import genesim_root
-    from runtime.exec_plan_gen import EXACT_DISPATCH
-    from scripts.run_full_pipeline import audit_sidecar_coverage
-
-    genesim = genesim_root(required=False)
-    if genesim is None:
-        pytest.skip("未配置 GeneSim 根目录")
-    template = genesim / "conf" / "sim_qwen3_moe_pimir.yaml"
-    if not template.is_file():
-        pytest.skip("独立仿真模板不存在")
-    loaded = yaml.safe_load(template.read_text()) or {}
-    ir_path = genesim / str((loaded.get("model") or {}).get("ir_path", ""))
-    sidecar_path = genesim / str(
-        (loaded.get("scheduler") or {}).get("compiler_placement_file", ""))
-    if not ir_path.is_file() or not sidecar_path.is_file():
-        pytest.skip("共享 models 产物未生成")
-    ir = json.loads(ir_path.read_text())
-    sidecar = json.loads(sidecar_path.read_text())
-    assert sidecar.get("moe_config", {}).get("execution") == ir.get(
-        "moe_execution"), "IR 与 sidecar 的执行语义不一致"
-    assert ir.get("moe_execution") == EXACT_DISPATCH, (
-        "共享产物的执行语义与编译器默认不一致；请重跑主链刷新 models/")
-    assert sidecar.get("ir_fingerprint") == ir.get("model_fingerprint"), (
-        "共享 IR 与 sidecar 不是同一次导出；请重跑主链")
-    # 走一遍严格契约（容量、单位、豁免、专家身份与吸收结构）。
-    audit_sidecar_coverage(ir, sidecar, strict_pimir=True)
-
-
-# ── round19 问题1/2/3：A 路 GEMM 的 pimir 语义、host 证据与条目字段 ─────
 
 
 def _point_gemms_at(sidecar: dict, pimir: Path) -> None:
@@ -3402,7 +3381,7 @@ def test_strict_entries_reject_a_host_gemm_claim(
     unit.pop("shards")
     unit.pop("kernel_tile_n")
     unit.pop("semantic_role")
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="host|设备 GEMM 却没有分片"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -3530,7 +3509,7 @@ def test_strict_entries_reject_an_invalid_apath_pimir(
         for op_entry in sidecar["operators"].values():
             if op_entry.get("op_type") == "GEMM":
                 op_entry.pop("kernel_tile_n")
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="A 路|分块 GEMM|kernel_tile_n"):
         _run_post_refine_entry(entry, genesim, config)
 
@@ -3817,7 +3796,7 @@ def test_strict_entries_reject_a_bpath_semantic_swap(
     sidecar["operators"]["3"]["pimir_path"] = str(pimir)
     sidecar["operators"]["3"]["pimir_sha256"] = hashlib.sha256(
         pimir.read_bytes()).hexdigest()
-    (genesim / "models" / "sc.json").write_text(json.dumps(sidecar))
+    config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="顶层原语|语义|pimir"):
         _run_post_refine_entry(entry, genesim, config)
 
