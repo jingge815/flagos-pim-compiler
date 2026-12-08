@@ -102,6 +102,22 @@ def _bundle_of_models(models: Path, root: Path) -> Path:
 _bundle_of_models.seq = 0
 
 
+def test_simulation_config_binds_whole_graph_keys(tmp_path: Path) -> None:
+    """--whole-graph 双跑的整图侧配置带 model.whole_graph_* 两键。"""
+    genesim = genesim_root()
+    source = genesim / "conf" / _CONFIG
+    prefill = tmp_path / "whole_prefill.mlir"
+    prefill.write_text("// pim.whole-graph version 1\n")
+    decode = tmp_path / "whole_decode.mlir"
+    decode.write_text("// pim.whole-graph version 1\n")
+    out = prepare_simulation_config(
+        source, tmp_path / "conf", whole_graph=(prefill, decode))
+    import yaml
+    loaded = yaml.safe_load(out.read_text())
+    assert loaded["model"]["whole_graph_prefill"] == str(prefill.resolve())
+    assert loaded["model"]["whole_graph_decode"] == str(decode.resolve())
+
+
 def _write_fake_sim_setup(tmp_path: Path, *, with_pimir: bool) -> tuple[Path, Path]:
     """搭一个最小的「仿真 IR + sidecar + 配置」三件套，返回 (假 genesim 根, 配置路径)。"""
     genesim = tmp_path / "genesim"
@@ -249,6 +265,20 @@ def test_trace_provenance_accepts_expanded_shards_as_parent_coverage(
     genesim, config = _trace_provenance_setup(tmp_path)
     _write_trace(genesim / "pim_traces", 100, "GEMM", "pimir", parent=1)
     _write_trace(genesim / "pim_traces", 101, "ROPE", "pimir", parent=2)
+    verify_trace_provenance(genesim, config)
+
+
+def test_trace_provenance_accepts_whole_graph_traces(tmp_path: Path) -> None:
+    """整图模式的 trace 来源是 whole_graph：模板来自整图文件，同样算覆盖。
+
+    整图 trace 的身份链是「整图文件内容哈希」而不是 sidecar 的逐算子
+    pimir_sha256，逐条签名核对不适用，但算子要在源 IR 里、类型要一致。
+    """
+    from scripts.run_full_pipeline import verify_trace_provenance
+
+    genesim, config = _trace_provenance_setup(tmp_path)
+    _write_trace(genesim / "pim_traces", 1, "GEMM", "whole_graph")
+    _write_trace(genesim / "pim_traces", 2, "ROPE", "whole_graph")
     verify_trace_provenance(genesim, config)
 
 
@@ -786,8 +816,10 @@ def test_skip_simulation_runs_the_coverage_audit(tmp_path, monkeypatch) -> None:
         decode_steps=1, num_stages=2, num_dpus=4,
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
+        whole_graph=False, legacy=True,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
         batch_size=1, act_pool_slots=None, num_parallel_slots=None,
+        arrival_interval_ns=None,
     )
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
     monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)
@@ -1369,7 +1401,7 @@ def _fake_sim_run(genesim: Path, config_path: Path):
     }))
 
 
-def _fake_trace_gen(genesim, config, out_path):
+def _fake_trace_gen(genesim, config, out_path, *, interval_ns=None):
     """替身：不跑 trace_generator 子进程，直接落一份占位 trace。
 
     E 阶段配置改绑后每次运行都会生成包络内的合成 trace（S-P0-1），单测里
@@ -2162,8 +2194,10 @@ def _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch):
         decode_steps=1, num_stages=2, num_dpus=4,
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
+        whole_graph=False, legacy=True,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
         batch_size=1, act_pool_slots=None, num_parallel_slots=None,
+        arrival_interval_ns=None,
     )
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
     monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)
@@ -2221,6 +2255,8 @@ def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar, **arg_overrides):
         decode_steps=1, num_stages=2, num_dpus=4,
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
+        # 本组用例钉旧链束语义（a2 精化、entry_ir/extensions 成员）。
+        whole_graph=False, legacy=True, arrival_interval_ns=None,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
         batch_size=1, act_pool_slots=None, num_parallel_slots=None,
     )
@@ -2237,7 +2273,7 @@ def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar, **arg_overrides):
     monkeypatch.setattr(pipeline, "_resolve_moe_execution", lambda *a: "")
 
     def fake_model_ir(genesim_root, model_dir, run_dir, model_type, arch,
-                      moe_execution, out_dir=None):
+                      moe_execution, out_dir=None, **kwargs):
         # 与真实现同契约：图骨架写进 out_dir（束临时目录）并返回其中的路径。
         out = Path(out_dir) / "m.ir"
         out.write_text(json.dumps(ir))
@@ -2248,7 +2284,7 @@ def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar, **arg_overrides):
     def fake_bcd(num_stages, num_dpus, run_dir, model_dir, arch,
                  plan_path=None, moe_execution=None, ir_path=None,
                  out_dir=None, num_request_slots=None, batch_size=1,
-                 act_pool_slots=None, num_parallel_slots=None):
+                 act_pool_slots=None, num_parallel_slots=None, **kwargs):
         # 与真实现同契约：放置产物与放置后 IR 写进 out_dir，返回放置产物路径。
         out = Path(out_dir) / "m_placement.json"
         out.write_text(json.dumps(sidecar))
@@ -2258,7 +2294,7 @@ def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar, **arg_overrides):
     monkeypatch.setattr(pipeline, "step_bcd_export", fake_bcd)
 
     def fake_refine(genesim_root, ir_path, run_dir, artifact,
-                    placement=None, out_dir=None):
+                    placement=None, out_dir=None, **kwargs):
         # 精化产物（入口 IR 与成本扩展）同样写进 out_dir。
         ir_level = pipeline._refine_ir_level()
         (Path(out_dir) / "m_pimir.ir").write_text(json.dumps(ir))
@@ -3843,3 +3879,327 @@ def test_genesim_pimir_facts_agree_on_each_calibrated_product() -> None:
         for key in _SEMANTIC_FACT_KEYS:
             assert ours[key] == theirs[key], (op_type, key)
         assert bpath_pimir_semantic_problems(op_type, theirs, "op") == []
+
+
+def _whole_graph_main(tmp_path, monkeypatch, *, whole_graph=False,
+                      legacy=False, ab_compare=True) -> tuple[int, dict]:
+    """把主链按给定模式开关跑通（全步骤替身），返回 (退出码, 调用记录)。
+
+    缺省（whole_graph=False、legacy=False）就是翻转后的缺省行为：整图单链。
+    主链现在产束：步骤替身把产物直接写进束临时目录（run_name 固定，目录
+    可预知），整图三件按相对名登记进 sidecar，与真实导出同一形态。
+    """
+    from types import SimpleNamespace
+
+    import scripts.run_full_pipeline as pipeline
+
+    genesim = tmp_path / "genesim"
+    models = genesim / "models"
+    models.mkdir(parents=True)
+    (genesim / "conf").mkdir()
+    (genesim / "conf" / "sim.yaml").write_text("model: {}\n")
+    products = tmp_path / "products"
+    monkeypatch.setenv("PRODUCT_BUNDLE_ROOT", str(products))
+    monkeypatch.setattr(pipeline, "_collect_pimir_members", lambda *a, **k: None)
+    bundle_tmp = products / ".tmp-wgmain"
+
+    def fill_bundle_tmp() -> Path:
+        """把全部束成员写进临时目录（幂等），供 main 的登记与改名消费。"""
+        bundle_tmp.mkdir(parents=True, exist_ok=True)
+        (bundle_tmp / "m_tp1_pp1_placement.json").write_text(json.dumps({
+            "operators": {},
+            "whole_graph": {
+                "prefill_path": "m_prefill.mlir",
+                "decode_path": "m_decode.mlir",
+                "report_path": "m_report.json",
+            }}))
+        empty_ir = json.dumps({
+            "operators": [], "dependencies": [], "subgraphs": []})
+        (bundle_tmp / "m.ir").write_text(empty_ir)
+        (bundle_tmp / "m_tp1_pp1_placed.ir").write_text(empty_ir)
+        (bundle_tmp / "m_pimir.ir").write_text(empty_ir)
+        (bundle_tmp / f"m_{pipeline._refine_ir_level()}_extensions.json"
+         ).write_text("{}")
+        for name in ("m_prefill.mlir", "m_decode.mlir", "m_report.json"):
+            (bundle_tmp / name).write_text("// pim.whole-graph version 1\n")
+        return bundle_tmp
+
+    calls: dict = {"steps": [], "runs": []}
+
+    args = SimpleNamespace(
+        backend="genesim", run_name="wgmain", token_check="warn",
+        decode_steps=1, num_stages=1, num_dpus=4,
+        model_dir=str(tmp_path / "model"),
+        max_requests=1, skip_simulation=False, ab_compare=ab_compare,
+        whole_graph=whole_graph, legacy=legacy,
+        log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        batch_size=1, act_pool_slots=None, num_parallel_slots=None,
+        arrival_interval_ns=None,
+    )
+    monkeypatch.setattr(pipeline, "parse_args", lambda: args)
+    monkeypatch.setattr(pipeline, "genesim_root", lambda: genesim)
+    monkeypatch.setattr(
+        pipeline, "llama2_7b_model_dir", lambda: tmp_path / "model")
+    monkeypatch.setattr(
+        pipeline, "architecture_of",
+        lambda path: ("llama", SimpleNamespace(
+            artifact="m", required_roles=frozenset(), sim_config="sim.yaml")))
+    monkeypatch.setattr(pipeline, "_resolve_moe_execution", lambda *a: "")
+    monkeypatch.setattr(pipeline, "step_a_model_ir", lambda *a, **k: (
+        calls["steps"].append("a"), fill_bundle_tmp() / "m.ir")[1])
+    monkeypatch.setattr(pipeline, "step_bcd_export", lambda *a, **k: (
+        calls["steps"].append("bcd"),
+        fill_bundle_tmp() / "m_tp1_pp1_placement.json")[1])
+    monkeypatch.setattr(pipeline, "step_a2_refine_pimir_ir", lambda *a, **k: (
+        calls["steps"].append("a2"), fill_bundle_tmp() / "m_pimir.ir")[1])
+
+    def fake_sim(*a, **k):
+        label = k.get("label") or a[3] if len(a) > 3 else k.get("label")
+        calls["steps"].append(f"e:{label}")
+        return {"total_time_s": 1.0, "throughput_tokens_per_s": 1.0}
+
+    monkeypatch.setattr(pipeline, "step_e_simulate", fake_sim)
+    monkeypatch.setattr(pipeline, "_run", lambda cmd, **k: (
+        calls["runs"].append(str(cmd)), None)[1])
+    return pipeline.main(), calls
+
+
+def _self_skeleton_model_dir(tmp_path: Path) -> Path:
+    """造一个 1 层微型 llama 模型目录（只有 config.json，不加载权重）。"""
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({
+        "model_type": "llama", "num_hidden_layers": 1,
+        "num_attention_heads": 4, "num_key_value_heads": 4,
+        "head_dim": 16, "hidden_size": 64, "intermediate_size": 128,
+        "vocab_size": 128, "torch_dtype": "float16",
+    }))
+    return model_dir
+
+
+def _hand_skeleton_ir(model_dir: Path) -> dict:
+    """手造一份能过 step_a 校验的最小骨架（等价于 model_parser 的产物面）。"""
+    from scripts.run_full_pipeline import fingerprint_ir as _fp
+
+    roles = [("q_proj", 64, 64), ("k_proj", 64, 64), ("v_proj", 64, 64),
+             ("o_proj", 64, 64), ("gate_proj", 64, 128), ("up_proj", 64, 128),
+             ("down_proj", 128, 64)]
+    operators = [{"op_id": i, "op_type": "GEMM", "semantic_role": role,
+                  "input_shapes": [["Tq", fin]], "output_shapes": [["Tq", fout]]}
+                 for i, (role, fin, fout) in enumerate(roles)]
+    operators.append({
+        "op_id": len(operators), "op_type": "GEMM", "semantic_role": "lm_head",
+        "input_shapes": [["Tq", 64]], "output_shapes": [["Tq", 128]]})
+    num_parameters = 32000 * 64 + 1 * (4 * 64 * 64 + 2 * 64 * 128
+                                       + 64 * 128 + 2 * 64) + 128 * 64
+    ir = {
+        "model_id": "llama:hand", "model_type": "llama", "num_layers": 1,
+        "num_heads": 4, "num_kv_heads": 4, "head_dim": 16, "hidden_size": 64,
+        "vocab_size": 128, "operators": operators, "dependencies": [],
+        "subgraphs": [[op["op_id"] for op in operators]],
+        "parameter_bytes": num_parameters * 2, "num_parameters": num_parameters,
+        "hf_repo_url": "", "execution_dtype": "float16",
+        "tie_word_embeddings": False, "model_fingerprint": "",
+        "moe_num_experts": 0, "moe_top_k": 0,
+        "moe_intermediate_size": 0, "moe_execution": "",
+    }
+    ir["model_fingerprint"] = _fp(ir)
+    return ir
+
+
+def test_step_a_whole_graph_uses_self_skeleton(
+    tmp_path, monkeypatch,
+) -> None:
+    """U2：整图模式 step_a 自产骨架，不再 subprocess 调 genesim model_parser。"""
+    from types import SimpleNamespace
+
+    import scripts.run_full_pipeline as pipeline
+
+    model_dir = _self_skeleton_model_dir(tmp_path)
+    genesim = tmp_path / "genesim"
+    (genesim / "models").mkdir(parents=True)
+    artifacts = tmp_path / "artifacts"
+    calls: dict = {"runs": [], "emit": []}
+
+    def fake_run(cmd, **kwargs):
+        calls["runs"].append(str(cmd))
+
+    def fake_emit(*args, **kwargs):
+        calls["emit"].append((args, kwargs))
+        ir_path = kwargs.get("out_ir") or args[2]
+        ir_path.parent.mkdir(parents=True, exist_ok=True)
+        ir_path.write_text(json.dumps(_hand_skeleton_ir(model_dir)))
+        return ir_path
+
+    monkeypatch.setattr(pipeline, "_run", fake_run)
+    monkeypatch.setattr(pipeline, "_emit_self_skeleton", fake_emit)
+    arch = SimpleNamespace(artifact="m", required_roles=frozenset({
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj", "lm_head"}))
+
+    ir_path = pipeline.step_a_model_ir(
+        genesim, model_dir, tmp_path, "llama", arch,
+        out_dir=artifacts, whole_graph=True,
+        num_request_slots=1, batch_size=1, num_stages=1, num_dpus=4)
+
+    # 不调 genesim 脚本；骨架落在 artifacts 目录供 bcd 消费。
+    assert calls["runs"] == [], calls["runs"]
+    assert len(calls["emit"]) == 1
+    assert ir_path == artifacts / "m.ir"
+    assert ir_path.is_file()
+    assert calls["emit"][0][1]["num_dpus"] == 4
+
+
+def test_step_a_legacy_mode_still_calls_model_parser(
+    tmp_path, monkeypatch,
+) -> None:
+    """旧链模式保持原样：仍是 genesim model_parser 产骨架。"""
+    from types import SimpleNamespace
+
+    import scripts.run_full_pipeline as pipeline
+
+    model_dir = _self_skeleton_model_dir(tmp_path)
+    genesim = tmp_path / "genesim"
+    (genesim / "models").mkdir(parents=True)
+    artifacts = tmp_path / "artifacts"
+    calls: dict = {"runs": [], "emit": []}
+
+    def fake_run(cmd, **kwargs):
+        calls["runs"].append(str(cmd))
+        if "model_parser.py" in str(cmd):
+            out = Path(cmd[cmd.index("--output") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(_hand_skeleton_ir(model_dir)))
+
+    monkeypatch.setattr(pipeline, "_run", fake_run)
+    monkeypatch.setattr(
+        pipeline, "_emit_self_skeleton",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError(
+            "旧链模式不应调自产骨架")))
+    arch = SimpleNamespace(artifact="m", required_roles=frozenset({
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj", "lm_head"}))
+
+    pipeline.step_a_model_ir(
+        genesim, model_dir, tmp_path, "llama", arch,
+        out_dir=artifacts, whole_graph=False)
+
+    assert any("model_parser.py" in run for run in calls["runs"])
+    assert (artifacts / "m.ir").is_file()
+
+
+def test_whole_graph_mode_is_single_chain(tmp_path, monkeypatch) -> None:
+    """缺省即单链：不传模式开关也走整图腿，跳过 a2 与旧链仿真并对账。"""
+    code, calls = _whole_graph_main(tmp_path, monkeypatch)
+    assert code == 0
+    assert "a2" not in calls["steps"], calls["steps"]
+    sim_labels = [s for s in calls["steps"] if s.startswith("e:")]
+    assert sim_labels == ["e:whole"], calls["steps"]
+    assert any("compare_whole_graph" in run for run in calls["runs"])
+
+
+def test_whole_graph_flag_is_a_harmless_alias(tmp_path, monkeypatch) -> None:
+    """--whole-graph 保留为无害别名：显式传等价缺省，同样单链。"""
+    code, calls = _whole_graph_main(tmp_path, monkeypatch, whole_graph=True)
+    assert code == 0
+    assert "a2" not in calls["steps"], calls["steps"]
+    assert [s for s in calls["steps"] if s.startswith("e:")] == ["e:whole"]
+
+
+def test_legacy_flag_runs_the_old_chain(tmp_path, monkeypatch) -> None:
+    """--legacy 开旧链：a2 精化 + pimir 仿真腿，不起整图对账。"""
+    code, calls = _whole_graph_main(
+        tmp_path, monkeypatch, legacy=True, ab_compare=False)
+    assert code == 0
+    assert "a2" in calls["steps"], calls["steps"]
+    assert [s for s in calls["steps"] if s.startswith("e:")] == ["e:pimir"]
+    assert not any("compare_whole_graph" in run for run in calls["runs"])
+
+
+def test_whole_graph_and_legacy_are_mutually_exclusive(
+        tmp_path, monkeypatch) -> None:
+    """--whole-graph 与 --legacy 同传直接报参数错。"""
+    import sys as _sys
+
+    import scripts.run_full_pipeline as pipeline
+
+    monkeypatch.setattr(
+        _sys, "argv", ["run_full_pipeline.py", "--whole-graph", "--legacy"])
+    with pytest.raises(SystemExit):
+        pipeline.parse_args()
+
+
+@pytest.fixture(scope="module")
+def _compile_once_model_dir(tmp_path_factory) -> Path:
+    """1 层微型 llama（带权重）：L6 编译计数用例要真跑一次编译。"""
+    import torch
+
+    torch.manual_seed(0)
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    model = LlamaForCausalLM(LlamaConfig(
+        vocab_size=32000, hidden_size=64, intermediate_size=128,
+        num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4,
+        max_position_embeddings=64, bos_token_id=1, eos_token_id=2,
+        pad_token_id=0,
+    )).eval().half()
+    model_dir = tmp_path_factory.mktemp("compile_once") / "model"
+    model.save_pretrained(model_dir)
+    return model_dir
+
+
+def test_whole_graph_compiles_once_and_reuses_the_build(
+        _compile_once_model_dir, tmp_path, monkeypatch) -> None:
+    """L6：整图单链只编译一次——bcd 进程内复用 [A] 的编译产物导出。"""
+    import runtime.compile as rt
+    import scripts.export_pp_placement as epp
+    import scripts.run_full_pipeline as pipeline
+    from backend.architectures import ARCHITECTURES
+
+    calls = {"compile": 0, "runs": []}
+    real_compile = rt.compile_llama2
+
+    def counting_compile(*args, **kwargs):
+        calls["compile"] += 1
+        return real_compile(*args, **kwargs)
+
+    monkeypatch.setattr(rt, "compile_llama2", counting_compile)
+
+    arch = ARCHITECTURES["llama"]
+    build: dict = {}
+    genesim = tmp_path / "genesim"
+    genesim.mkdir()
+    artifacts = tmp_path / "artifacts"
+    ir_path = pipeline.step_a_model_ir(
+        genesim, _compile_once_model_dir, tmp_path, "llama", arch, "",
+        out_dir=artifacts, whole_graph=True, build=build,
+        num_request_slots=1, batch_size=1, num_stages=1, num_dpus=4)
+    assert calls["compile"] == 1
+    assert ir_path.is_file()
+    assert {"compiled", "strategy", "hw", "hardware"} <= set(build)
+
+    seen: dict = {}
+
+    def fake_export_compiled(*args, **kwargs):
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        sidecar = Path(kwargs["out_dir"]) / "llama2_7b_tp4_pp1_placement.json"
+        sidecar.write_text(json.dumps({"operators": {}}))
+
+    monkeypatch.setattr(epp, "export_compiled", fake_export_compiled)
+    monkeypatch.setattr(
+        pipeline, "_run", lambda cmd, **k: calls["runs"].append(str(cmd)))
+
+    # 空算子 sidecar 让 step_bcd_export 在盘后校验前 deterministic 失败，
+    # 证明导出确实走了进程内分支（子进程路径会先报「没找到 sidecar」）。
+    with pytest.raises(pipeline.StepFailed, match="没有任何放置结果"):
+        pipeline.step_bcd_export(
+            1, 4, tmp_path, _compile_once_model_dir, arch,
+            moe_execution="", ir_path=ir_path, out_dir=artifacts,
+            num_request_slots=1, batch_size=1,
+            whole_graph=True, build=build)
+
+    assert calls["compile"] == 1  # bcd 没有第二次编译
+    assert seen["args"][0] is build["compiled"]  # 同一份编译产物
+    assert seen["kwargs"]["emit_whole_graph"] is True
+    assert calls["runs"] == []  # 没有起 export_pp_placement 子进程

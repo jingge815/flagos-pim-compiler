@@ -35,7 +35,7 @@ sys.path.insert(0, str(COMPILER_ROOT))
 sys.path.insert(0, str(COMPILER_ROOT / "scripts"))
 
 from run_full_pipeline import (  # noqa: E402
-    StepFailed,
+    StepFailed, synthetic_trace_command,
     verify_sim_ir_matches_sidecar,
     verify_sidecar_freshness,
     verify_trace_provenance,
@@ -212,14 +212,11 @@ def generate_trace(spec: TraceSpec, cache_dir: Path) -> Path:
     out = cache_dir / spec.cache_name()
     if out.is_file() and out.stat().st_size > 0:
         return out
-    cmd = [sys.executable, "scripts/trace_generator.py", "--synthetic",
-           "--num_requests", str(spec.num_requests), "--seed", str(spec.seed),
-           "--avg_input_len", str(spec.avg_input_len),
-           "--avg_output_len", str(spec.avg_output_len),
-           "--input_dist", spec.dist, "--output_dist", spec.dist,
-           "--synthetic_arrival_interval_ns", str(spec.interval_ns),
-           "--decode_ratio", str(spec.decode_ratio),
-           "--output", str(out), "--log_level", "WARNING"]
+    cmd = synthetic_trace_command(
+        spec.num_requests, out, seed=spec.seed,
+        avg_input_len=spec.avg_input_len, avg_output_len=spec.avg_output_len,
+        dist=spec.dist, interval_ns=spec.interval_ns,
+        decode_ratio=spec.decode_ratio)
     if spec.kind == "fixed":
         cmd = [sys.executable, "scripts/trace_generator.py", "--fixed",
                "--num_requests", str(spec.num_requests),
@@ -234,27 +231,26 @@ def generate_trace(spec: TraceSpec, cache_dir: Path) -> Path:
 
 def write_config(job: Job, trace_path: Path, run_dir: Path) -> Path:
     """从 conf/sim.yaml 模板拼本次档位配置，全部绝对路径、独立输出目录。"""
-    cfg = yaml.safe_load(BASE_CONF.read_text())
+    sim_yaml = yaml.safe_load(BASE_CONF.read_text())
     results_dir = run_dir / "results"
     traces_dir = run_dir / "pim_traces"
     results_dir.mkdir(parents=True, exist_ok=True)
     traces_dir.mkdir(parents=True, exist_ok=True)
     # 束模式：ir_path 显式空串压住默认表回填，入口 IR 由束回退取。
-    cfg["model"]["ir_path"] = ""
-    cfg["trace"]["path"] = str(trace_path)
-    cfg["trace"]["num_requests"] = job.trace.num_requests
-    sched = cfg["scheduler"]
+    sim_yaml["model"]["ir_path"] = ""
+    sim_yaml["trace"]["path"] = str(trace_path)
+    sim_yaml["trace"]["num_requests"] = job.trace.num_requests
+    sched = sim_yaml["scheduler"]
     sched.pop("compiler_placement_file", None)
     sched["product_bundle"] = str(job.bundle)
     sched["require_compiler_pimir"] = True
     sched["max_inflight_requests"] = job.inflight
-    cfg["output"]["results_dir"] = str(results_dir)
-    cfg["output"]["log_file"] = str(results_dir / "genesim.log")
-    cfg["output"]["pim_traces_dir"] = str(traces_dir)
+    sim_yaml["output"]["results_dir"] = str(results_dir)
+    sim_yaml["output"]["log_file"] = str(results_dir / "genesim.log")
+    sim_yaml["output"]["pim_traces_dir"] = str(traces_dir)
     out = run_dir / "conf.yaml"
-    out.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    out.write_text(yaml.safe_dump(sim_yaml, sort_keys=False))
     return out
-
 
 def parse_time_output(text: str) -> tuple[float, float]:
     """从 GNU time -v 报告里取墙钟（秒）与峰值 RSS（MB）。"""
@@ -314,7 +310,8 @@ def assert_summary(job: Job, run_dir: Path) -> dict:
 
 
 def _pipeline_prepare_cmd(spec: FixtureSpec) -> list[str]:
-    """按档拼主链备料命令：--skip-simulation 只产束，旋钮全带。"""
+    """按档拼主链备料命令：--legacy 旧链产束（entry_ir/extensions 是本档
+    仿真腿要消费的精化产物），--skip-simulation 只产束，旋钮全带。"""
     model_dir = (qwen3_30b_model_dir() if spec.model_dir_key == "qwen3_30b"
                  else llama2_7b_model_dir())
     return [sys.executable, "scripts/run_full_pipeline.py",
@@ -325,7 +322,7 @@ def _pipeline_prepare_cmd(spec: FixtureSpec) -> list[str]:
             "--batch-size", str(spec.batch_size),
             "--act-pool-slots", str(spec.act_pool_slots),
             "--num-parallel-slots", str(spec.num_parallel_slots),
-            "--no-pu-mapping", "--skip-simulation",
+            "--no-pu-mapping", "--skip-simulation", "--legacy",
             "--run-name", f"stress_prep_{spec.name}"]
 
 

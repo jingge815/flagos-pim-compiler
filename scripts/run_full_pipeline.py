@@ -33,11 +33,18 @@ sidecar 与仿真配置逐段核对。
     # Qwen3-MoE：模型目录决定架构、产物名与仿真配置
     python scripts/run_full_pipeline.py --model-dir <模型目录> --num-stages 2
 
+    # 缺省就是整图单链：[A] 自产骨架（进程内编译一次，bcd 复用同一次编译
+    # 产物导出整图三件）→ 整图仿真 → compare_whole_graph 六组对账。
+    # --whole-graph 是等价缺省的无害别名；上面的链路图 (A)(A2) 属旧链。
+    # 旧链（model_parser 骨架 + a2 精化 + results_pimir + 可选 A/B）用
+    # --legacy 显式启用，与 --whole-graph 互斥：
+    python scripts/run_full_pipeline.py --num-stages 4 --legacy
+
     # 只想快速验证接线、不跑完整仿真：
     python scripts/run_full_pipeline.py --num-stages 4 --skip-simulation
 
-    # A/B 对照：同一份 sidecar，关掉本地分片形状再跑一次
-    python scripts/run_full_pipeline.py --num-stages 4 --ab-compare
+    # A/B 对照：同一份 sidecar，关掉本地分片形状再跑一次（旧链专属）
+    python scripts/run_full_pipeline.py --num-stages 4 --legacy --ab-compare
 
 CEVA 后端（我方 GML/bin 走厂商 GC 与 CEVA 仿真）：
 
@@ -186,23 +193,98 @@ def _validate_moe_identity(
             "top-k 与专家宽度不进入权重字节总量，只靠参数量校验发现不了。")
 
 
+def _emit_self_skeleton(
+    model_dir: Path, arch: Architecture, out_ir: Path, *,
+    num_stages: int, num_dpus: int,
+    num_request_slots: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    act_pool_slots: Optional[int] = None,
+    num_parallel_slots: Optional[int] = None,
+    build: Optional[dict] = None,
+) -> Path:
+    """编译器仓自产骨架：进程内编译一次，从 FX 图发射 genesim schema 的 IR。
+
+    整图模式的 (A) 步骤用这条路径替代 genesim 的 model_parser，去掉对仿真器
+    仓前端的调用依赖；编译参数与 export_pp_placement 同源（seq 包络与并发
+    旋钮），骨架产物落 out_ir 供 [0]/[B+C+D] 消费。给了 build 就把编译产物
+    装进去，[B+C+D] 进程内复用这份产物导出，不再重编一遍（L6）。
+    """
+    import argparse
+
+    import torch
+
+    from scripts.export_pp_placement import (
+        MAX_SEQ, NUM_TASKLETS, PREFILL_SEQ_LEN, concurrency_kwargs,
+        resolve_strategy,
+    )
+    from genesim_bridge.skeleton_emit import emit_skeleton_ir
+    from memory.mem_planner import default_site_capacity
+    from runtime.compile import compile_llama2
+
+    torch.set_grad_enabled(False)
+    model = arch.load(str(model_dir))
+    args = argparse.Namespace(
+        num_stages=num_stages, num_dpus=num_dpus, partition_plan=None,
+        num_request_slots=num_request_slots if num_request_slots else 1,
+        act_pool_slots=act_pool_slots, num_parallel_slots=num_parallel_slots,
+        batch_size=batch_size if batch_size else 1)
+    strategy, num_dpus, _plan = resolve_strategy(
+        args, arch, model.config, out_ir, model_dir)
+    hw, hardware = default_site_capacity(
+        num_dpus=num_dpus, num_tasklets=NUM_TASKLETS)
+    compiled = compile_llama2(
+        model, strategy, prefill_seq_len=PREFILL_SEQ_LEN, max_seq=MAX_SEQ,
+        hw=hw, hardware=hardware, **concurrency_kwargs(args))
+    if build is not None:
+        build.update(compiled=compiled, strategy=strategy, hw=hw,
+                     hardware=hardware)
+    ir = emit_skeleton_ir(compiled, model.config)
+    out_ir.parent.mkdir(parents=True, exist_ok=True)
+    out_ir.write_text(json.dumps(ir, indent=2))
+    return out_ir
+
+
 def step_a_model_ir(
     genesim: Path, model_dir: Path, log_dir: Path,
     model_type: str, arch: Architecture, moe_execution: str = "",
     out_dir: Path | None = None,
+    whole_graph: bool = False,
+    num_request_slots: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    act_pool_slots: Optional[int] = None,
+    num_parallel_slots: Optional[int] = None,
+    num_stages: int = 1,
+    num_dpus: int = 8,
+    build: Optional[dict] = None,
 ) -> Path:
-    """(A) 从 HF config 生成 GeneSim 图骨架，核对模型身份与投影身份。"""
-    print(f"\n[A] HuggingFace config → GeneSim 图骨架 IR（model_type={model_type}）")
+    """(A) 从 HF config 生成 GeneSim 图骨架，核对模型身份与投影身份。
+
+    整图模式（whole_graph=True）改由编译器仓从编译产物自产骨架，不再
+    subprocess 调 genesim 的 model_parser；旧链模式保持原样。给了 build
+    就把编译产物装进去供 [B+C+D] 进程内复用（整图单链 L6）。批/池旋钮
+    是编译语义（进束身份），进程内编译同样要吃全。
+    """
     models_dir = Path(out_dir) if out_dir is not None else genesim / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
     ir_path = models_dir / f"{arch.artifact}.ir"
-    # 图编译器统一以 fp16 加载执行；检查点声明 bf16 时，若不告诉 parser 执行
-    # dtype，图骨架会按 bf16 生成四节点注意力，而执行侧走融合 PAGED_ATTN，
-    # 两段的注意力结构对不上。
-    parser_cmd = ["python", "scripts/model_parser.py",
-                  "--model_name", str(model_dir), "--output", str(ir_path),
-                  "--execution_dtype", "float16"]
-    _run(parser_cmd, cwd=genesim, log_path=log_dir / "a_model_parser.log")
+    if whole_graph:
+        print(f"\n[A] 编译产物 FX 图 → 自产图骨架 IR（model_type={model_type}）")
+        _emit_self_skeleton(
+            model_dir, arch, ir_path,
+            num_stages=num_stages, num_dpus=num_dpus,
+            num_request_slots=num_request_slots, batch_size=batch_size,
+            act_pool_slots=act_pool_slots,
+            num_parallel_slots=num_parallel_slots,
+            build=build)
+    else:
+        print(f"\n[A] HuggingFace config → GeneSim 图骨架 IR（model_type={model_type}）")
+        # 图编译器统一以 fp16 加载执行；检查点声明 bf16 时，若不告诉 parser 执行
+        # dtype，图骨架会按 bf16 生成四节点注意力，而执行侧走融合 PAGED_ATTN，
+        # 两段的注意力结构对不上。
+        parser_cmd = ["python", "scripts/model_parser.py",
+                      "--model_name", str(model_dir), "--output", str(ir_path),
+                      "--execution_dtype", "float16"]
+        _run(parser_cmd, cwd=genesim, log_path=log_dir / "a_model_parser.log")
 
     ir = json.loads(ir_path.read_text())
     # 图骨架的执行语义必须就是主链选定的那一份：两种语义的专家计费差 16 倍，
@@ -1671,14 +1753,14 @@ def fused_kernels_missing_act_spec(sidecar: Dict[str, Any]) -> list[str]:
 
 
 def bcd_export_extra_args(num_request_slots: Optional[int],
-                          batch_size: int = 1,
+                          batch_size: Optional[int] = 1,
                           act_pool_slots: Optional[int] = None,
                           num_parallel_slots: Optional[int] = None) -> list:
     """编译并发旋钮转导出器 CLI 参数；缺省值不拼参，走导出器自动定容。"""
     args = []
     if num_request_slots is not None:
         args += ["--num-request-slots", str(num_request_slots)]
-    if batch_size != 1:
+    if batch_size not in (None, 1):
         args += ["--batch-size", str(batch_size)]
     if act_pool_slots is not None:
         args += ["--act-pool-slots", str(act_pool_slots)]
@@ -1693,9 +1775,11 @@ def step_bcd_export(
     moe_execution: str = "", ir_path: Optional[Path] = None,
     out_dir: Optional[Path] = None,
     num_request_slots: Optional[int] = None,
-    batch_size: int = 1,
+    batch_size: Optional[int] = 1,
     act_pool_slots: Optional[int] = None,
     num_parallel_slots: Optional[int] = None,
+    whole_graph: bool = False,
+    build: Optional[dict] = None,
 ) -> Path:
     """(B)(C)(D) 图编译 + 算子编译 + 导出 sidecar，核对各类字段都写了。
 
@@ -1704,28 +1788,49 @@ def step_bcd_export(
     `ir_path`/`out_dir` 给了就用本次运行的图骨架与专属产物目录，不写共享位置。
     `num_request_slots` 把 --max-requests 映射进编译并发（B 一个旋钮穿全链）；
     `batch_size` 等三旋钮是压测档位的编译语义，随身份原料进束。
+    `build` 装着 [A] 自产骨架时的编译产物：给了就进程内复用导出（整图单链
+    L6，不再起子进程重编），空值走原子进程路径。
     """
     print("\n[B+C+D] 图编译 → 算子编译（真实分块）→ placement sidecar")
-    strategy_args = (
-        ["--partition-plan", str(plan_path)] if plan_path is not None
-        else ["--num-stages", str(num_stages), "--num-dpus", str(num_dpus)]
-    )
     if num_request_slots is not None:
         print(f"    编译并发槽位 num_request_slots={num_request_slots}"
               "（来自 --max-requests 映射；超出 MRAM 容量时编译器封顶并告警）")
-    export_cmd = ["python", "scripts/export_pp_placement.py",
-                  "--model-dir", str(model_dir), *strategy_args,
-                  "--measure-kernel-tiles",
-                  *bcd_export_extra_args(
-                      num_request_slots, batch_size=batch_size,
-                      act_pool_slots=act_pool_slots,
-                      num_parallel_slots=num_parallel_slots)]
-    if ir_path is not None:
-        export_cmd += ["--ir", str(ir_path)]
-    if out_dir is not None:
-        Path(out_dir).mkdir(parents=True, exist_ok=True)
-        export_cmd += ["--out-dir", str(out_dir)]
-    _run(export_cmd, cwd=_REPO_ROOT, log_path=log_dir / "bcd_export.log")
+    if build:
+        # L6 整图单链：复用 [A] 的编译产物进程内导出；策略就是编译时用的
+        # 那份（放置钉层与编译同源自洽），Cluster 映射仍按 [0] 的方案带。
+        from contracts.partition_plan import PartitionPlan
+        from scripts.export_pp_placement import export_compiled
+
+        if out_dir is not None:
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+        plan = (PartitionPlan.read(Path(plan_path))
+                if plan_path is not None else None)
+        export_compiled(
+            build["compiled"], build["strategy"], artifact=arch.artifact,
+            ir_path=Path(ir_path), out_dir=Path(out_dir), hw=build["hw"],
+            hardware=build["hardware"], plan=plan,
+            measure_kernel_tiles=True, emit_whole_graph=True)
+    else:
+        strategy_args = (
+            ["--partition-plan", str(plan_path)] if plan_path is not None
+            else ["--num-stages", str(num_stages),
+                  "--num-dpus", str(num_dpus)]
+        )
+        export_cmd = ["python", "scripts/export_pp_placement.py",
+                      "--model-dir", str(model_dir), *strategy_args,
+                      "--measure-kernel-tiles",
+                      *bcd_export_extra_args(
+                          num_request_slots, batch_size=batch_size,
+                          act_pool_slots=act_pool_slots,
+                          num_parallel_slots=num_parallel_slots)]
+        if whole_graph:
+            export_cmd.append("--emit-whole-graph")
+        if ir_path is not None:
+            export_cmd += ["--ir", str(ir_path)]
+        if out_dir is not None:
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            export_cmd += ["--out-dir", str(out_dir)]
+        _run(export_cmd, cwd=_REPO_ROOT, log_path=log_dir / "bcd_export.log")
 
     models_dir = Path(out_dir) if out_dir is not None else genesim_models_dir()
     tp_width = num_dpus // num_stages
@@ -1782,6 +1887,23 @@ def step_bcd_export(
             "sidecar 没有 requires_pimir=true。带算子编译产物的导出必须自报，"
             "否则 GeneSim 不会自动进严格模式，pim mlir 读不到会静默退回手写模板。"
         )
+
+    if whole_graph:
+        # 双跑的第二条腿从这份登记找整图三件：登记缺失或文件不在都说明
+        # --emit-whole-graph 没有真正生效，不能等到对账阶段才发现。
+        # 登记是相对 sidecar 的文件名，产物束改名后仍按束内目录解析。
+        registered = sidecar.get("whole_graph")
+        if not registered:
+            raise StepFailed(
+                "sidecar 没有 whole_graph 登记：--emit-whole-graph 没有生效。")
+        for key in ("prefill_path", "decode_path", "report_path"):
+            whole_file = sidecar_path.parent / registered[key]
+            if not whole_file.is_file():
+                raise StepFailed(
+                    f"whole_graph.{key} 指向的文件不存在：{whole_file}")
+        print(f"    整图产物: {Path(registered['prefill_path']).name} / "
+              f"{Path(registered['decode_path']).name} / "
+              f"{Path(registered['report_path']).name}")
 
     ir_ops = {int(op["op_id"]): op for op in source_ir.get("operators", [])}
     gemm_count, bpath_count = check_sidecar_entries(
@@ -1960,6 +2082,7 @@ def synthetic_trace_command(
 
 def _generate_synthetic_trace(
     genesim: Path, config: Dict[str, Any], out_path: Path,
+    *, interval_ns: Optional[int] = None,
 ) -> Path:
     """配置引用的请求分布缺失时，在本次运行目录生成一份合成 trace。
 
@@ -1972,7 +2095,10 @@ def _generate_synthetic_trace(
     trace_cfg = config.get("trace") or {}
     requests = int(trace_cfg.get("num_requests", 10) or 10)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _run(synthetic_trace_command(requests, out_path),
+    _run(synthetic_trace_command(
+             requests, out_path,
+             interval_ns=interval_ns if interval_ns is not None
+             else 10_000_000),
          cwd=genesim, log_path=out_path.with_name(
              out_path.name + ".generate.log"))
     if not out_path.is_file() or out_path.stat().st_size == 0:
@@ -1984,10 +2110,12 @@ def _generate_synthetic_trace(
 
 def prepare_simulation_config(
     source: Path, conf_dir: Path, *, max_requests: int | None = None,
+    arrival_interval_ns: int | None = None,
     placement: Path | None = None, ir_path: Path | None = None,
     traces_dir: Path | None = None, results_dir: Path | None = None,
     output_name: str | None = None, genesim: Path | None = None,
     bundle_dir: Path | None = None,
+    whole_graph: tuple[Path, Path] | None = None,
 ) -> Path:
     """复制一份配置到本次运行的日志目录，绑定本次放置与专属输出目录。
 
@@ -1999,6 +2127,8 @@ def prepare_simulation_config(
     `traces/` 被 gitignore），就在本次运行目录生成并绑定绝对路径。
     `bundle_dir` 给定时走束模式：只绑定 `scheduler.product_bundle`，散文件
     键一律摘除（genesim 对束键与散键互斥），并发槽位从束内放置产物读取。
+    `whole_graph` 给定时是整图腿：`model.whole_graph_prefill/decode` 指向
+    束内整图产物（与 `scheduler.product_bundle` 正交，只切 genesim 前端）。
     """
     import yaml
 
@@ -2049,12 +2179,19 @@ def prepare_simulation_config(
             trace_input = _generate_synthetic_trace(
                 Path(genesim), loaded,
                 Path(conf_dir) / "traces"
-                / f"{Path(source).stem}.trace")
+                / f"{Path(source).stem}.trace",
+                interval_ns=arrival_interval_ns)
             loaded.setdefault("trace", {})["path"] = str(
                 trace_input.resolve())
     if ir_path is not None and bundle_dir is None:
         loaded.setdefault("model", {})["ir_path"] = str(
             Path(ir_path).resolve())
+    if whole_graph is not None:
+        # 整图双跑的第二条腿：其余键同源，只多这两键把 genesim 切到整图前端。
+        loaded.setdefault("model", {})["whole_graph_prefill"] = str(
+            Path(whole_graph[0]).resolve())
+        loaded.setdefault("model", {})["whole_graph_decode"] = str(
+            Path(whole_graph[1]).resolve())
     if traces_dir is not None:
         traces_path = Path(traces_dir)
         if traces_path.exists() and any(traces_path.glob("op_*.pim_trace")):
@@ -2084,6 +2221,10 @@ def prepare_simulation_config(
                 f"实际 {declared!r}。")
     for section, key, wanted in (
             ("model", "ir_path", None if bundle_dir is not None else ir_path),
+            ("model", "whole_graph_prefill",
+             None if whole_graph is None else Path(whole_graph[0])),
+            ("model", "whole_graph_decode",
+             None if whole_graph is None else Path(whole_graph[1])),
             ("trace", "path", trace_input),
             ("output", "pim_traces_dir", traces_dir),
             ("output", "results_dir", results_dir),
@@ -2274,6 +2415,8 @@ def step_e_simulate(
     plan_path: Optional[Path] = None, num_dpus: Optional[int] = None,
     num_stages: Optional[int] = None, ir_path: Optional[Path] = None,
     bundle_dir: Optional[Path] = None,
+    whole_graph: Optional[tuple[Path, Path]] = None,
+    arrival_interval_ns: Optional[int] = None,
 ) -> Dict[str, Any]:
     """(E) 跑仿真，核对 trace 真的来自 pim mlir。
 
@@ -2324,16 +2467,21 @@ def step_e_simulate(
         source, log_dir, max_requests=max_requests, placement=placement,
         ir_path=ir_path, traces_dir=traces_dir, results_dir=results_dir,
         output_name=f"{source.stem}_{label}{source.suffix}", genesim=genesim,
-        bundle_dir=bundle_dir)
+        bundle_dir=bundle_dir,
+        whole_graph=whole_graph, arrival_interval_ns=arrival_interval_ns)
     if max_requests is not None:
         # 临时配置放日志目录，不写进 genesim 仓，免得留下一份请求数被改过的副本。
         print(f"    请求数收成 {max_requests}：{config_path.name}")
     # sidecar 与磁盘产物不是一套时，仿真跑出来的数字没有意义，先拦下来，
     # 省掉十几分钟的无效仿真。
-    verify_sidecar_freshness(genesim, config_path)
+    verify_sidecar_freshness(
+        genesim, config_path,
+        require_absorbed_closure=whole_graph is None)
     # 仿真 IR 与 sidecar 不是同一套算子编号时，注意力算子会整批退回手写
     # 模板，同样在启动前拦下。
-    verify_sim_ir_matches_sidecar(genesim, config_path)
+    verify_sim_ir_matches_sidecar(
+        genesim, config_path,
+        require_absorbed_closure=whole_graph is None)
     # trace 目录是本次运行号下的独立空目录（prepare_simulation_config 已
     # 校验），不需要删除共享目录，也不会误清别的任务的 trace。
     _run(_genesim_sim_command(genesim, config_path),
@@ -2341,15 +2489,18 @@ def step_e_simulate(
 
     # 来源校验挂在仿真入口上，而不是只挂在主流程里。慢速仿真测试也走这里，
     # 整批 trace 退回手写模板时必须在这里失败，不能只在主流程里才看得见。
-    verify_trace_provenance(genesim, config_path)
+    verify_trace_provenance(
+        genesim, config_path,
+        require_absorbed_closure=whole_graph is None)
 
     summary_path = Path(results_dir) / "summary.json"
     if not summary_path.is_file():
         raise StepFailed(f"仿真没产出 {summary_path}")
     summary = json.loads(summary_path.read_text())
-    if moe_execution:
+    if moe_execution and whole_graph is None:
         # 仿真实际采用的语义必须与编译配置一致：summary 是 GeneSim 从加载的
-        # IR 里读出来的，不是主链自己写进去的副本。
+        # IR 里读出来的，不是主链自己写进去的副本。整图腿不加载 IR（summary
+        # 没有 model.moe 段），产物一致性由 whole_graph 登记与 trace 溯源守。
         got = ((summary.get("model") or {}).get("moe") or {}).get("execution")
         if got != moe_execution:
             raise StepFailed(
@@ -2444,7 +2595,10 @@ def _require_simulation_input(what: str, strict: bool) -> None:
             "请补齐本次运行的仿真配置，或显式关闭 require_compiler_pimir。")
 
 
-def verify_sidecar_freshness(genesim: Path, config: str | Path) -> None:
+def verify_sidecar_freshness(
+    genesim: Path, config: str | Path,
+    *, require_absorbed_closure: bool = True,
+) -> None:
     """仿真用的 sidecar 必须与磁盘上的 pim mlir 是一套。
 
     主流程的哈希核对只在导出步骤里，仿真入口绕得开它：缓存被重建过、
@@ -2496,10 +2650,14 @@ def verify_sidecar_freshness(genesim: Path, config: str | Path) -> None:
             "（scripts/run_full_pipeline.py 主流程已包含这一步）。")
     validate_sidecar_contract(
         json.loads(ir_path.read_text()), sidecar_data,
-        strict_pimir=config_strict)
+        strict_pimir=config_strict,
+        require_absorbed_closure=require_absorbed_closure)
 
 
-def verify_sim_ir_matches_sidecar(genesim: Path, config: str | Path) -> None:
+def verify_sim_ir_matches_sidecar(
+    genesim: Path, config: str | Path,
+    *, require_absorbed_closure: bool = True,
+) -> None:
     """仿真加载的 IR 与 sidecar 必须是同一套算子编号。
 
     调度器按 op_id 查 sidecar 里的 pimir_path：精化 IR 是旧结构、sidecar 是
@@ -2540,7 +2698,8 @@ def verify_sim_ir_matches_sidecar(genesim: Path, config: str | Path) -> None:
     # MoE 元数据、结构指纹、容量、豁免、吸收与专家身份缺一项都不行。
     try:
         validate_sidecar_contract(
-            ir, sidecar_data, strict_pimir=config_strict)
+            ir, sidecar_data, strict_pimir=config_strict,
+            require_absorbed_closure=require_absorbed_closure)
     except StepFailed as exc:
         raise StepFailed(
             f"{exc}（仿真 IR {ir_path.name} 与 sidecar {sidecar_path.name}"
@@ -2751,7 +2910,7 @@ def _trace_source_lineage(
         parent = int(meta.get("parent_op_id", -1))
         source_id = parent if parent >= 0 else int(meta.get("op_id", -1))
         label = f"op{source_id}"
-        if source not in ("pimir", "absorbed"):
+        if source not in ("pimir", "absorbed", "whole_graph"):
             continue
         if source_id not in operators:
             problems.append(f"{label} 不在源 IR 里")
@@ -2767,6 +2926,10 @@ def _trace_source_lineage(
             problems.append(
                 f"{label} 的 trace expert_id={meta['expert_id']!r} 与源 IR "
                 f"{expected_expert!r} 不一致")
+        if source == "whole_graph":
+            # 整图 trace 的身份链是整图文件的内容哈希模板，不与 sidecar 的
+            # 逐算子 pimir_sha256 对拍；算子存在与类型一致仍要核。
+            continue
         if source == "absorbed":
             if source_id not in absorbed:
                 problems.append(f"{label} 的 trace 标为 absorbed，但 sidecar 没有吸收编号")
@@ -2801,6 +2964,7 @@ def _trace_source_lineage(
 
 def verify_trace_provenance(
     genesim: Path, config: str | Path | None = None,
+    *, require_absorbed_closure: bool = True,
 ) -> None:
     """核对 trace 来源与覆盖，避免"跑通了但其实走的是手写模板"。
 
@@ -2848,7 +3012,7 @@ def verify_trace_provenance(
         if pimir_meta:
             key = (pimir_meta.get("tile_n"), pimir_meta.get("k_iterations"))
             tiles[key] = tiles.get(key, 0) + 1
-        if source == "pimir":
+        if source in ("pimir", "whole_graph"):
             parent = int(meta.get("parent_op_id", -1))
             covered.add(parent if parent >= 0
                         else int(meta.get("op_id", -1)))
@@ -2859,15 +3023,16 @@ def verify_trace_provenance(
     if tiles:
         print(f"    (tile_n, k_iterations) 分布: {tiles}")
     unexpected = sorted(
-        source for source in sources if source not in ("pimir", "absorbed"))
+        source for source in sources
+        if source not in ("pimir", "absorbed", "whole_graph"))
     if unexpected:
         kinds = sorted(
             op_type for op_type, counts in by_op.items()
             if any(counts.get(source) for source in unexpected))
         raise StepFailed(
             f"trace 来源里出现 {unexpected}（{', '.join(kinds)}）：只接受 "
-            "pimir 或 absorbed；退回手写模板/来源不明的 trace 不能进入"
-            "代价链。")
+            "pimir、absorbed 或 whole_graph；退回手写模板/来源不明的 trace "
+            "不能进入代价链。")
 
     # 配置已由入口强制：按源 IR 的应覆盖集合与 lineage 对拍，没有配置就不
     # 存在"只签来源白名单"的旁路。配置绑定产物束时，sidecar 与 IR 取自束
@@ -2894,8 +3059,11 @@ def verify_trace_provenance(
     ir = json.loads(ir_path.read_text())
     # trace 验收与主编译共用同一份完整产物契约：MoE 元数据、容量、豁免、
     # 吸收与专家身份缺一项都可能在 trace 里表现为"覆盖了但其实不是这套"。
+    # 整图单链没有 A2 精化回写 absorbed_ops（吸收是旧链关切），按导出阶段
+    # 的宽松口径校验。
     validate_sidecar_contract(
-        ir, sidecar, strict_pimir=config_strict)
+        ir, sidecar, strict_pimir=config_strict,
+        require_absorbed_closure=require_absorbed_closure)
     lineage = _trace_source_lineage(records, ir, sidecar, strict=strict)
     if lineage:
         raise StepFailed(
@@ -2975,7 +3143,9 @@ def parse_args() -> argparse.Namespace:
                         help="模型目录；架构、产物名与仿真配置从注册表派生。"
                              "默认取 paths 里的 llama2_7b_model_dir")
     parser.add_argument("--batch-size", type=int, default=1,
-                        help="编译期 batch 维字面值（静态合并宽度）")
+                        help="编译静态 B（合并组宽）：编译期 batch 维字面值，"
+                             ">1 时整图 group-width-max 与 sidecar 并发块同步"
+                             "激活合并组；缺省 1 不动编译默认")
     parser.add_argument("--act-pool-slots", type=int, default=None,
                         help="激活窗口池深；缺省按 MRAM 预算自动定容")
     parser.add_argument("--num-parallel-slots", type=int, default=None,
@@ -2983,10 +3153,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-requests", type=int, default=None,
                         help="仿真的请求数上限。默认跟随配置；"
                              "慢速测试传 1，只要 prefill 与 decode 各一次")
+    parser.add_argument("--arrival-interval-ns", type=int, default=None,
+                        help="合成 trace 的请求到达间隔；缺省 10ms。要触发"
+                             "合并组（配合 --batch-size）传小值如 1")
     parser.add_argument("--skip-simulation", action="store_true",
                         help="只验证到 sidecar，不跑仿真（几分钟 vs 十几分钟）")
     parser.add_argument("--ab-compare", action="store_true",
                         help="额外跑一次关掉本地分片形状的对照，输出比值")
+    parser.add_argument("--whole-graph", action="store_true",
+                        help="无害别名：整图单链已是缺省行为，保留兼容旧命令；"
+                             "与 --legacy 互斥")
+    parser.add_argument("--legacy", action="store_true",
+                        help="开旧链：step_a 调 genesim model_parser、a2 精化、"
+                             "旧链仿真腿（results_pimir）与可选 A/B 对比；"
+                             "与 --whole-graph 互斥")
     parser.add_argument("--log-dir", default=None,
                         help="日志目录，默认 <repo>/test-results/full-pipeline")
     parser.add_argument(
@@ -2996,7 +3176,10 @@ def parse_args() -> argparse.Namespace:
             "用于对照：验证走方案与直接给段数产出的 sidecar 语义相同。"
         ),
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.whole_graph and args.legacy:
+        parser.error("--whole-graph 已是缺省行为，不能与 --legacy 同传")
+    return args
 
 
 def _collect_pimir_members(bundle: "ProductBundle", placement: Path) -> None:
@@ -3083,13 +3266,24 @@ def main() -> int:
         print(f"  MoE 执行语义: {moe_execution}")
     print("=" * 78)
 
+    # 整图单链是缺省行为：--legacy 才开旧链，--whole-graph 仅为兼容别名。
+    whole_graph = not args.legacy
+    # [A] 进程内编译的产物装进 self_build，bcd 复用它导出（L6 单次编译）。
+    self_build: dict = {}
     bundle = None
     try:
         # 产物束：全部编译产物收进临时目录，束完成后原子改名生效，失败不出束。
+        # 整图三件（两份整图 mlir 与逐内核成本报告）随 bcd 落进束临时目录，
+        # 与 sidecar 同批登记成束成员。
         bundle = ProductBundle(product_bundle_root(), run_id)
         ir_path = step_a_model_ir(
             genesim, model_dir, run_dir, model_type, arch, moe_execution,
-            out_dir=bundle.dir)
+            out_dir=bundle.dir, whole_graph=whole_graph,
+            num_request_slots=args.max_requests, batch_size=args.batch_size,
+            act_pool_slots=args.act_pool_slots,
+            num_parallel_slots=args.num_parallel_slots,
+            num_stages=args.num_stages, num_dpus=args.num_dpus,
+            build=self_build)
         plan_path = None
         if not args.no_pu_mapping:
             plan_path = step_zero_pu_mapping(
@@ -3104,11 +3298,25 @@ def main() -> int:
             batch_size=args.batch_size,
             act_pool_slots=args.act_pool_slots,
             num_parallel_slots=args.num_parallel_slots,
+            whole_graph=whole_graph, build=self_build,
         )
         # 精化放在放置导出之后：融合清单随放置 sidecar 一起去，先跑就没有它。
-        pimir_ir = step_a2_refine_pimir_ir(
-            genesim, ir_path, run_dir, arch.artifact, placement=placement,
-            out_dir=bundle.dir)
+        # 整图模式（T8-1）是单一产链：a2 精化只服务旧链仿真腿，这里跳过；
+        # 整图三件已随 bcd 落进束临时目录，整图腿的校验用 bcd 的放置 IR
+        # （与骨架同结构指纹）。
+        whole_paths = None
+        whole_report = None
+        pimir_ir = None
+        if whole_graph:
+            registered = json.loads(placement.read_text())["whole_graph"]
+            sidecar_dir = Path(placement).parent
+            whole_paths = (sidecar_dir / registered["prefill_path"],
+                           sidecar_dir / registered["decode_path"])
+            whole_report = sidecar_dir / registered["report_path"]
+        else:
+            pimir_ir = step_a2_refine_pimir_ir(
+                genesim, ir_path, run_dir, arch.artifact, placement=placement,
+                out_dir=bundle.dir)
 
         # 束身份取自放置导出顶部的身份字段：加载方核对的正是这组值；分区
         # 方案在 PU 映射之后定案，按实际产物登记。
@@ -3138,6 +3346,9 @@ def main() -> int:
                 "batch_size": declared_knob("batch_size"),
                 "act_pool_slots": declared_knob("act_pool_slots"),
                 "num_parallel_slots": declared_knob("num_parallel_slots"),
+                # 链模式入身份：整图束与旧链束的成员集不同（整图三件 vs
+                # 精化 IR + extensions），同一身份必须对应同一份束内容。
+                "chain": "whole_graph" if whole_graph else "legacy",
             },
             "opcompiler_fingerprint": _bundle_identity_fingerprint(),
         }
@@ -3146,22 +3357,35 @@ def main() -> int:
         if args.skip_simulation:
             # 只跑到 sidecar 也必须做覆盖校验：跳过仿真后没有 trace 可查，
             # 缺条目的设备算子会随流水线"成功"退出而完全不可见。校验放在
-            # 改名前，失败不出束。
+            # 改名前，失败不出束。整图腿用骨架审计（与放置后 IR 同结构
+            # 指纹），旧链腿用精化 IR。
+            audit_ir = ir_path if whole_graph else pimir_ir
             validate_sidecar_contract(
-                json.loads(Path(pimir_ir).read_text()),
+                json.loads(Path(audit_ir).read_text()),
                 json.loads(Path(placement).read_text()),
                 strict_pimir=True)
         # 根产物已由各步骤写进束临时目录，登记成清单成员后加载方的身份等式
         # 才齐：图骨架、放置后 IR、方案 json（Q5 裁决）与
         # placement/entry_ir/extensions 逐个核对哈希，束内文件不落在哈希防线外。
+        # 整图模式三件（两份整图 mlir 与成本报告）随 sidecar 一起进束。
         placed_ir = _placed_ir_of(Path(placement))
         if placed_ir is None or not placed_ir.is_file():
             raise StepFailed(
                 f"放置后 IR 缺失：{placement} 应伴随同名的 _placed.ir，"
                 "束成员不齐不能生效。")
-        root_members = [Path(ir_path).name, placed_ir.name,
-                        Path(pimir_ir).name, Path(placement).name,
-                        extensions_path.name]
+        if whole_graph:
+            root_members = [Path(ir_path).name, placed_ir.name,
+                            Path(placement).name,
+                            whole_paths[0].name, whole_paths[1].name,
+                            whole_report.name]
+            manifest_entry_ir = placed_ir.name
+            manifest_extensions = whole_report.name
+        else:
+            root_members = [Path(ir_path).name, placed_ir.name,
+                            Path(pimir_ir).name, Path(placement).name,
+                            extensions_path.name]
+            manifest_entry_ir = Path(pimir_ir).name
+            manifest_extensions = extensions_path.name
         if plan_path is not None:
             root_members.append(Path(plan_path).name)
         for root_member in root_members:
@@ -3170,12 +3394,16 @@ def main() -> int:
         bundle_dir = bundle.finalize(
             lineage_id=compute_lineage_id(**lineage_inputs),
             lineage_inputs=lineage_inputs,
-            entry_ir=Path(pimir_ir).name, placement=Path(placement).name,
-            extensions=extensions_path.name)
+            entry_ir=manifest_entry_ir, placement=Path(placement).name,
+            extensions=manifest_extensions)
         print(f"\n产物束已生成: {bundle_dir}")
         # 改名后临时目录路径全部失效：仿真用的根产物按束内文件名重推。
         placement = bundle_dir / Path(placement).name
-        pimir_ir = bundle_dir / Path(pimir_ir).name
+        if pimir_ir is not None:
+            pimir_ir = bundle_dir / Path(pimir_ir).name
+        if whole_graph:
+            whole_paths = (bundle_dir / whole_paths[0].name,
+                           bundle_dir / whole_paths[1].name)
         if plan_path is not None:
             plan_path = bundle_dir / Path(plan_path).name
 
@@ -3195,41 +3423,67 @@ def main() -> int:
                 f"没有对应的 GeneSim 配置 conf/{sim_config_name}。"
                 f"当前只为部分策略准备了配置，可参照已有文件新建一份。"
             )
-        main_summary = step_e_simulate(
-            genesim, sim_config_name, run_dir, label="pimir",
-            results_dir=run_dir / "results_pimir",
-            max_requests=args.max_requests,
-            moe_execution=moe_execution,
-            placement=placement, plan_path=plan_path,
-            num_dpus=args.num_dpus, num_stages=args.num_stages,
-            ir_path=pimir_ir, bundle_dir=bundle_dir,
-        )
-        # 来源校验在 step_e_simulate 里已经做过，这里不再重扫一遍 trace。
+        if whole_graph:
+            # T8-1 单链：整图模式只跑整图腿（旧链腿与 A/B 属旧通道），仿真
+            # 后直接对账；校验 IR 用 bcd 的放置 IR（与骨架同结构指纹）。
+            placed_ir = _placed_ir_of(placement) or ir_path
+            print("\n[整图] 单一产链：整图仿真 + 对账")
+            whole_summary = step_e_simulate(
+                genesim, sim_config_name, run_dir, label="whole",
+                results_dir=run_dir / "results_whole",
+                max_requests=args.max_requests,
+                arrival_interval_ns=args.arrival_interval_ns,
+                moe_execution=moe_execution,
+                placement=placement, plan_path=plan_path,
+                num_dpus=args.num_dpus, num_stages=args.num_stages,
+                ir_path=placed_ir, whole_graph=whole_paths,
+                bundle_dir=bundle_dir,
+            )
+            print(f"    results_whole total_time_s = "
+                  f"{whole_summary['total_time_s']:.3f}")
+            _run(["python", str(_REPO_ROOT / "scripts" / "compare_whole_graph.py"),
+                  str(run_dir), str(placement)],
+                 cwd=_REPO_ROOT, log_path=run_dir / "compare_whole_graph.log")
+            print(f"    对账报告: {run_dir / 'whole_graph_compare.json'}")
+        else:
+            # 旧通道（--legacy）：旧链仿真腿吃束内精化产物 + 可选 A/B。
+            main_summary = step_e_simulate(
+                genesim, sim_config_name, run_dir, label="pimir",
+                results_dir=run_dir / "results_pimir",
+                max_requests=args.max_requests,
+                arrival_interval_ns=args.arrival_interval_ns,
+                moe_execution=moe_execution,
+                placement=placement, plan_path=plan_path,
+                num_dpus=args.num_dpus, num_stages=args.num_stages,
+                ir_path=pimir_ir, bundle_dir=bundle_dir,
+            )
+            # 来源校验在 step_e_simulate 里已经做过，这里不再重扫一遍 trace。
 
-        if args.ab_compare and arch.sim_config_ab is None:
-            print("\n跳过 A/B：该架构没有 A/B 对照配置模板")
-        elif args.ab_compare:
-            ab_config = arch.sim_config_ab.format(
-                tp_width=tp_width, num_stages=args.num_stages)
-            if not (genesim / "conf" / ab_config).is_file():
-                print(f"\n跳过 A/B：没有 conf/{ab_config}")
-            else:
-                ab_summary = step_e_simulate(
-                    genesim, ab_config, run_dir, label="global",
-                    results_dir=run_dir / "results_global",
-                    placement=placement, plan_path=plan_path,
-                    num_dpus=args.num_dpus, num_stages=args.num_stages,
-                    ir_path=pimir_ir, bundle_dir=bundle_dir,
-                )
-                ratio = main_summary["total_time_s"] / ab_summary["total_time_s"]
-                print("\n[A/B] 本地分片形状 vs 模型级全局形状")
-                print(f"    全局形状 total_time_s = {ab_summary['total_time_s']:.3f}")
-                print(f"    本地分片 total_time_s = {main_summary['total_time_s']:.3f}")
-                print(f"    比值 = {ratio:.4f}（tp_width={tp_width}，理论上 ≈ 1/{tp_width}）")
-                if abs(ratio - 1.0) < 1e-6:
-                    raise StepFailed(
-                        "两次仿真结果完全相同——切分没有进入代价链。"
+            if args.ab_compare and arch.sim_config_ab is None:
+                print("\n跳过 A/B：该架构没有 A/B 对照配置模板")
+            elif args.ab_compare:
+                ab_config = arch.sim_config_ab.format(
+                    tp_width=tp_width, num_stages=args.num_stages)
+                if not (genesim / "conf" / ab_config).is_file():
+                    print(f"\n跳过 A/B：没有 conf/{ab_config}")
+                else:
+                    ab_summary = step_e_simulate(
+                        genesim, ab_config, run_dir, label="global",
+                        arrival_interval_ns=args.arrival_interval_ns,
+                        results_dir=run_dir / "results_global",
+                        placement=placement, plan_path=plan_path,
+                        num_dpus=args.num_dpus, num_stages=args.num_stages,
+                        ir_path=pimir_ir, bundle_dir=bundle_dir,
                     )
+                    ratio = main_summary["total_time_s"] / ab_summary["total_time_s"]
+                    print("\n[A/B] 本地分片形状 vs 模型级全局形状")
+                    print(f"    全局形状 total_time_s = {ab_summary['total_time_s']:.3f}")
+                    print(f"    本地分片 total_time_s = {main_summary['total_time_s']:.3f}")
+                    print(f"    比值 = {ratio:.4f}（tp_width={tp_width}，理论上 ≈ 1/{tp_width}）")
+                    if abs(ratio - 1.0) < 1e-6:
+                        raise StepFailed(
+                            "两次仿真结果完全相同——切分没有进入代价链。"
+                        )
     except RuntimeError as exc:
         # StepFailed 是 RuntimeError 子类；finalize 撞重名、构造器拒残留等
         # 预期内的运行失败同走统一输出，不带裸 traceback 退出。

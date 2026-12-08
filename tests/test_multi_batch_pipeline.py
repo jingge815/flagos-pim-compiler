@@ -66,6 +66,7 @@ def pipeline_run(tiny_model_dir, tmp_path_factory) -> dict:
         "--model-dir", str(tiny_model_dir),
         "--run-name", f"mbpipe_{log_dir.name}",
         "--max-requests", "4",
+        "--legacy",
         "--log-dir", str(log_dir),
     ]
     proc = subprocess.run(

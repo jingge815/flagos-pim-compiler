@@ -84,11 +84,11 @@ def test_bundle_identity_fingerprint_ignores_toolchain_metadata(
 
     tool_a = fake_toolchain("host-a")
     tool_b = fake_toolchain("host-b")
-    monkeypatch.setattr(driver, "_triton_opt", lambda: tool_a)
+    monkeypatch.setattr(driver, "triton_opt_path", lambda: tool_a)
     monkeypatch.setattr(driver, "_loaded_libtriton", lambda: None)
     first = driver._bundle_identity_fingerprint()
     # 跨机形态：同内容、不同路径、不同时间戳。
-    monkeypatch.setattr(driver, "_triton_opt", lambda: tool_b)
+    monkeypatch.setattr(driver, "triton_opt_path", lambda: tool_b)
     os.utime(tool_b, ns=(0, 0))
     assert driver._bundle_identity_fingerprint() == first
     os.utime(tool_a, ns=(1, 1))
