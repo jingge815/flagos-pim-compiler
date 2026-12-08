@@ -125,8 +125,9 @@ def test_skeleton_emit_ops_follow_fx_nodes(dense_ir, dense_compiled) -> None:
     assert roles == ["q_proj", "k_proj", "v_proj", "o_proj",
                      "gate_proj", "up_proj", "down_proj", "lm_head"]
     # 被分类的 FX 计算节点数（嵌入 1 + GEMM 8 + 归一 3 + 视图 8 + RoPE 2 +
-    # 融合注意力 1 + 残差加 2 + 逐元素乘 1 = 26），加出入口/出口两个边界算子。
-    assert len(ir["operators"]) == 26 + 2
+    # 逐头注意力 4 + 残差加 2 + 逐元素乘 1 = 29），加合成锚（QUANT 1 +
+    # MEM_COPY 2）与出入口两个边界算子。
+    assert len(ir["operators"]) == 29 + 3 + 2
     assert ir["operators"][0]["op_type"] == "MODEL_INPUT"
     assert ir["operators"][-1]["op_type"] == "MODEL_OUTPUT"
     # op_id 即 FX 序：0..N-1 连续。
@@ -139,9 +140,13 @@ def test_skeleton_emit_ops_follow_fx_nodes(dense_ir, dense_compiled) -> None:
     assert by_role["up_proj"]["output_shapes"] == [["Tq", 128]]
     assert by_role["lm_head"]["output_shapes"] == [["Tq", 32000]]
     attn = [op for op in ir["operators"] if op["op_type"] == "PAGED_ATTN"]
-    assert len(attn) == 1
-    assert attn[0]["input_shapes"] == [["Tq", 16], ["Tp+Tq", 16]]
-    assert attn[0]["output_shapes"] == [["Tq", 16]]
+    assert len(attn) == 4
+    # MHA（4Q/4KV）：每头一条，kv 头号与 q 一致。
+    assert [(op["q_head_id"], op["kv_head_id"]) for op in attn] == [
+        (h, h) for h in range(4)]
+    assert all(op["input_shapes"] == [["Tq", 16], ["Tp+Tq", 16]]
+               for op in attn)
+    assert all(op["output_shapes"] == [["Tq", 16]] for op in attn)
     # 层归属：全部算子进层组（边界与输出头按模板惯例并入首/末层）。
     assert ir["subgraphs"] == [[op["op_id"] for op in ir["operators"]]]
 
@@ -177,6 +182,119 @@ def test_skeleton_emit_dependencies(dense_ir, dense_compiled) -> None:
     for dep in ir["dependencies"]:
         assert dep["src_op_id"] in valid and dep["dst_op_id"] in valid
         assert dep["tensor_id"]
+
+
+@pytest.fixture(scope="module")
+def gqa_ir():
+    """2 层 4Q/2KV 小 Llama（tp2）的骨架：GQA 逐头展开的夹具。"""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from contracts.op_contract import PIMHardwareConfig
+    from graph.strategy import llama_strategy
+    from memory.mem_planner import HwBudget
+    from runtime.compile import compile_llama2
+    from genesim_bridge.skeleton_emit import emit_skeleton_ir
+
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(LlamaConfig(
+        vocab_size=32000, hidden_size=64, intermediate_size=128,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+        max_position_embeddings=32, bos_token_id=1, eos_token_id=2,
+        pad_token_id=0,
+    )).eval().half()
+    # kv 头数 2 能被 tp_width 2 整除，与 test_placement_export 的 GQA 夹具
+    # 同款约束。
+    hw = HwBudget(mram_bytes=1 << 28, align=8, sys_reserve_bytes=1 << 20)
+    hardware = PIMHardwareConfig(
+        num_dpus=2, num_tasklets=4, mram_bytes_per_dpu=hw.mram_bytes,
+        wram_bytes_per_dpu=65536, dma_align=8)
+    strategy = llama_strategy(
+        2, num_stages=1, num_heads=4, num_kv_heads=2,
+        intermediate_size=128, vocab_size=32000, num_layers=2)
+    compiled = compile_llama2(
+        model, strategy, prefill_seq_len=8, max_seq=32,
+        hw=hw, hardware=hardware, batch_size=2, num_request_slots=2,
+        kv_slot_tokens=4, kv_pool_slots=8)
+    return emit_skeleton_ir(compiled, model.config)
+
+
+def test_skeleton_emit_attention_per_head_gqa(gqa_ir) -> None:
+    """注意力逐头：每层每 q 头一条 PAGED_ATTN，GQA 的 kv 头按组映射。"""
+    ir = gqa_ir
+    attn = [op for op in ir["operators"] if op["op_type"] == "PAGED_ATTN"]
+    assert len(attn) == 2 * 4
+    assert all(op["input_shapes"] == [["Tq", 16], ["Tp+Tq", 16]]
+               for op in attn)
+    layer_of = {op_id: layer
+                for layer, group in enumerate(ir["subgraphs"])
+                for op_id in group}
+    per_layer: dict[int, list] = {}
+    for op in attn:
+        per_layer.setdefault(layer_of[op["op_id"]], []).append(
+            (op["q_head_id"], op["kv_head_id"]))
+    # 分组大小 num_heads//num_kv_heads=2：kv = q // 2，两层各四条。
+    assert sorted(per_layer) == [0, 1]
+    for pairs in per_layer.values():
+        assert sorted(pairs) == [(0, 0), (1, 0), (2, 1), (3, 1)]
+    # 依赖不得跨层反向（genesim 整图 stage 视图的不变量）：层首 RMSNORM
+    # 与它的 QUANT 同层，源算子层号不高于消费算子。
+    quant_layers = sorted(
+        layer_of[op["op_id"]] for op in ir["operators"]
+        if op["op_type"] == "QUANT")
+    assert quant_layers == [0, 1]
+    for dep in ir["dependencies"]:
+        if dep["src_op_id"] < 0:
+            continue
+        assert layer_of[dep["src_op_id"]] <= layer_of[dep["dst_op_id"]]
+
+
+def test_skeleton_emit_quant_and_kv_writeback(dense_ir) -> None:
+    """量化与 KV 写回合成锚：条目数、模板系数、层输入边与零字节顺序边。"""
+    ir = dense_ir
+    quants = [op for op in ir["operators"] if op["op_type"] == "QUANT"]
+    copies = [op for op in ir["operators"] if op["op_type"] == "MEM_COPY"]
+    assert len(quants) == 1
+    assert len(copies) == 2
+    quant = quants[0]
+    # 模板公式：flops=4*hidden/token、bytes=2*hidden*element。
+    assert quant["flops_coeffs"] == {"Tq": 4 * 64}
+    assert quant["data_bytes_coeffs"] == {"Tq": 2 * 64 * 2}
+    # kv_size = num_kv_heads*head_dim = 4*16；写回字节 = 2*kv_size*element。
+    assert all(op["input_shapes"] == [["Tq", 64]]
+               and op["output_shapes"] == [["Tq", 64]] for op in copies)
+    assert all(op["data_bytes_coeffs"] == {"Tq": 2 * 64 * 2} for op in copies)
+    by_id = {op["op_id"]: op for op in ir["operators"]}
+    # QUANT 接层输入：生产者是 GATHER，边带 hidden 字节。
+    gather = next(op for op in ir["operators"]
+                  if op["op_type"] == "GATHER")
+    q_deps = [d for d in ir["dependencies"]
+              if d["dst_op_id"] == quant["op_id"]]
+    assert [(d["src_op_id"], d["always_bytes_coeffs"]) for d in q_deps] == \
+        [(gather["op_id"], {"Tq": 64 * 2})]
+    # 层首 RMSNORM 改吃量化输出（权重常驻边除外）。
+    rms = next(op for op in ir["operators"] if op["op_type"] == "RMSNORM")
+    assert {d["src_op_id"] for d in ir["dependencies"]
+            if d["dst_op_id"] == rms["op_id"]} == {quant["op_id"], -1}
+    # 写回接切分生产者：恰一条输入边、带 kv_size 字节。
+    for op in copies:
+        deps = [d for d in ir["dependencies"]
+                if d["dst_op_id"] == op["op_id"]]
+        assert [(d["src_op_id"], d["always_bytes_coeffs"]) for d in deps
+                if d["src_op_id"] >= 0] and all(
+            d["always_bytes_coeffs"] == {"Tq": 64 * 2} for d in deps)
+    # 顺序边：每个逐头 PAGED_ATTN 各一条 K、V 零字节边，按 kv 头命名。
+    attn_ids = {op["op_id"] for op in ir["operators"]
+                if op["op_type"] == "PAGED_ATTN"}
+    copy_ids = {op["op_id"] for op in copies}
+    order = [d for d in ir["dependencies"]
+             if d["src_op_id"] in copy_ids and d["dst_op_id"] in attn_ids]
+    assert sorted(d["tensor_id"] for d in order) == sorted(
+        [f"layer.0.k_cache.{kv}" for kv in range(4)]
+        + [f"layer.0.v_cache.{kv}" for kv in range(4)])
+    assert all(d["always_bytes_coeffs"] == {} for d in order)
+    # 写回自身在注意力锚之前（拓扑序：op_id 小于全部 PAGED_ATTN）。
+    assert max(copy_ids) < min(attn_ids)
+    assert all(by_id[i]["op_type"] == "MEM_COPY" for i in copy_ids)
 
 
 def test_skeleton_emit_pl_head_reads_it(

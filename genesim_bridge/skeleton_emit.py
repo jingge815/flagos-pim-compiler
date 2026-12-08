@@ -197,7 +197,7 @@ def _rope_cat(node) -> bool:
     return False
 
 
-def _classify(gm, compiled):
+def _classify(gm, compiled, num_heads: int, num_kv_heads: int):
     """一遍 FX 走查：锚点 → 算子素材，模式内节点 → internal 标记。
 
     模式内节点只可能是 mul/add：norm 的 eps 加与首乘、RoPE 的乘加、MoE
@@ -288,10 +288,18 @@ def _classify(gm, compiled):
                     "input_shapes": [["Tq"]],
                     "output_shapes": [["Tq", weight[1]]]}
         elif target == "aten.scaled_dot_product_attention.default":
+            # 注意力按 hf_config 头数展开：每头一条 PAGED_ATTN，GQA 的
+            # kv 头号按组映射（与 genesim 模板同式）。
             head_dim = shape[-1]
-            spec = {"op_type": "PAGED_ATTN", "layer": _node_layer(node),
-                    "input_shapes": [["Tq", head_dim], ["Tp+Tq", head_dim]],
-                    "output_shapes": [["Tq", head_dim]]}
+            layer = _node_layer(node)
+            group = num_heads // num_kv_heads
+            for h in range(num_heads):
+                anchors.append((node, {
+                    "op_type": "PAGED_ATTN", "layer": layer,
+                    "q_head_id": h, "kv_head_id": h // group,
+                    "input_shapes": [["Tq", head_dim],
+                                     ["Tp+Tq", head_dim]],
+                    "output_shapes": [["Tq", head_dim]]}))
         elif target == "aten.mul.Tensor" and node.name in norm_anchors:
             # RMSNORM：宽度取归一化作用维（qwen3 的 q/k norm 在 head_dim 上）。
             spec = {"op_type": "RMSNORM", "layer": _node_layer(node),
@@ -340,11 +348,14 @@ def _classify(gm, compiled):
 
 
 def _producer_ops(node, op_of, depth: int = 0) -> list[int]:
-    """实参回溯到锚算子：穿过内部与跳过节点，返回生产者 op_id 列表。"""
+    """实参回溯到锚算子：穿过内部与跳过节点，返回生产者 op_id 列表。
+
+    逐头展开后一个 FX 节点可对应多个锚算子（sdpa 逐头），返回全部。
+    """
     if depth > 32 or node is None or not hasattr(node, "name"):
         return []
     if node.name in op_of:
-        return [op_of[node.name]]
+        return list(op_of[node.name])
     if node.op != "call_function":
         return []
     found: list[int] = []
@@ -408,17 +419,22 @@ def emit_skeleton_ir(compiled, hf_config):
     """编译产物 → genesim 骨架 schema 的 IR 字典。
 
     operators 按 FX 节点序编号（分块的 lm_head 折叠为一个逻辑 GEMM），
-    依赖按 FX 数据流回溯加权重常驻边，模型身份与编译配置同源。
+    注意力按 hf_config 头数逐头展开，每层另合成 QUANT 与 K/V 两个
+    MEM_COPY（系数按 genesim 模板公式）；依赖按 FX 数据流回溯加权重
+    常驻边，模型身份与编译配置同源。
     """
     gm = compiled.prefill_gm
-    anchors = _classify(gm, compiled)
+    hidden = int(hf_config.hidden_size)
+    num_layers = int(hf_config.num_hidden_layers)
+    num_heads = int(hf_config.num_attention_heads)
+    num_kv_heads = int(getattr(
+        hf_config, "num_key_value_heads", None) or num_heads)
+    anchors = _classify(gm, compiled, num_heads, num_kv_heads)
 
     operators: list[dict] = []
     dependencies: list[dict] = []
     seen_edges: set[tuple[int, int]] = set()
-    op_of: dict[str, int] = {}
-    hidden = int(hf_config.hidden_size)
-    num_layers = int(hf_config.num_hidden_layers)
+    op_of: dict[str, list[int]] = {}
 
     # 模型入口：占位边界算子，按模板惯例并入首层组。
     operators.append(_mk_op(0, "MODEL_INPUT",
@@ -429,26 +445,81 @@ def emit_skeleton_ir(compiled, hf_config):
     groups: list[list[int]] = [[] for _ in range(num_layers)]
     groups[0].append(0)
     running_layer = 0
+    head_dim = int(getattr(hf_config, "head_dim", None)
+                   or hidden // num_heads)
+    kv_size = num_kv_heads * head_dim
+    quant_done: set[int] = set()
+    kv_writes: dict[str, tuple[int, int]] = {}
     for node, spec in anchors:
+        # 激活依赖的候选生产者：回溯实参到最近的锚算子。
+        arg_ids = [src_id for arg in _arg_nodes(node)
+                   for src_id in _producer_ops(arg, op_of)]
+        # 无层算子（嵌入、最终归一、输出头）按 FX 序并入当前层。
+        layer = spec.get("layer")
+        if layer is None:
+            layer = running_layer
+        # QUANT 合成锚：插在每层 input_layernorm（注意力归一）之前，即模板
+        # 的量化位置（层输入 → QUANT → RMSNORM）；非 GEMM 锚取不到显式层号，
+        # 层号从归一权重身份解析。
+        quant_layer = None
+        if spec["op_type"] == "RMSNORM":
+            norm_tid = _weight_tensor_id(spec["norm_weight"])
+            if (norm_tid is not None
+                    and norm_tid.endswith(".attention_norm.weight")):
+                quant_layer = int(norm_tid.split(".")[1])
+        if quant_layer is not None and quant_layer not in quant_done:
+            quant_done.add(quant_layer)
+            quant_id = len(operators)
+            operators.append(_mk_op(
+                quant_id, "QUANT", [["Tq", hidden]], [["Tq", hidden]],
+                flops_coeffs={"Tq": 4 * hidden},
+                data_bytes_coeffs={"Tq": 2 * hidden * _ELEMENT_BYTES}))
+            groups[quant_layer].append(quant_id)
+            layer_input = ("layer.0.embedding.output" if quant_layer == 0
+                           else f"layer.{quant_layer - 1}.output")
+            for src_id in arg_ids:
+                if (src_id, quant_id) in seen_edges:
+                    continue
+                seen_edges.add((src_id, quant_id))
+                dependencies.append(_mk_dep(
+                    src_id, quant_id, layer_input,
+                    always={"Tq": hidden * _ELEMENT_BYTES}))
+            arg_ids = [quant_id]  # 层首锚改接量化输出
+            # 层首锚（注意力归一）的层号用权重身份修正：running_layer 此刻
+            # 还停在上层，会把本层开头的算子错并进上一层组。
+            layer = quant_layer
+        # MEM_COPY 合成锚：切分生产者之后、层内首个逐头注意力之前。
+        if spec["op_type"] == "PAGED_ATTN" and node.name not in kv_writes:
+            writes = []
+            for name, arg in (("k", node.args[1]), ("v", node.args[2])):
+                copy_id = len(operators)
+                operators.append(_mk_op(
+                    copy_id, "MEM_COPY", [["Tq", kv_size]],
+                    [["Tq", kv_size]],
+                    data_bytes_coeffs={"Tq": 2 * kv_size * _ELEMENT_BYTES}))
+                groups[layer].append(copy_id)
+                for src_id in _producer_ops(arg, op_of):
+                    if (src_id, copy_id) in seen_edges:
+                        continue
+                    seen_edges.add((src_id, copy_id))
+                    dependencies.append(_mk_dep(
+                        src_id, copy_id, f"layer.{layer}.{name}_split",
+                        always={"Tq": kv_size * _ELEMENT_BYTES}))
+                writes.append(copy_id)
+            kv_writes[node.name] = (writes[0], writes[1])
+        running_layer = layer
         op_id = len(operators)
         extra = {k: spec[k] for k in
-                 ("device_hint", "semantic_role") if k in spec}
+                 ("device_hint", "semantic_role", "q_head_id", "kv_head_id")
+                 if k in spec}
         if spec.get("expert_id", -1) >= 0:
             extra["expert_id"] = spec["expert_id"]
             extra["moe_cost_role"] = "expert_work"
         op = _mk_op(op_id, spec["op_type"], spec["input_shapes"],
                     spec["output_shapes"], **extra)
         operators.append(op)
-        op_of[node.name] = op_id
-        # 无层算子（嵌入、最终归一、输出头）按 FX 序并入当前层。
-        layer = spec.get("layer")
-        if layer is None:
-            layer = running_layer
-        running_layer = layer
+        op_of.setdefault(node.name, []).append(op_id)
         groups[layer].append(op_id)
-        # 激活依赖：回溯实参到最近的锚算子。
-        arg_ids = [src_id for arg in _arg_nodes(node)
-                   for src_id in _producer_ops(arg, op_of)]
         for src_id in arg_ids:
             if src_id == op_id or (src_id, op_id) in seen_edges:
                 continue
@@ -456,6 +527,12 @@ def emit_skeleton_ir(compiled, hf_config):
             dependencies.append(_mk_dep(
                 src_id, op_id, node.name,
                 always=_bytes_coeffs(op["input_shapes"])))
+        # 顺序边：KV 缓存写完才能读，字节已记在 MEM_COPY 上。
+        if spec["op_type"] == "PAGED_ATTN":
+            kv_head = spec["kv_head_id"]
+            for src_id, name in zip(kv_writes[node.name], ("k", "v")):
+                dependencies.append(_mk_dep(
+                    src_id, op_id, f"layer.{layer}.{name}_cache.{kv_head}"))
         # 权重常驻边：GEMM 与 RMSNORM 都按图上权重的真实字节登记。
         weight_name = spec.get("weight_attr") or spec.get("norm_weight")
         if weight_name is not None:
@@ -471,13 +548,11 @@ def emit_skeleton_ir(compiled, hf_config):
     groups[-1].append(operators[-1]["op_id"])
 
     moe_experts = int(getattr(hf_config, "num_experts", 0) or 0)
-    num_heads = int(hf_config.num_attention_heads)
     ir = {
         "model_id": "",
         "num_layers": num_layers,
         "num_heads": num_heads,
-        "head_dim": int(getattr(hf_config, "head_dim", None)
-                        or hidden // num_heads),
+        "head_dim": head_dim,
         "hidden_size": hidden,
         "operators": operators,
         "dependencies": dependencies,
@@ -487,8 +562,7 @@ def emit_skeleton_ir(compiled, hf_config):
         "hf_repo_url": "",
         "model_type": str(hf_config.model_type),
         "vocab_size": vocab,
-        "num_kv_heads": int(getattr(
-            hf_config, "num_key_value_heads", None) or num_heads),
+        "num_kv_heads": num_kv_heads,
         "execution_dtype": "float16",
         "tie_word_embeddings": bool(
             getattr(hf_config, "tie_word_embeddings", False)),
