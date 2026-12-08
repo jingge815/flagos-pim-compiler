@@ -116,6 +116,12 @@ def _mlir_translate() -> Path:
     return flagtree_prefix() / "llvm-7d5de303" / "bin" / "mlir-translate"
 
 
+# 指纹要覆盖的内核源文件：kernel_src 是 A 路，oplevel_* 是 B 路。漏掉后两份时，
+# 改了 convert 类型表或 eltwise dtype 也不会让指纹失效。
+_FINGERPRINT_SOURCE_FILES = ("kernel_src.py", "oplevel_kernel.py",
+                             "oplevel_emitter.py")
+
+
 def _compiler_fingerprint() -> str:
     """内核源码与降级工具链的指纹，让缓存随编译器一起失效。
 
@@ -124,9 +130,7 @@ def _compiler_fingerprint() -> str:
     请求可能命中旧内核编出来的产物——形状相关的逻辑再改一次就会踩到。
     """
     digest = hashlib.sha256()
-    # 生成 IR 的源文件都要入摘要：kernel_src 是 A 路，oplevel_* 是 B 路。
-    # 漏掉后两份时，改了 convert 类型表或 eltwise dtype 也不会让缓存失效。
-    for name in ("kernel_src.py", "oplevel_kernel.py", "oplevel_emitter.py"):
+    for name in _FINGERPRINT_SOURCE_FILES:
         digest.update(Path(__file__).with_name(name).read_bytes())
     # 工具链本身也是编译器的一部分：pass 改了，同一份 TTIR 会降出不同的 C。
     # 降级 pass 编进两份产物：`triton-opt` 给离线编译用，`libtriton.so` 是
@@ -136,6 +140,32 @@ def _compiler_fingerprint() -> str:
         if tool is not None and tool.is_file():
             stat = tool.stat()
             digest.update(f"{tool}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+    return digest.hexdigest()[:16]
+
+
+def _content_digest(path: Path) -> str:
+    """流式计算文件内容 sha256，十六进制串定长，拼接进摘要无歧义。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _bundle_identity_fingerprint() -> str:
+    """束身份原料用的算子编译器指纹：只按文件内容，跨机重算一致。
+
+    `_compiler_fingerprint` 掺了工具链文件的 st_mtime_ns，重装工具链即漂移，
+    只配给编译缓存键。束身份要求同一份源码与工具链在任何机器上得到同一
+    身份（需求第四章），这里只拼各文件内容的 sha256，不含路径与时间戳。
+    """
+    digest = hashlib.sha256()
+    for name in _FINGERPRINT_SOURCE_FILES:
+        digest.update(
+            _content_digest(Path(__file__).with_name(name)).encode())
+    for tool in (triton_opt_path(), _loaded_libtriton()):
+        if tool is not None and tool.is_file():
+            digest.update(_content_digest(tool).encode())
     return digest.hexdigest()[:16]
 
 

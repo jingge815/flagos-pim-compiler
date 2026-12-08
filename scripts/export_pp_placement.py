@@ -4,7 +4,6 @@
 链路：模型权重（注册表加载器）+ ShardStrategy
         → compile_llama2（图编译，给每个权重标注 PIMTensorSpec）
         → export_placement_to_genesim（读 shard_map，写 device_hint 和 dpu_id）
-        → GeneSim 的 scheduler.compiler_placement_file
 
 用法（先 source paths.json 里的 pytorch_env_script）：
 
@@ -263,8 +262,8 @@ def main() -> None:
 
     print(f"\n产物:\n  {out_ir}\n  {sidecar_path}")
     print(
-        "\n在 GeneSim 配置里加一行即可生效:\n"
-        f"  scheduler.compiler_placement_file: \"{sidecar_path}\""
+        "\n消费这份产物请用主链 run_full_pipeline 产束后配置:\n"
+        "  scheduler.product_bundle: <束目录（bundle.json 所在）>"
     )
 
 

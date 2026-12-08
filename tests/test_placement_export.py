@@ -1381,10 +1381,34 @@ def test_simulation_step_rejects_a_stale_sidecar(tmp_path, monkeypatch) -> None:
             "pimir_sha256": "0" * 64,
         }},
     }))
+    from genesim_bridge.product_bundle import (
+        ProductBundle, compute_lineage_id)
+
+    sidecar_data = json.loads(sidecar.read_text())
+    sidecar_data["requires_pimir"] = True
+    sidecar_data["hw_budget"] = {
+        "mram_bytes_per_dpu": 8 * 1024 ** 3,
+        "sys_reserve_bytes": 64 * 1024 ** 2, "align": 64}
+    bundle = ProductBundle(tmp_path / "products", "stale")
+    (bundle.dir / "llama2_7b_placement.json").write_text(
+        json.dumps(sidecar_data))
+    (bundle.dir / "entry.ir").write_text(json.dumps(
+        {"operators": [{"op_id": 4, "op_type": "GEMM"}]}))
+    (bundle.dir / "ext.json").write_text("{}")
+    for name in ("llama2_7b_placement.json", "entry.ir", "ext.json"):
+        bundle.register_member(name)
+    inputs = {"model_id": "m", "ir_fingerprint": "f" * 64,
+              "compile_params": {"num_stages": 1},
+              "opcompiler_fingerprint": "c"}
+    bundle_dir = bundle.finalize(
+        lineage_id=compute_lineage_id(**inputs), lineage_inputs=inputs,
+        entry_ir="entry.ir",
+        placement="llama2_7b_placement.json",
+        extensions="ext.json")
     config = tmp_path / "conf" / "conf.yaml"
     config.parent.mkdir()
     config.write_text(
-        "scheduler:\n  compiler_placement_file: models/llama2_7b_placement.json\n")
+        f"scheduler:\n  product_bundle: {bundle_dir}\n")
 
     monkeypatch.setattr(pipeline, "_genesim_sim_command", lambda *a, **k: ["true"])
     monkeypatch.setattr(pipeline, "_run", lambda *a, **k: None)
@@ -1392,7 +1416,7 @@ def test_simulation_step_rejects_a_stale_sidecar(tmp_path, monkeypatch) -> None:
     summary.parent.mkdir()
     summary.write_text(json.dumps({"total_time_s": 1.0, "throughput_tokens_per_s": 1.0}))
 
-    with pytest.raises(StepFailed, match="pimir_sha256"):
+    with pytest.raises(StepFailed, match="哈希不符"):
         pipeline.step_e_simulate(
             tmp_path, "conf.yaml", tmp_path / "logs", label="pytest")
 
