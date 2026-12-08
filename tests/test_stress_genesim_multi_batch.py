@@ -17,7 +17,8 @@ from scripts.stress_genesim_multi_batch import write_report
 
 def _row(run_id: str) -> dict:
     return {
-        "run_id": run_id, "group": "p2", "sidecar": "stress_b8s16",
+        "run_id": run_id, "group": "p2", "fixture": "b8s16",
+        "bundle": "0123abcd0123abcd",
         "N": 10, "inflight": 8, "note": "note", "verdict": "PASS",
         "wall_s": 1.0, "rss_mb": 2.0, "merged_op_events": 3,
         "merged_req_execs": 3, "observed_inflight": 8,
@@ -39,14 +40,14 @@ def test_report_carries_retire_and_rename_notes(tmp_path: Path):
         assert name in report
 
 
-def test_report_table_keeps_11_columns(tmp_path: Path):
+def test_report_table_keeps_12_columns(tmp_path: Path):
     (tmp_path / "results.jsonl").write_text(
         json.dumps(_row("p2_ragged_n80")) + "\n")
     report = write_report(tmp_path).read_text()
-    header = ("| 运行 | sidecar | N | inflight | 判定 | 墙钟s | RSSMB | "
+    header = ("| 运行 | 夹具 | 束 | N | inflight | 判定 | 墙钟s | RSSMB | "
               "合并事件 | 省掉执行 | 峰值inflight | 备注 |")
     assert header in report
-    assert "| p2_ragged_n80 | stress_b8s16 | 10 | 8 | PASS |" in report
+    assert "| p2_ragged_n80 | b8s16 | 0123abcd0123abcd | 10 | 8 | PASS |" in report
 
 
 def test_driver_free_of_deleted_microbatch_knob_references():

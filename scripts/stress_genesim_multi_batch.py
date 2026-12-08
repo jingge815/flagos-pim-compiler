@@ -139,7 +139,6 @@ class Job:
     group: str
     fixture: FixtureSpec
     trace: TraceSpec
-    microbatch: int = 1
     inflight: int = 8
     expect: str = "pass"             # pass | fail
     fail_pattern: str = ""           # expect=fail 时必须在日志里命中的报错片段
@@ -172,15 +171,12 @@ def build_jobs(quick: bool) -> list[Job]:
             note="B=1 宽并发，规模线性度") for n in n_p1
     ]
     jobs += [
-        Job(f"p2_m{m}", "p2", FIXTURES["b8s16"], std_trace(n_p2), microbatch=m,
-            note=f"m 扫描（exec_limit=8）") for m in (1, 2, 4, 8)
-    ] + [
-        Job("p2_m8_ragged", "p2", FIXTURES["b8s16"], ragged_trace(n_p2), microbatch=8,
+        Job("p2_ragged_merge", "p2", FIXTURES["b8s16"], ragged_trace(n_p2),
             note="长短混流下的合并计费"),
-        Job("p2_ragged_n80", "p2", FIXTURES["b8s16"], ragged_trace(80), microbatch=8,
+        Job("p2_ragged_n80", "p2", FIXTURES["b8s16"], ragged_trace(80),
             note="ragged 中点（定标曲线形状）"),
-        Job("p2_m4_decmix", "p2", FIXTURES["b8s16"],
-            TraceSpec(num_requests=n_p2, decode_ratio=0.3), microbatch=4,
+        Job("p2_decmix", "p2", FIXTURES["b8s16"],
+            TraceSpec(num_requests=n_p2, decode_ratio=0.3),
             note="30% decode-only 混流"),
         Job("neg_c3_if32", "p2", FIXTURES["b8s16"], std_trace(40), inflight=32,
             expect="fail", fail_pattern="仿真并发超出编译期并发蓝图",
@@ -192,19 +188,19 @@ def build_jobs(quick: bool) -> list[Job]:
             note="C4：单请求 80 token 超包络"),
     ]
     jobs += [
-        Job("p3_heavy_m8", "p3", FIXTURES["b8s64"], ragged_trace(n_p3),
-            microbatch=8, inflight=64, timeout_s=90 * 60,
-            note="重载长跑：B=8/64 槽/m=8/ragged"),
+        Job("p3_heavy", "p3", FIXTURES["b8s64"], ragged_trace(n_p3),
+            inflight=64, timeout_s=90 * 60,
+            note="重载长跑：B=8/64 槽/ragged"),
         # MoE exact dispatch：30B 真权重，算子量是 llama 的 11 倍，档位缩小。
-        Job("p4_probe_n10", "p4", FIXTURES["qwen3_30b"], std_trace(10), microbatch=8,
+        Job("p4_probe_n10", "p4", FIXTURES["qwen3_30b"], std_trace(10),
             timeout_s=20 * 60, note="MoE exact 探针定锚"),
-        Job("p4_m8_n40", "p4", FIXTURES["qwen3_30b"], std_trace(40), microbatch=8,
+        Job("p4_n40", "p4", FIXTURES["qwen3_30b"], std_trace(40),
             timeout_s=60 * 60, note="MoE exact 规模档"),
-        Job("p4_ragged_n10", "p4", FIXTURES["qwen3_30b"], ragged_trace(10), microbatch=8,
+        Job("p4_ragged_n10", "p4", FIXTURES["qwen3_30b"], ragged_trace(10),
             timeout_s=60 * 60, note="MoE exact ragged 混流（3h 仍超，边界档）"),
         Job("p4_ragged_lite", "p4", FIXTURES["qwen3_30b"],
             TraceSpec(num_requests=10, avg_input_len=8, avg_output_len=12),
-            microbatch=8, timeout_s=150 * 60,
+            timeout_s=150 * 60,
             note="MoE exact 轻量 ragged（out~12 控 token 量）"),
     ]
     return jobs
@@ -309,11 +305,8 @@ def assert_summary(job: Job, run_dir: Path) -> dict:
             moe.get("execution") == "exact_dispatch")
     elif sidecar_bs > 1:
         checks["B>1 有物理组合并"] = s.get("merged_op_events", 0) > 0
-        checks["张量合并开关==m>1"] = s.get(
-            "cross_request_tensor_batching") == (job.microbatch > 1)
     else:
         checks["B=1 零合并事件"] = s.get("merged_op_events", 0) == 0
-        checks["B=1 张量合并关"] = s.get("cross_request_tensor_batching") is False
     failed = [k for k, ok in checks.items() if not ok]
     if failed:
         raise StepFailed(f"summary 判据未过：{failed}；summary={s}")
@@ -407,12 +400,26 @@ def row_of(job: Job, **extra) -> dict:
         "run_id": job.run_id, "group": job.group,
         "fixture": job.fixture.name,
         "bundle": (job.bundle.name if job.bundle is not None else ""),
-        "N": job.trace.num_requests, "m": job.microbatch,
+        "N": job.trace.num_requests,
         "inflight": job.inflight, "note": job.note,
     }
     row.update(extra)
     return row
 
+
+# 2026-12-04 删 m 旋钮的档案收口记录。REPORT.md 每次整体重写，退役与
+# 改名说明必须在 write_report 里生成，手写会被下次重出吞掉。
+ARCHIVE_NOTES = (
+    "",
+    "## 档位退役与改名（2026-12-04，删 m 旋钮收口）",
+    "",
+    "- 退役并删除目录：p2_m1、p2_m2、p2_m4、p2_m8（m 扫描四档，tok/s 全落 "
+    "625.97–629.92 同带，证明旋钮只改记账不改行为）、neg_c5_m16（C5 检查"
+    "随 m 删除退役，拒绝路径由 C3/C4 单测与负例档守护）。",
+    "- 档名去 m 词元：p2_m8_ragged→p2_ragged_merge、p2_m4_decmix→"
+    "p2_decmix、p3_heavy_m8→p3_heavy、p4_m8_n40→p4_n40，场景覆盖不变。",
+    "- 存档 conf.yaml 全量去除 m 配置键。",
+)
 
 def write_report(runs_root: Path) -> Path:
     """把 results.jsonl 汇成 markdown 表（只含可信列）。"""
@@ -422,18 +429,19 @@ def write_report(runs_root: Path) -> Path:
     rows = list({r["run_id"]: r for r in rows}.values())
     lines = ["# 多 batch 压测结果（GeneSim 载体）", "",
              "可信维度：墙钟/峰值 RSS/计数/契约判据。仿真绝对延迟不在此表。", ""]
-    header = ("| 运行 | 夹具 | 束 | N | m | inflight | 判定 | 墙钟s | RSSMB | "
+    header = ("| 运行 | 夹具 | 束 | N | inflight | 判定 | 墙钟s | RSSMB | "
               "合并事件 | 省掉执行 | 峰值inflight | 备注 |")
     lines.append(header)
-    lines.append("|" + "---|" * 13)
+    lines.append("|" + "---|" * 12)
     for r in rows:
         lines.append(
             f"| {r['run_id']} | {r.get('fixture', '')} | {r.get('bundle', '')} "
-            f"| {r['N']} | {r['m']} | "
+            f"| {r['N']} | "
             f"{r['inflight']} | {r['verdict']} | {r.get('wall_s', '')} | "
             f"{r.get('rss_mb', '')} | {r.get('merged_op_events', '')} | "
             f"{r.get('merged_req_execs', '')} | "
             f"{r.get('observed_inflight', '')} | {r['note']} |")
+    lines.extend(ARCHIVE_NOTES)
     out = runs_root / "REPORT.md"
     out.write_text("\n".join(lines) + "\n")
     return out
@@ -465,7 +473,7 @@ def main() -> None:
     jobs = build_jobs(args.quick)
     if args.list:
         for j in jobs:
-            print(f"{j.group:3s} {j.run_id:18s} m={j.microbatch} "
+            print(f"{j.group:3s} {j.run_id:18s} "
                   f"if={j.inflight} N={j.trace.num_requests} "
                   f"{j.expect:4s} {j.note}")
         return
