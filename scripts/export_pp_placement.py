@@ -203,6 +203,60 @@ def resolve_strategy(
     return strategy, num_dpus, plan
 
 
+def export_compiled(compiled, strategy, *, artifact: str, ir_path: Path,
+                    out_dir: Path, hw, hardware, plan=None,
+                    measure_kernel_tiles=False,
+                    emit_whole_graph=False) -> dict:
+    """复用已编译产物做放置导出：CLI main 与整图单链的公共导出段。
+
+    run_full_pipeline 的整图单链把 [A] 步进程内编译的产物直接传进来，
+    不再起子进程重编一遍（编译产物不可跨进程序列化，复用只能进程内）。
+    """
+    if compiled.moe_execution:
+        print(f"MoE 执行语义: {compiled.moe_execution}")
+    fusion = _fuse_for_placement(compiled.prefill_gm)
+    print(f"GeneSim 代价评估融合: {fusion}")
+
+    out_ir = out_dir / f"{artifact}_{strategy.name}_placed.ir"
+    sidecar_path = out_dir / f"{artifact}_{strategy.name}_placement.json"
+    sidecar = export_placement_to_genesim(
+        compiled.prefill_gm, ir_path, out_ir, sidecar_path,
+        dtype="float16",
+        hardware=hardware,
+        measure_kernel_tiles=measure_kernel_tiles,
+        # GeneSim 给了方案就把它的 Cluster 映射原样带进 sidecar，往返用同一份声明。
+        dpu_to_cluster=plan.dpu_to_cluster if plan is not None else None,
+        # 非 GEMM 算子按所在层钉到该层流水段的第一台 DPU。
+        strategy=strategy,
+        # KV 规格决定哪些算子读的是 KV 区，随 sidecar 传给 GeneSim 选每字节周期。
+        kv_specs=compiled.kv_specs,
+        # 执行语义由编译配置决定，随 sidecar 交给仿真侧独立核对。
+        moe_execution=compiled.moe_execution or None,
+        # 并发契约随 sidecar 跨仓：数值从编译结果提取，GeneSim 加载时核对。
+        compiled=compiled,
+        # 容量契约随 sidecar 回传，GeneSim 核对两侧是同一份预算。
+        hw_budget=hw,
+        emit_whole_graph=emit_whole_graph,
+    )
+
+    # 按 stage 汇总，便于肉眼核对流水段和 DPU 的对应关系。一个 GEMM 可能切在多台
+    # DPU 上（TP 宽度 > 1），每台参与的 DPU 都记一次，而不是只数代表 DPU。
+    gemm_count, bpath_count, by_dpu = count_sidecar_classes(sidecar)
+    report_capacity(compiled, sidecar)
+    print(f"\n放置的 GEMM 算子数: {gemm_count}")
+    print(f"带 pim mlir 的算子级节点数: {bpath_count}")
+    print("每台 DPU 承担的 GEMM 分片数:")
+    for dpu_id in sorted(by_dpu):
+        print(f"  dpu{dpu_id}: {by_dpu[dpu_id]}")
+
+    print(f"\n产物:\n  {out_ir}\n  {sidecar_path}")
+    print(
+        "\n在 GeneSim 配置里加一行即可生效:\n"
+        f"  scheduler.compiler_placement_file: \"{sidecar_path}\""
+    )
+    return sidecar
+
+
 def main() -> None:
     args = parse_args()
     model_dir = Path(args.model_dir) if args.model_dir else llama2_7b_model_dir()
@@ -232,48 +286,11 @@ def main() -> None:
         model, strategy, prefill_seq_len=PREFILL_SEQ_LEN, max_seq=MAX_SEQ,
         hw=hw, hardware=hardware, **concurrency_kwargs(args),
     )
-    if compiled.moe_execution:
-        print(f"MoE 执行语义: {compiled.moe_execution}")
-    fusion = _fuse_for_placement(compiled.prefill_gm)
-    print(f"GeneSim 代价评估融合: {fusion}")
-
-    out_ir = out_dir / f"{arch.artifact}_{strategy.name}_placed.ir"
-    sidecar_path = out_dir / f"{arch.artifact}_{strategy.name}_placement.json"
-    sidecar = export_placement_to_genesim(
-        compiled.prefill_gm, ir_path, out_ir, sidecar_path,
-        dtype="float16",
-        hardware=hardware,
+    export_compiled(
+        compiled, strategy, artifact=arch.artifact, ir_path=ir_path,
+        out_dir=out_dir, hw=hw, hardware=hardware, plan=plan,
         measure_kernel_tiles=args.measure_kernel_tiles,
-        # GeneSim 给了方案就把它的 Cluster 映射原样带进 sidecar，往返用同一份声明。
-        dpu_to_cluster=plan.dpu_to_cluster if plan is not None else None,
-        # 非 GEMM 算子按所在层钉到该层流水段的第一台 DPU。
-        strategy=strategy,
-        # KV 规格决定哪些算子读的是 KV 区，随 sidecar 传给 GeneSim 选每字节周期。
-        kv_specs=compiled.kv_specs,
-        # 执行语义由编译配置决定，随 sidecar 交给仿真侧独立核对。
-        moe_execution=compiled.moe_execution or None,
-        # 并发契约随 sidecar 跨仓：数值从编译结果提取，GeneSim 加载时核对。
-        compiled=compiled,
-        # 容量契约随 sidecar 回传，GeneSim 核对两侧是同一份预算。
-        hw_budget=hw,
-        emit_whole_graph=args.emit_whole_graph,
-    )
-
-    # 按 stage 汇总，便于肉眼核对流水段和 DPU 的对应关系。一个 GEMM 可能切在多台
-    # DPU 上（TP 宽度 > 1），每台参与的 DPU 都记一次，而不是只数代表 DPU。
-    gemm_count, bpath_count, by_dpu = count_sidecar_classes(sidecar)
-    report_capacity(compiled, sidecar)
-    print(f"\n放置的 GEMM 算子数: {gemm_count}")
-    print(f"带 pim mlir 的算子级节点数: {bpath_count}")
-    print("每台 DPU 承担的 GEMM 分片数:")
-    for dpu_id in sorted(by_dpu):
-        print(f"  dpu{dpu_id}: {by_dpu[dpu_id]}")
-
-    print(f"\n产物:\n  {out_ir}\n  {sidecar_path}")
-    print(
-        "\n在 GeneSim 配置里加一行即可生效:\n"
-        f"  scheduler.compiler_placement_file: \"{sidecar_path}\""
-    )
+        emit_whole_graph=args.emit_whole_graph)
 
 
 if __name__ == "__main__":

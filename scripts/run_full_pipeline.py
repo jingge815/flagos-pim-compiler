@@ -33,11 +33,18 @@ sidecar 与仿真配置逐段核对。
     # Qwen3-MoE：模型目录决定架构、产物名与仿真配置
     python scripts/run_full_pipeline.py --model-dir <模型目录> --num-stages 2
 
+    # 缺省就是整图单链：[A] 自产骨架（进程内编译一次，bcd 复用同一次编译
+    # 产物导出整图三件）→ 整图仿真 → compare_whole_graph 六组对账。
+    # --whole-graph 是等价缺省的无害别名；上面的链路图 (A)(A2) 属旧链。
+    # 旧链（model_parser 骨架 + a2 精化 + results_pimir + 可选 A/B）用
+    # --legacy 显式启用，与 --whole-graph 互斥：
+    python scripts/run_full_pipeline.py --num-stages 4 --legacy
+
     # 只想快速验证接线、不跑完整仿真：
     python scripts/run_full_pipeline.py --num-stages 4 --skip-simulation
 
-    # A/B 对照：同一份 sidecar，关掉本地分片形状再跑一次
-    python scripts/run_full_pipeline.py --num-stages 4 --ab-compare
+    # A/B 对照：同一份 sidecar，关掉本地分片形状再跑一次（旧链专属）
+    python scripts/run_full_pipeline.py --num-stages 4 --legacy --ab-compare
 
 CEVA 后端（我方 GML/bin 走厂商 GC 与 CEVA 仿真）：
 
@@ -187,12 +194,14 @@ def _emit_self_skeleton(
     num_stages: int, num_dpus: int,
     num_request_slots: Optional[int] = None,
     batch_size: Optional[int] = None,
+    build: Optional[dict] = None,
 ) -> Path:
     """编译器仓自产骨架：进程内编译一次，从 FX 图发射 genesim schema 的 IR。
 
     整图模式的 (A) 步骤用这条路径替代 genesim 的 model_parser，去掉对仿真器
     仓前端的调用依赖；编译参数与 export_pp_placement 同源（seq 包络与并发
-    旋钮），骨架产物落 out_ir 供 [0]/[B+C+D] 消费。
+    旋钮），骨架产物落 out_ir 供 [0]/[B+C+D] 消费。给了 build 就把编译产物
+    装进去，[B+C+D] 进程内复用这份产物导出，不再重编一遍（L6）。
     """
     import argparse
 
@@ -220,6 +229,9 @@ def _emit_self_skeleton(
     compiled = compile_llama2(
         model, strategy, prefill_seq_len=PREFILL_SEQ_LEN, max_seq=MAX_SEQ,
         hw=hw, hardware=hardware, **concurrency_kwargs(args))
+    if build is not None:
+        build.update(compiled=compiled, strategy=strategy, hw=hw,
+                     hardware=hardware)
     ir = emit_skeleton_ir(compiled, model.config)
     out_ir.parent.mkdir(parents=True, exist_ok=True)
     out_ir.write_text(json.dumps(ir, indent=2))
@@ -235,11 +247,13 @@ def step_a_model_ir(
     batch_size: Optional[int] = None,
     num_stages: int = 1,
     num_dpus: int = 8,
+    build: Optional[dict] = None,
 ) -> Path:
     """(A) 从 HF config 生成 GeneSim 图骨架，核对模型身份与投影身份。
 
     整图模式（whole_graph=True）改由编译器仓从编译产物自产骨架，不再
-    subprocess 调 genesim 的 model_parser；旧链模式保持原样。
+    subprocess 调 genesim 的 model_parser；旧链模式保持原样。给了 build
+    就把编译产物装进去供 [B+C+D] 进程内复用（整图单链 L6）。
     """
     models_dir = Path(out_dir) if out_dir is not None else genesim / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
@@ -249,7 +263,8 @@ def step_a_model_ir(
         _emit_self_skeleton(
             model_dir, arch, ir_path,
             num_stages=num_stages, num_dpus=num_dpus,
-            num_request_slots=num_request_slots, batch_size=batch_size)
+            num_request_slots=num_request_slots, batch_size=batch_size,
+            build=build)
     else:
         print(f"\n[A] HuggingFace config → GeneSim 图骨架 IR（model_type={model_type}）")
         # 图编译器统一以 fp16 加载执行；检查点声明 bf16 时，若不告诉 parser 执行
@@ -1740,6 +1755,7 @@ def step_bcd_export(
     num_request_slots: Optional[int] = None,
     batch_size: Optional[int] = None,
     whole_graph: bool = False,
+    build: Optional[dict] = None,
 ) -> Path:
     """(B)(C)(D) 图编译 + 算子编译 + 导出 sidecar，核对各类字段都写了。
 
@@ -1747,27 +1763,46 @@ def step_bcd_export(
     模型类型、加载器与产物名都从架构注册表派生，不再固定 Llama2。
     `ir_path`/`out_dir` 给了就用本次运行的图骨架与专属产物目录，不写共享位置。
     `num_request_slots` 把 --max-requests 映射进编译并发（B 一个旋钮穿全链）。
+    `build` 装着 [A] 自产骨架时的编译产物：给了就进程内复用导出（整图单链
+    L6，不再起子进程重编），空值走原子进程路径。
     """
     print("\n[B+C+D] 图编译 → 算子编译（真实分块）→ placement sidecar")
-    strategy_args = (
-        ["--partition-plan", str(plan_path)] if plan_path is not None
-        else ["--num-stages", str(num_stages), "--num-dpus", str(num_dpus)]
-    )
     if num_request_slots is not None:
         print(f"    编译并发槽位 num_request_slots={num_request_slots}"
               "（来自 --max-requests 映射；超出 MRAM 容量时编译器封顶并告警）")
-    export_cmd = ["python", "scripts/export_pp_placement.py",
-                  "--model-dir", str(model_dir), *strategy_args,
-                  "--measure-kernel-tiles",
-                  *bcd_export_extra_args(num_request_slots, batch_size)]
-    if whole_graph:
-        export_cmd.append("--emit-whole-graph")
-    if ir_path is not None:
-        export_cmd += ["--ir", str(ir_path)]
-    if out_dir is not None:
-        Path(out_dir).mkdir(parents=True, exist_ok=True)
-        export_cmd += ["--out-dir", str(out_dir)]
-    _run(export_cmd, cwd=_REPO_ROOT, log_path=log_dir / "bcd_export.log")
+    if build:
+        # L6 整图单链：复用 [A] 的编译产物进程内导出；策略就是编译时用的
+        # 那份（放置钉层与编译同源自洽），Cluster 映射仍按 [0] 的方案带。
+        from contracts.partition_plan import PartitionPlan
+        from scripts.export_pp_placement import export_compiled
+
+        if out_dir is not None:
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+        plan = (PartitionPlan.read(Path(plan_path))
+                if plan_path is not None else None)
+        export_compiled(
+            build["compiled"], build["strategy"], artifact=arch.artifact,
+            ir_path=Path(ir_path), out_dir=Path(out_dir), hw=build["hw"],
+            hardware=build["hardware"], plan=plan,
+            measure_kernel_tiles=True, emit_whole_graph=True)
+    else:
+        strategy_args = (
+            ["--partition-plan", str(plan_path)] if plan_path is not None
+            else ["--num-stages", str(num_stages),
+                  "--num-dpus", str(num_dpus)]
+        )
+        export_cmd = ["python", "scripts/export_pp_placement.py",
+                      "--model-dir", str(model_dir), *strategy_args,
+                      "--measure-kernel-tiles",
+                      *bcd_export_extra_args(num_request_slots, batch_size)]
+        if whole_graph:
+            export_cmd.append("--emit-whole-graph")
+        if ir_path is not None:
+            export_cmd += ["--ir", str(ir_path)]
+        if out_dir is not None:
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            export_cmd += ["--out-dir", str(out_dir)]
+        _run(export_cmd, cwd=_REPO_ROOT, log_path=log_dir / "bcd_export.log")
 
     models_dir = Path(out_dir) if out_dir is not None else genesim_models_dir()
     tp_width = num_dpus // num_stages
@@ -3051,9 +3086,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ab-compare", action="store_true",
                         help="额外跑一次关掉本地分片形状的对照，输出比值")
     parser.add_argument("--whole-graph", action="store_true",
-                        help="导出时随 sidecar 产整图两件与成本报告，同一负载"
-                             "双跑旧链路（results_pimir）与整图链路"
-                             "（results_whole），并跑 compare_whole_graph 对账")
+                        help="无害别名：整图单链已是缺省行为，保留兼容旧命令；"
+                             "与 --legacy 互斥")
+    parser.add_argument("--legacy", action="store_true",
+                        help="开旧链：step_a 调 genesim model_parser、a2 精化、"
+                             "旧链仿真腿（results_pimir）与可选 A/B 对比；"
+                             "与 --whole-graph 互斥")
     parser.add_argument("--log-dir", default=None,
                         help="日志目录，默认 <repo>/test-results/full-pipeline")
     parser.add_argument(
@@ -3063,7 +3101,10 @@ def parse_args() -> argparse.Namespace:
             "用于对照：验证走方案与直接给段数产出的 sidecar 语义相同。"
         ),
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.whole_graph and args.legacy:
+        parser.error("--whole-graph 已是缺省行为，不能与 --legacy 同传")
+    return args
 
 
 def main() -> int:
@@ -3123,12 +3164,17 @@ def main() -> int:
         print(f"  MoE 执行语义: {moe_execution}")
     print("=" * 78)
 
+    # 整图单链是缺省行为：--legacy 才开旧链，--whole-graph 仅为兼容别名。
+    whole_graph = not args.legacy
+    # [A] 进程内编译的产物装进 self_build，bcd 复用它导出（L6 单次编译）。
+    self_build: dict = {}
     try:
         ir_path = step_a_model_ir(
             genesim, model_dir, run_dir, model_type, arch, moe_execution,
-            out_dir=artifacts_dir, whole_graph=args.whole_graph,
+            out_dir=artifacts_dir, whole_graph=whole_graph,
             num_request_slots=args.max_requests, batch_size=args.batch_size,
-            num_stages=args.num_stages, num_dpus=args.num_dpus)
+            num_stages=args.num_stages, num_dpus=args.num_dpus,
+            build=self_build)
         plan_path = None
         if not args.no_pu_mapping:
             plan_path = step_zero_pu_mapping(
@@ -3141,14 +3187,14 @@ def main() -> int:
             ir_path=ir_path, out_dir=artifacts_dir,
             num_request_slots=args.max_requests,
             batch_size=args.batch_size,
-            whole_graph=args.whole_graph,
+            whole_graph=whole_graph, build=self_build,
         )
         # 精化放在放置导出之后：融合清单随放置 sidecar 一起去，先跑就没有它。
         # 整图模式（T8-1）是单一产链：a2 精化只服务旧链仿真腿，这里跳过；
         # 整图三件已随 bcd 落盘，整图腿的校验用 bcd 的放置 IR（与骨架同
         # 结构指纹）。
         whole_paths = None
-        if args.whole_graph:
+        if whole_graph:
             registered = json.loads(placement.read_text())["whole_graph"]
             whole_paths = (Path(registered["prefill_path"]),
                            Path(registered["decode_path"]))
@@ -3156,7 +3202,7 @@ def main() -> int:
         if args.skip_simulation:
             # 只跑到 sidecar 也必须做覆盖校验：跳过仿真后没有 trace 可查，
             # 缺条目的设备算子会随流水线"成功"退出而完全不可见。
-            audit_ir = ir_path if args.whole_graph else (
+            audit_ir = ir_path if whole_graph else (
                 step_a2_refine_pimir_ir(
                     genesim, ir_path, run_dir, arch.artifact,
                     placement=placement, out_dir=artifacts_dir))
@@ -3179,7 +3225,7 @@ def main() -> int:
                 f"没有对应的 GeneSim 配置 conf/{sim_config_name}。"
                 f"当前只为部分策略准备了配置，可参照已有文件新建一份。"
             )
-        if args.whole_graph:
+        if whole_graph:
             # T8-1 单链：整图模式只跑整图腿（旧链腿与 A/B 属旧通道），仿真
             # 后直接对账；校验 IR 用 bcd 的放置 IR（与骨架同结构指纹）。
             placed_ir = _placed_ir_of(placement) or ir_path
@@ -3201,7 +3247,7 @@ def main() -> int:
                  cwd=_REPO_ROOT, log_path=run_dir / "compare_whole_graph.log")
             print(f"    对账报告: {run_dir / 'whole_graph_compare.json'}")
         else:
-            # 旧通道（T8-1 保留）：a2 精化 + 旧链仿真腿 + 可选 A/B。
+            # 旧通道（--legacy）：a2 精化 + 旧链仿真腿 + 可选 A/B。
             pimir_ir = step_a2_refine_pimir_ir(
                 genesim, ir_path, run_dir, arch.artifact, placement=placement,
                 out_dir=artifacts_dir)

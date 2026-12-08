@@ -791,7 +791,8 @@ def test_skip_simulation_runs_the_coverage_audit(tmp_path, monkeypatch) -> None:
         decode_steps=1, num_stages=2, num_dpus=4,
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
-        whole_graph=False, log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        whole_graph=False, legacy=True,
+        log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
         batch_size=None, arrival_interval_ns=None,
     )
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
@@ -2042,7 +2043,8 @@ def _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch):
         decode_steps=1, num_stages=2, num_dpus=4,
         model_dir=str(tmp_path / "model"),
         max_requests=1, skip_simulation=True, ab_compare=False,
-        whole_graph=False, log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        whole_graph=False, legacy=True,
+        log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
         batch_size=None, arrival_interval_ns=None,
     )
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
@@ -3536,8 +3538,12 @@ def test_genesim_pimir_facts_agree_on_each_calibrated_product() -> None:
         assert bpath_pimir_semantic_problems(op_type, theirs, "op") == []
 
 
-def _whole_graph_main(tmp_path, monkeypatch) -> tuple[int, dict]:
-    """把主链以 --whole-graph 跑通（全步骤替身），返回 (退出码, 调用记录)。"""
+def _whole_graph_main(tmp_path, monkeypatch, *, whole_graph=False,
+                      legacy=False, ab_compare=True) -> tuple[int, dict]:
+    """把主链按给定模式开关跑通（全步骤替身），返回 (退出码, 调用记录)。
+
+    缺省（whole_graph=False、legacy=False）就是翻转后的缺省行为：整图单链。
+    """
     from types import SimpleNamespace
 
     import scripts.run_full_pipeline as pipeline
@@ -3559,8 +3565,9 @@ def _whole_graph_main(tmp_path, monkeypatch) -> tuple[int, dict]:
         backend="genesim", run_name=None, token_check="warn",
         decode_steps=1, num_stages=1, num_dpus=4,
         model_dir=str(tmp_path / "model"),
-        max_requests=1, skip_simulation=False, ab_compare=True,
-        whole_graph=True, log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
+        max_requests=1, skip_simulation=False, ab_compare=ab_compare,
+        whole_graph=whole_graph, legacy=legacy,
+        log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
         batch_size=None, arrival_interval_ns=None,
     )
     monkeypatch.setattr(pipeline, "parse_args", lambda: args)
@@ -3715,10 +3722,117 @@ def test_step_a_legacy_mode_still_calls_model_parser(
 
 
 def test_whole_graph_mode_is_single_chain(tmp_path, monkeypatch) -> None:
-    """T8-1：整图模式单链——跳过 a2 精化与旧链仿真腿，只跑整图腿并对账。"""
+    """缺省即单链：不传模式开关也走整图腿，跳过 a2 与旧链仿真并对账。"""
     code, calls = _whole_graph_main(tmp_path, monkeypatch)
     assert code == 0
     assert "a2" not in calls["steps"], calls["steps"]
     sim_labels = [s for s in calls["steps"] if s.startswith("e:")]
     assert sim_labels == ["e:whole"], calls["steps"]
     assert any("compare_whole_graph" in run for run in calls["runs"])
+
+
+def test_whole_graph_flag_is_a_harmless_alias(tmp_path, monkeypatch) -> None:
+    """--whole-graph 保留为无害别名：显式传等价缺省，同样单链。"""
+    code, calls = _whole_graph_main(tmp_path, monkeypatch, whole_graph=True)
+    assert code == 0
+    assert "a2" not in calls["steps"], calls["steps"]
+    assert [s for s in calls["steps"] if s.startswith("e:")] == ["e:whole"]
+
+
+def test_legacy_flag_runs_the_old_chain(tmp_path, monkeypatch) -> None:
+    """--legacy 开旧链：a2 精化 + pimir 仿真腿，不起整图对账。"""
+    code, calls = _whole_graph_main(
+        tmp_path, monkeypatch, legacy=True, ab_compare=False)
+    assert code == 0
+    assert "a2" in calls["steps"], calls["steps"]
+    assert [s for s in calls["steps"] if s.startswith("e:")] == ["e:pimir"]
+    assert not any("compare_whole_graph" in run for run in calls["runs"])
+
+
+def test_whole_graph_and_legacy_are_mutually_exclusive(
+        tmp_path, monkeypatch) -> None:
+    """--whole-graph 与 --legacy 同传直接报参数错。"""
+    import sys as _sys
+
+    import scripts.run_full_pipeline as pipeline
+
+    monkeypatch.setattr(
+        _sys, "argv", ["run_full_pipeline.py", "--whole-graph", "--legacy"])
+    with pytest.raises(SystemExit):
+        pipeline.parse_args()
+
+
+@pytest.fixture(scope="module")
+def _compile_once_model_dir(tmp_path_factory) -> Path:
+    """1 层微型 llama（带权重）：L6 编译计数用例要真跑一次编译。"""
+    import torch
+
+    torch.manual_seed(0)
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    model = LlamaForCausalLM(LlamaConfig(
+        vocab_size=32000, hidden_size=64, intermediate_size=128,
+        num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4,
+        max_position_embeddings=64, bos_token_id=1, eos_token_id=2,
+        pad_token_id=0,
+    )).eval().half()
+    model_dir = tmp_path_factory.mktemp("compile_once") / "model"
+    model.save_pretrained(model_dir)
+    return model_dir
+
+
+def test_whole_graph_compiles_once_and_reuses_the_build(
+        _compile_once_model_dir, tmp_path, monkeypatch) -> None:
+    """L6：整图单链只编译一次——bcd 进程内复用 [A] 的编译产物导出。"""
+    import runtime.compile as rt
+    import scripts.export_pp_placement as epp
+    import scripts.run_full_pipeline as pipeline
+    from backend.architectures import ARCHITECTURES
+
+    calls = {"compile": 0, "runs": []}
+    real_compile = rt.compile_llama2
+
+    def counting_compile(*args, **kwargs):
+        calls["compile"] += 1
+        return real_compile(*args, **kwargs)
+
+    monkeypatch.setattr(rt, "compile_llama2", counting_compile)
+
+    arch = ARCHITECTURES["llama"]
+    build: dict = {}
+    genesim = tmp_path / "genesim"
+    genesim.mkdir()
+    artifacts = tmp_path / "artifacts"
+    ir_path = pipeline.step_a_model_ir(
+        genesim, _compile_once_model_dir, tmp_path, "llama", arch, "",
+        out_dir=artifacts, whole_graph=True, build=build,
+        num_request_slots=1, batch_size=1, num_stages=1, num_dpus=4)
+    assert calls["compile"] == 1
+    assert ir_path.is_file()
+    assert {"compiled", "strategy", "hw", "hardware"} <= set(build)
+
+    seen: dict = {}
+
+    def fake_export_compiled(*args, **kwargs):
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        sidecar = Path(kwargs["out_dir"]) / "llama2_7b_tp4_pp1_placement.json"
+        sidecar.write_text(json.dumps({"operators": {}}))
+
+    monkeypatch.setattr(epp, "export_compiled", fake_export_compiled)
+    monkeypatch.setattr(
+        pipeline, "_run", lambda cmd, **k: calls["runs"].append(str(cmd)))
+
+    # 空算子 sidecar 让 step_bcd_export 在盘后校验前 deterministic 失败，
+    # 证明导出确实走了进程内分支（子进程路径会先报「没找到 sidecar」）。
+    with pytest.raises(pipeline.StepFailed, match="没有任何放置结果"):
+        pipeline.step_bcd_export(
+            1, 4, tmp_path, _compile_once_model_dir, arch,
+            moe_execution="", ir_path=ir_path, out_dir=artifacts,
+            num_request_slots=1, batch_size=1,
+            whole_graph=True, build=build)
+
+    assert calls["compile"] == 1  # bcd 没有第二次编译
+    assert seen["args"][0] is build["compiled"]  # 同一份编译产物
+    assert seen["kwargs"]["emit_whole_graph"] is True
+    assert calls["runs"] == []  # 没有起 export_pp_placement 子进程
