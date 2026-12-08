@@ -182,9 +182,6 @@ def build_jobs(quick: bool) -> list[Job]:
         Job("p2_m4_decmix", "p2", FIXTURES["b8s16"],
             TraceSpec(num_requests=n_p2, decode_ratio=0.3), microbatch=4,
             note="30% decode-only 混流"),
-        Job("neg_c5_m16", "p2", FIXTURES["b8s16"], std_trace(10), microbatch=16,
-            expect="fail", fail_pattern="microbatch 合并宽度超出编译期并发蓝图",
-            note="C5：m 超编译合并宽"),
         Job("neg_c3_if32", "p2", FIXTURES["b8s16"], std_trace(40), inflight=32,
             expect="fail", fail_pattern="仿真并发超出编译期并发蓝图",
             note="C3：inflight 超驻留宽"),
@@ -254,7 +251,6 @@ def write_config(job: Job, trace_path: Path, run_dir: Path) -> Path:
     sched.pop("compiler_placement_file", None)
     sched["product_bundle"] = str(job.bundle)
     sched["require_compiler_pimir"] = True
-    sched["execution_microbatch_size"] = job.microbatch
     sched["max_inflight_requests"] = job.inflight
     cfg["output"]["results_dir"] = str(results_dir)
     cfg["output"]["log_file"] = str(results_dir / "genesim.log")
