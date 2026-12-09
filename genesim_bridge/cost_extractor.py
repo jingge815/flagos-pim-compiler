@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -669,6 +670,9 @@ def export_costs_to_genesim(
         "ir_fingerprint": assert_ir_fingerprint(ir, str(ir_path)),
         "fusion_signature": fusion_signature(
             _fused_activations(placement_file)),
+        # 源 IR 的字节摘要：内容身份的兼容字段，供按文件内容核对。
+        "source_ir_sha256": hashlib.sha256(
+            Path(ir_path).read_bytes()).hexdigest(),
         "shape_points": {
             "prefill": {"Tq": prefill_point.tq, "Tp": prefill_point.tp},
             "decode": {"Tq": decode_point.tq, "Tp": decode_point.tp},
