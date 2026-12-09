@@ -66,7 +66,6 @@ def pipeline_run(tiny_model_dir, tmp_path_factory) -> dict:
         "--model-dir", str(tiny_model_dir),
         "--run-name", f"mbpipe_{log_dir.name}",
         "--max-requests", "4",
-        "--legacy",
         "--log-dir", str(log_dir),
     ]
     proc = subprocess.run(
@@ -107,7 +106,9 @@ def test_summary_reports_concurrency_semantics(pipeline_run) -> None:
     proc = pipeline_run["proc"]
     assert proc.returncode == 0, proc.stdout[-2000:]
     log_dir = pipeline_run["log_dir"]
-    summaries = sorted(log_dir.glob("*/results_pimir/summary.json"))
+    # 缺省整图腿：summary 从 results_whole 取，并发三读数整图腿同样落盘
+    # （合并自激活按内部并发三参登记，读数口径与旧腿一致）。
+    summaries = sorted(log_dir.glob("*/results_whole/summary.json"))
     assert summaries, f"运行目录下没有 summary.json：{sorted(log_dir.iterdir())}"
     summary = json.loads(summaries[0].read_text())
     assert summary["completed_requests"] == 4, summary["completed_requests"]
@@ -116,12 +117,14 @@ def test_summary_reports_concurrency_semantics(pipeline_run) -> None:
                 "max_observed_inflight_requests"):
         assert key in summary, f"summary 缺并发读数 {key}：{sorted(summary)}"
 
-    # 束迁移第一步后根产物收进束目录：summary 回写束身份，经清单指针从束
-    # 读 placement，v4 并发块槽位与 --max-requests 一致。
-    lineage_id = summary["product_bundle"]
-    assert lineage_id, f"summary 缺 product_bundle 读数：{sorted(summary)}"
-    bundle_dir = pipeline_run["bundle_root"] / lineage_id
-    manifest = json.loads((bundle_dir / "bundle.json").read_text())
-    sidecar = json.loads((bundle_dir / manifest["placement"]).read_text())
+    # 整图腿 summary 不回写束身份（genesim 整图路径不加载束）：束身份从
+    # 隔离根唯一目录直读，经清单指针取 placement，v4 并发块槽位与
+    # --max-requests 一致。
+    bundle_root = pipeline_run["bundle_root"]
+    bundles = [p for p in bundle_root.iterdir() if p.is_dir()]
+    assert len(bundles) == 1, sorted(bundle_root.iterdir())
+    manifest = json.loads((bundles[0] / "bundle.json").read_text())
+    assert manifest["lineage_inputs"]["compile_params"]["chain"] == "whole_graph"
+    sidecar = json.loads((bundles[0] / manifest["placement"]).read_text())
     assert sidecar["version"] == 4, sidecar.get("version")
     assert sidecar["concurrency"]["num_request_slots"] == 4

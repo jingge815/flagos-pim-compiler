@@ -1863,12 +1863,16 @@ def test_export_step_rejects_a_fresh_sidecar_without_hashes(
                       "sys_reserve_bytes": 64 * 2**20, "align": 64},
     }))
 
-    monkeypatch.setattr(pipeline, "_run", lambda *a, **k: None)
-    monkeypatch.setattr(pipeline, "genesim_models_dir", lambda: models)
+    import scripts.export_pp_placement as epp
+    monkeypatch.setattr(epp, "export_compiled", lambda *a, **k: None)
+    from types import SimpleNamespace
 
     with pytest.raises(StepFailed, match="pimir_sha256"):
         pipeline.step_bcd_export(
-            2, 4, tmp_path / "logs", tmp_path / "model", ARCHITECTURES["llama"])
+            tmp_path / "model", ARCHITECTURES["llama"],
+            ir_path=models / "llama2_7b.ir", out_dir=models,
+            build={"compiled": None, "strategy": SimpleNamespace(name="tp2_pp2"),
+                   "hw": None, "hardware": None})
 
 
 def test_pipeline_resolves_one_moe_execution_for_all_stages(tmp_path) -> None:

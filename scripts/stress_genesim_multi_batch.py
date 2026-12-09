@@ -236,8 +236,14 @@ def write_config(job: Job, trace_path: Path, run_dir: Path) -> Path:
     traces_dir = run_dir / "pim_traces"
     results_dir.mkdir(parents=True, exist_ok=True)
     traces_dir.mkdir(parents=True, exist_ok=True)
-    # 束模式：ir_path 显式空串压住默认表回填，入口 IR 由束回退取。
+    # 束模式：ir_path 显式空串压住默认表回填；整图两键从束内 placement 的
+    # whole_graph 登记解析（相对名 + 束目录），genesim 走整图前端。
     sim_yaml["model"]["ir_path"] = ""
+    registered = placement_of_bundle(job.bundle)["whole_graph"]
+    sim_yaml["model"]["whole_graph_prefill"] = str(
+        job.bundle / registered["prefill_path"])
+    sim_yaml["model"]["whole_graph_decode"] = str(
+        job.bundle / registered["decode_path"])
     sim_yaml["trace"]["path"] = str(trace_path)
     sim_yaml["trace"]["num_requests"] = job.trace.num_requests
     sched = sim_yaml["scheduler"]
@@ -291,14 +297,17 @@ def assert_summary(job: Job, run_dir: Path) -> dict:
     # 两者都不得发生。
     sidecar_bs = int(placement_of_bundle(job.bundle)
                      .get("concurrency", {}).get("batch_size", 1))
-    # MoE exact 走「物理组整批服务」分支，不进张量合并计数（merged 恒 0，
-    # 计费守恒由 exact 分支的内联断言保证）；合并计数判据只对 dense 有意义。
-    # 稠密模型的 summary 恒带全零 moe 块（save_all_results 无条件落盘），
-    # 按 num_experts 判 MoE 而不是按键存在性。
-    moe = (s.get("model") or {}).get("moe")
-    if moe and moe.get("num_experts"):
+    # MoE 判据迁产物侧：整图腿 summary 不带 model.moe 段（不加载 ModelIR），
+    # exact_dispatch 的等价证据是束内 decode 整图带 MoE 派发节点且 placement
+    # 的 moe_config 声明 exact（同一编译的两个出口）。
+    placement = placement_of_bundle(job.bundle)
+    moe_cfg = placement.get("moe_config") or {}
+    decode_mlir = next(job.bundle.glob("*_whole_decode.mlir"), None)
+    is_moe = bool(moe_cfg.get("num_experts")) and decode_mlir is not None
+    if is_moe:
         checks["moe.execution==exact_dispatch"] = (
-            moe.get("execution") == "exact_dispatch")
+            moe_cfg.get("execution") == "exact_dispatch"
+            and "MOE_DISPATCH" in decode_mlir.read_text())
     elif sidecar_bs > 1:
         checks["B>1 有物理组合并"] = s.get("merged_op_events", 0) > 0
     else:
@@ -310,8 +319,8 @@ def assert_summary(job: Job, run_dir: Path) -> dict:
 
 
 def _pipeline_prepare_cmd(spec: FixtureSpec) -> list[str]:
-    """按档拼主链备料命令：--legacy 旧链产束（entry_ir/extensions 是本档
-    仿真腿要消费的精化产物），--skip-simulation 只产束，旋钮全带。"""
+    """按档拼主链备料命令：缺省整图链产束（整图三件随束落盘），
+    --skip-simulation 只产束，旋钮全带。"""
     model_dir = (qwen3_30b_model_dir() if spec.model_dir_key == "qwen3_30b"
                  else llama2_7b_model_dir())
     return [sys.executable, "scripts/run_full_pipeline.py",
@@ -322,7 +331,7 @@ def _pipeline_prepare_cmd(spec: FixtureSpec) -> list[str]:
             "--batch-size", str(spec.batch_size),
             "--act-pool-slots", str(spec.act_pool_slots),
             "--num-parallel-slots", str(spec.num_parallel_slots),
-            "--no-pu-mapping", "--skip-simulation", "--legacy",
+            "--no-pu-mapping", "--skip-simulation",
             "--run-name", f"stress_prep_{spec.name}"]
 
 

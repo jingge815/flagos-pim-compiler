@@ -112,17 +112,30 @@ def _job_of(spec: "stress.FixtureSpec") -> "stress.Job":
 
 
 def test_write_config_binds_bundle(tmp_path: Path) -> None:
-    """配置只绑束键：ir_path 显式空串压默认表回填，散键摘除。"""
+    """配置绑束键 + 整图两键：ir_path 显式空串压默认表回填，散键摘除。"""
     import yaml
 
     b8s64 = stress.FIXTURES["b8s64"]
     job = _job_of(b8s64)
     job.bundle = tmp_path / "products" / ("b" * 16)
+    job.bundle.mkdir(parents=True)
+    (job.bundle / "m_placement.json").write_text(json.dumps(
+        {"whole_graph": {"prefill_path": "m_prefill.mlir",
+                         "decode_path": "m_decode.mlir",
+                         "report_path": "m_report.json"}}))
+    (job.bundle / "bundle.json").write_text(json.dumps(
+        {"placement": "m_placement.json"}))
+    (job.bundle / "m_prefill.mlir").write_text("// pim.whole-graph\n")
+    (job.bundle / "m_decode.mlir").write_text("// pim.whole-graph\n")
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     conf = stress.write_config(job, tmp_path / "t.trace", run_dir)
     cfg = yaml.safe_load(conf.read_text())
     assert cfg["model"]["ir_path"] == ""
+    assert cfg["model"]["whole_graph_prefill"] == str(
+        job.bundle / "m_prefill.mlir")
+    assert cfg["model"]["whole_graph_decode"] == str(
+        job.bundle / "m_decode.mlir")
     assert cfg["scheduler"]["product_bundle"] == str(job.bundle)
     assert "compiler_placement_file" not in cfg["scheduler"]
     assert cfg["scheduler"]["require_compiler_pimir"] is True
@@ -187,7 +200,7 @@ def _b8_job_with_bundle(tmp_path: Path) -> "stress.Job":
 
 
 def test_assert_summary_treats_zeroed_moe_as_dense(tmp_path: Path) -> None:
-    """稠密模型的 summary 恒带全零 moe 块，判据必须走 dense 分支。"""
+    """稠密模型（束内 placement 无 moe 声明）判据必须走 dense 分支。"""
     job = _b8_job_with_bundle(tmp_path)
     summary = {
         "completed_requests": 10,
@@ -206,15 +219,21 @@ def test_assert_summary_treats_zeroed_moe_as_dense(tmp_path: Path) -> None:
 
 def test_assert_summary_requires_exact_dispatch_for_moe(
         tmp_path: Path) -> None:
-    """真 MoE（num_experts>0）仍必须 exact_dispatch，缺执行语义即拒。"""
+    """真 MoE（placement 声明专家数）仍必须 exact_dispatch，缺执行语义即拒。
+
+    整图腿 summary 不带 model.moe 段：判据改读束内 placement 的 moe_config
+    与 decode 整图里的 MOE_DISPATCH 节点（同一编译的两个出口）。"""
     job = _b8_job_with_bundle(tmp_path)
+    (job.bundle / "m_placement.json").write_text(json.dumps(
+        {"concurrency": {"batch_size": 8},
+         "moe_config": {"num_experts": 64, "execution": "dense_sim"}}))
+    (job.bundle / "m_whole_decode.mlir").write_text(
+        "pim.node @op7 = @MOE_DISPATCH {}")
     summary = {
         "completed_requests": 10,
         "configured_max_inflight_requests": 8,
         "effective_max_inflight_requests": 8,
         "max_observed_inflight_requests": 8,
-        "model": {"moe": {"num_experts": 64, "top_k": 8,
-                          "intermediate_size": 256, "execution": "dense_sim"}},
     }
     run_dir = _summary_run_dir(tmp_path, summary)
     with pytest.raises(stress.StepFailed, match="moe.execution"):

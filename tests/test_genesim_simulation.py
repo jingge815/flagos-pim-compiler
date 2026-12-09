@@ -799,24 +799,22 @@ def test_skip_simulation_runs_the_coverage_audit(tmp_path, monkeypatch) -> None:
     genesim = tmp_path / "genesim"
     models = genesim / "models"
     models.mkdir(parents=True)
-    refined = models / "m_pimir.ir"
-    refined.write_text(json.dumps({
-        "operators": [{"op_id": 0, "op_type": "ROPE"}],
-        "dependencies": [], "subgraphs": [[0]],
-    }))
     sidecar = models / "m_placement.json"
-    sidecar.write_text(json.dumps({"operators": {}}))
+    sidecar.write_text(json.dumps({
+        "operators": {},
+        "whole_graph": {"prefill_path": "m_prefill.mlir",
+                        "decode_path": "m_decode.mlir",
+                        "report_path": "m_report.json"},
+    }))
     # 主链现在产束：束根隔离进 tmp_path，pimir 收编与本用例无关，按空实现跳过。
     monkeypatch.setenv("PRODUCT_BUNDLE_ROOT", str(tmp_path / "products"))
     monkeypatch.setattr(pipeline, "_collect_pimir_members", lambda *a, **k: None)
-    (models / f"m_{pipeline._refine_ir_level()}_extensions.json").write_text("{}")
 
     args = SimpleNamespace(
         backend="genesim", run_name=None, token_check="warn",
         decode_steps=1, num_stages=2, num_dpus=4,
         model_dir=str(tmp_path / "model"),
-        max_requests=1, skip_simulation=True, ab_compare=False,
-        whole_graph=False, legacy=True,
+        max_requests=1, skip_simulation=True,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
         batch_size=1, act_pool_slots=None, num_parallel_slots=None,
         arrival_interval_ns=None,
@@ -830,34 +828,20 @@ def test_skip_simulation_runs_the_coverage_audit(tmp_path, monkeypatch) -> None:
         lambda path: ("llama", SimpleNamespace(
             artifact="m", required_roles={"q_proj"}, sim_config=None)))
     monkeypatch.setattr(pipeline, "_resolve_moe_execution", lambda *a: "")
-    monkeypatch.setattr(
-        pipeline, "step_a_model_ir", lambda *a, **k: models / "m.ir")
+
+    def fake_model_ir(*a, **k):
+        out = models / "m.ir"
+        out.write_text(json.dumps({
+            "operators": [{"op_id": 0, "op_type": "ROPE"}],
+            "dependencies": [], "subgraphs": [[0]],
+        }))
+        return out
+
+    monkeypatch.setattr(pipeline, "step_a_model_ir", fake_model_ir)
     monkeypatch.setattr(
         pipeline, "step_bcd_export", lambda *a, **k: sidecar)
-    monkeypatch.setattr(
-        pipeline, "step_a2_refine_pimir_ir", lambda *a, **k: refined)
 
     assert pipeline.main() == 1
-
-
-def test_ir_op_ids_reads_the_sequence_in_order(tmp_path: Path) -> None:
-    """编号序列是精化 IR 与图骨架「同套」的判据，顺序不同就算不同。"""
-    from scripts.run_full_pipeline import _ir_op_ids
-
-    a = tmp_path / "a.ir"
-    b = tmp_path / "b.ir"
-    a.write_text(json.dumps({"operators": [{"op_id": 0}, {"op_id": 1}, {"op_id": 2}]}))
-    b.write_text(json.dumps({"operators": [{"op_id": 0}, {"op_id": 2}, {"op_id": 1}]}))
-    assert _ir_op_ids(a) == [0, 1, 2]
-    assert _ir_op_ids(a) != _ir_op_ids(b)
-
-
-def test_extensions_filename_single_derivation() -> None:
-    """成本扩展文件名只有一处派生真源：step_a2 落盘与 main 登记共用。"""
-    from scripts.run_full_pipeline import _extensions_filename
-
-    assert _extensions_filename("m", "oplevel") == "m_oplevel_extensions.json"
-    assert _extensions_filename("llama2_7b", "pimir") == "llama2_7b_pimir_extensions.json"
 
 
 def _fused_activation_case(*, absorbed=(2,), manifest=True,
@@ -957,16 +941,7 @@ def test_audit_accepts_a_manifest_without_absorbed_ids_during_export() -> None:
     from scripts.run_full_pipeline import audit_sidecar_coverage
 
     ir, sidecar = _fused_activation_case(absorbed=())
-    audit_sidecar_coverage(ir, sidecar, require_absorbed_closure=False)
-
-
-def test_audit_rejects_a_refined_sidecar_without_absorbed_ids() -> None:
-    """A2 之后清单与吸收编号必须双向闭合：删掉吸收编号不能照样放行。"""
-    from scripts.run_full_pipeline import StepFailed, validate_sidecar_contract
-
-    ir, sidecar = _fused_activation_case(absorbed=())
-    with pytest.raises(StepFailed, match="吸收|清单|闭合"):
-        validate_sidecar_contract(ir, sidecar)
+    audit_sidecar_coverage(ir, sidecar)
 
 
 def _capacity_sidecar(**overrides):
@@ -1831,7 +1806,7 @@ def _strict_contract_genesim(tmp_path: Path, *, require: bool = True):
     return genesim, ir, sidecar, config
 
 
-def _run_post_refine_entry(entry: str, genesim: Path, config: Path) -> None:
+def _run_verify_entry(entry: str, genesim: Path, config: Path) -> None:
     from scripts.run_full_pipeline import (
         verify_sidecar_freshness, verify_sim_ir_matches_sidecar,
         verify_trace_provenance)
@@ -1853,7 +1828,7 @@ def test_strict_config_requires_the_capacity_contract(
     sidecar.pop("hw_budget")
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="hw_budget"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 @pytest.mark.parametrize("capacity", [4 * 1024 ** 3, 16 * 1024 ** 3])
@@ -1868,7 +1843,7 @@ def test_strict_config_rejects_a_sidecar_with_a_wrong_capacity(
     sidecar["hw_budget"]["mram_bytes_per_dpu"] = capacity
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="mram_bytes_per_dpu|容量|不一致"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 def test_non_strict_config_keeps_the_legacy_compatibility_branch(
@@ -2034,7 +2009,7 @@ def test_verify_entries_read_bundle_members(tmp_path: Path, entry: str) -> None:
     """配置绑束时三个复核入口从束成员取 sidecar 与 IR，散文件键全部缺席。"""
     genesim, final, config = _bundle_contract_genesim(tmp_path)
     _write_pimir_traces(genesim, final / "m_placement.json")
-    _run_post_refine_entry(entry, genesim, config)
+    _run_verify_entry(entry, genesim, config)
 
 
 @pytest.mark.parametrize("entry", ["freshness", "sim_ir", "trace"])
@@ -2049,7 +2024,7 @@ def test_verify_entries_reject_a_tampered_bundle(
     entry_ir.write_text(
         entry_ir.read_text().replace('"num_layers": 1', '"num_layers": 2'))
     with pytest.raises(StepFailed, match="产物束"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 def test_prepare_simulation_config_binds_product_bundle(tmp_path: Path) -> None:
@@ -2112,29 +2087,6 @@ def test_step_e_passes_bundle_dir_to_prepare(tmp_path, monkeypatch) -> None:
     assert seen.get("bundle_dir") == bundle_dir
 
 
-@pytest.mark.parametrize("entry", ["freshness", "sim_ir", "trace"])
-def test_post_refine_entries_require_absorbed_closure(
-        tmp_path: Path, entry: str) -> None:
-    """A2 之后所有复核入口都要求融合清单与吸收编号双向闭合。"""
-    from scripts.run_full_pipeline import (
-        StepFailed, verify_sidecar_freshness, verify_sim_ir_matches_sidecar,
-        verify_trace_provenance)
-
-    genesim = tmp_path / "genesim"
-    (genesim / "models").mkdir(parents=True)
-    (genesim / "conf").mkdir()
-    ir, sidecar = _manifest_only_case(tmp_path)
-    config = _contract_verify_config(tmp_path, ir, sidecar)
-    _write_pimir_traces(genesim)
-    call = {
-        "freshness": lambda: verify_sidecar_freshness(genesim, config),
-        "sim_ir": lambda: verify_sim_ir_matches_sidecar(genesim, config),
-        "trace": lambda: verify_trace_provenance(genesim, config),
-    }[entry]
-    with pytest.raises(StepFailed, match="吸收|清单|闭合"):
-        call()
-
-
 def _exemption_contradiction_case(tmp_path: Path):
     """把真实 host 算子写成「豁免 + PIM 放置条目」的矛盾产物。"""
     ir, sidecar = _contract_case(tmp_path)
@@ -2151,7 +2103,7 @@ def _exemption_contradiction_case(tmp_path: Path):
 
 
 @pytest.mark.parametrize("entry", ["freshness", "sim_ir", "trace"])
-def test_post_refine_entries_reject_exemption_placement_contradictions(
+def test_verify_entries_reject_exemption_placement_contradictions(
         tmp_path: Path, entry: str) -> None:
     """五个入口共用的规则：豁免与 sidecar 放置矛盾时每个复核入口都失败。"""
     from scripts.run_full_pipeline import (
@@ -2182,19 +2134,20 @@ def _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch):
     genesim = tmp_path / "genesim"
     models = genesim / "models"
     models.mkdir(parents=True)
-    (models / "m_pimir.ir").write_text(json.dumps(ir))
+    sidecar = dict(sidecar)
+    sidecar["whole_graph"] = {"prefill_path": "m_prefill.mlir",
+                              "decode_path": "m_decode.mlir",
+                              "report_path": "m_report.json"}
     (models / "m_placement.json").write_text(json.dumps(sidecar))
     # 主链现在产束：束根隔离进 tmp_path，pimir 收编与本组用例无关，按空实现跳过。
     monkeypatch.setenv("PRODUCT_BUNDLE_ROOT", str(tmp_path / "products"))
     monkeypatch.setattr(pipeline, "_collect_pimir_members", lambda *a, **k: None)
-    (models / f"m_{pipeline._refine_ir_level()}_extensions.json").write_text("{}")
 
     args = SimpleNamespace(
         backend="genesim", run_name=None, token_check="warn",
         decode_steps=1, num_stages=2, num_dpus=4,
         model_dir=str(tmp_path / "model"),
-        max_requests=1, skip_simulation=True, ab_compare=False,
-        whole_graph=False, legacy=True,
+        max_requests=1, skip_simulation=True,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
         batch_size=1, act_pool_slots=None, num_parallel_slots=None,
         arrival_interval_ns=None,
@@ -2208,13 +2161,16 @@ def _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch):
         lambda path: ("llama", SimpleNamespace(
             artifact="m", required_roles=frozenset(), sim_config=None)))
     monkeypatch.setattr(pipeline, "_resolve_moe_execution", lambda *a: "")
-    monkeypatch.setattr(
-        pipeline, "step_a_model_ir", lambda *a, **k: models / "m.ir")
+
+    def fake_model_ir(*a, **k):
+        out = models / "m.ir"
+        out.write_text(json.dumps(ir))
+        return out
+
+    monkeypatch.setattr(pipeline, "step_a_model_ir", fake_model_ir)
     monkeypatch.setattr(
         pipeline, "step_bcd_export",
         lambda *a, **k: models / "m_placement.json")
-    monkeypatch.setattr(
-        pipeline, "step_a2_refine_pimir_ir", lambda *a, **k: models / "m_pimir.ir")
     return pipeline.main()
 
 
@@ -2222,12 +2178,6 @@ def test_skip_simulation_rejects_exemption_placement_contradictions(
         tmp_path, monkeypatch) -> None:
     """--skip-simulation 也走同一份豁免规则，矛盾放置不能签发通过。"""
     ir, sidecar = _exemption_contradiction_case(tmp_path)
-    assert _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch) == 1
-
-
-def test_skip_simulation_requires_the_absorbed_ids(tmp_path, monkeypatch) -> None:
-    """--skip-simulation 跑到 A2 之后，同样要求清单与吸收编号闭合。"""
-    ir, sidecar = _manifest_only_case(tmp_path)
     assert _skip_simulation_sidecar(tmp_path, ir, sidecar, monkeypatch) == 1
 
 
@@ -2240,23 +2190,13 @@ def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar, **arg_overrides):
     import scripts.run_full_pipeline as pipeline
 
     genesim = tmp_path / "genesim"
-    models = genesim / "models"
-    models.mkdir(parents=True)
-    (models / "m.ir").write_text(json.dumps(ir))
-    pimir_ir = models / "m_pimir.ir"
-    pimir_ir.write_text(json.dumps(ir))
-    placement = models / "m_placement.json"
-    placement.write_text(json.dumps(sidecar))
-    ir_level = pipeline._refine_ir_level()
-    (models / f"m_{ir_level}_extensions.json").write_text(json.dumps({"ir_level": ir_level}))
+    (genesim / "models").mkdir(parents=True)
     monkeypatch.setenv("PRODUCT_BUNDLE_ROOT", str(tmp_path / "products"))
     arg_fields = dict(
         backend="genesim", run_name=None, token_check="warn",
         decode_steps=1, num_stages=2, num_dpus=4,
         model_dir=str(tmp_path / "model"),
-        max_requests=1, skip_simulation=True, ab_compare=False,
-        # 本组用例钉旧链束语义（a2 精化、entry_ir/extensions 成员）。
-        whole_graph=False, legacy=True, arrival_interval_ns=None,
+        max_requests=1, skip_simulation=True, arrival_interval_ns=None,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
         batch_size=1, act_pool_slots=None, num_parallel_slots=None,
     )
@@ -2281,28 +2221,24 @@ def _bundle_pipeline_env(tmp_path, monkeypatch, ir, sidecar, **arg_overrides):
 
     monkeypatch.setattr(pipeline, "step_a_model_ir", fake_model_ir)
 
-    def fake_bcd(num_stages, num_dpus, run_dir, model_dir, arch,
-                 plan_path=None, moe_execution=None, ir_path=None,
-                 out_dir=None, num_request_slots=None, batch_size=1,
-                 act_pool_slots=None, num_parallel_slots=None, **kwargs):
-        # 与真实现同契约：放置产物与放置后 IR 写进 out_dir，返回放置产物路径。
-        out = Path(out_dir) / "m_placement.json"
-        out.write_text(json.dumps(sidecar))
-        (Path(out_dir) / "m_placed.ir").write_text(json.dumps(ir))
+    def fake_bcd(model_dir, arch, *, plan_path=None, ir_path=None,
+                 out_dir=None, build=None):
+        # 与真实现同契约：放置产物、放置后 IR 与整图三件写进 out_dir。
+        out = Path(out_dir) / "m_tp2_pp2_placement.json"
+        payload = dict(sidecar)
+        payload["whole_graph"] = {
+            "prefill_path": "m_prefill.mlir",
+            "decode_path": "m_decode.mlir",
+            "report_path": "m_report.json",
+        }
+        out.write_text(json.dumps(payload))
+        (Path(out_dir) / "m_tp2_pp2_placed.ir").write_text(json.dumps(ir))
+        for name in ("m_prefill.mlir", "m_decode.mlir"):
+            (Path(out_dir) / name).write_text("// pim.whole-graph version 1\n")
+        (Path(out_dir) / "m_report.json").write_text("{}")
         return out
 
     monkeypatch.setattr(pipeline, "step_bcd_export", fake_bcd)
-
-    def fake_refine(genesim_root, ir_path, run_dir, artifact,
-                    placement=None, out_dir=None, **kwargs):
-        # 精化产物（入口 IR 与成本扩展）同样写进 out_dir。
-        ir_level = pipeline._refine_ir_level()
-        (Path(out_dir) / "m_pimir.ir").write_text(json.dumps(ir))
-        (Path(out_dir) / f"m_{ir_level}_extensions.json").write_text(
-            json.dumps({"ir_level": ir_level}))
-        return Path(out_dir) / "m_pimir.ir"
-
-    monkeypatch.setattr(pipeline, "step_a2_refine_pimir_ir", fake_refine)
     return tmp_path / "products"
 
 
@@ -2346,13 +2282,17 @@ def test_pipeline_produces_loadable_bundle(tmp_path, monkeypatch) -> None:
     from opcompiler_bridge.driver import _bundle_identity_fingerprint
     assert manifest["lineage_inputs"]["opcompiler_fingerprint"] == (
         _bundle_identity_fingerprint())
-    assert manifest["entry_ir"] == "m_pimir.ir"
-    assert manifest["placement"] == "m_placement.json"
-    # 需求 R2 五类成员：图骨架与放置后 IR 必须在清单里受哈希防线保护。
+    # 整图束槽位：entry_ir 登记放置后 IR，extensions 登记整图成本报告。
+    assert manifest["entry_ir"] == "m_tp2_pp2_placed.ir"
+    assert manifest["placement"] == "m_tp2_pp2_placement.json"
+    assert manifest["extensions"] == "m_report.json"
+    # 图骨架、放置后 IR 与整图三件都在清单里受哈希防线保护。
     assert manifest["members"]["m.ir"] == hashlib_mod.sha256(
         (bundle_dir / "m.ir").read_bytes()).hexdigest()
-    assert manifest["members"]["m_placed.ir"] == hashlib_mod.sha256(
-        (bundle_dir / "m_placed.ir").read_bytes()).hexdigest()
+    assert manifest["members"]["m_tp2_pp2_placed.ir"] == hashlib_mod.sha256(
+        (bundle_dir / "m_tp2_pp2_placed.ir").read_bytes()).hexdigest()
+    assert manifest["members"]["m_prefill.mlir"] == hashlib_mod.sha256(
+        (bundle_dir / "m_prefill.mlir").read_bytes()).hexdigest()
     # 算子编译产物收进 pimir/ 成员，哈希与条目一致。
     member = "pimir/op.pimir.mlir"
     assert manifest["members"][member] == hashlib_mod.sha256(
@@ -2414,9 +2354,9 @@ def test_pipeline_failure_leaves_no_bundle(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(pipeline.ProductBundle, "abort", spy_abort)
     monkeypatch.setattr(
-        pipeline, "step_a2_refine_pimir_ir",
+        pipeline, "step_bcd_export",
         lambda *a, **k: (_ for _ in ()).throw(
-            pipeline.StepFailed("精化步骤故意失败")))
+            pipeline.StepFailed("导出步骤故意失败")))
     assert pipeline.main() == 1
     assert seen["abort_called"] is True
     # 失败不出束：束根下既没有生效目录也没有临时目录。
@@ -2447,7 +2387,7 @@ def test_non_step_failure_leaves_no_bundle_and_reports_unified(
 
     import scripts.run_full_pipeline as pipeline
     monkeypatch.setattr(
-        pipeline, "step_a2_refine_pimir_ir",
+        pipeline, "step_bcd_export",
         lambda *a, **k: (_ for _ in ()).throw(
             RuntimeError("模拟深层代码抛出的运行时错误")))
     assert pipeline.main() == 1
@@ -2473,8 +2413,9 @@ def test_duplicate_finalize_reports_unified_failure(
 
 
 def test_export_step_validates_the_bcd_phase(tmp_path, monkeypatch) -> None:
-    """BCD 只产融合清单、吸收编号由 A2 回写，导出步骤必须按宽松阶段校验。"""
+    """BCD 导出后必须立刻过严格产物契约，校验语义与仿真前复核同源。"""
     import scripts.run_full_pipeline as pipeline
+    import scripts.export_pp_placement as epp
 
     genesim = tmp_path / "genesim"
     models = genesim / "models"
@@ -2482,8 +2423,7 @@ def test_export_step_validates_the_bcd_phase(tmp_path, monkeypatch) -> None:
     ir, sidecar = _contract_case(tmp_path)
     (models / "m.ir").write_text(json.dumps(ir))
     (models / "m_tp2_pp2_placement.json").write_text(json.dumps(sidecar))
-    monkeypatch.setattr(pipeline, "_run", lambda *a, **k: None)
-    monkeypatch.setattr(pipeline, "genesim_models_dir", lambda: models)
+    monkeypatch.setattr(epp, "export_compiled", lambda *a, **k: None)
     seen: dict = {}
 
     def stop(loaded_ir, loaded_sidecar, **kwargs):
@@ -2493,10 +2433,13 @@ def test_export_step_validates_the_bcd_phase(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(pipeline, "validate_sidecar_contract", stop)
     arch = SimpleNamespace(
         artifact="m", required_roles=frozenset(), sim_config=None)
+    build = {"compiled": None, "strategy": SimpleNamespace(name="tp2_pp2"),
+             "hw": None, "hardware": None}
     with pytest.raises(pipeline.StepFailed, match="验证阶段已记录"):
         pipeline.step_bcd_export(
-            2, 4, tmp_path / "logs", tmp_path / "model", arch)
-    assert seen.get("require_absorbed_closure") is False
+            tmp_path / "model", arch, ir_path=models / "m.ir",
+            out_dir=models, build=build)
+    assert seen.get("strict_pimir") is True
 
 
 def test_skip_simulation_requires_the_capacity_contract(
@@ -2521,14 +2464,17 @@ def test_export_step_requires_the_capacity_contract(
     sidecar.pop("hw_budget")
     (models / "m.ir").write_text(json.dumps(ir))
     (models / "m_tp2_pp2_placement.json").write_text(json.dumps(sidecar))
-    monkeypatch.setattr(pipeline, "_run", lambda *a, **k: None)
-    monkeypatch.setattr(pipeline, "genesim_models_dir", lambda: models)
+    import scripts.export_pp_placement as epp
+    monkeypatch.setattr(epp, "export_compiled", lambda *a, **k: None)
     arch = SimpleNamespace(
         artifact="m", required_roles=frozenset(), sim_config=None)
+    build = {"compiled": None, "strategy": SimpleNamespace(name="tp2_pp2"),
+             "hw": None, "hardware": None}
 
     with pytest.raises(pipeline.StepFailed, match="hw_budget"):
         pipeline.step_bcd_export(
-            2, 4, tmp_path / "logs", tmp_path / "model", arch)
+            tmp_path / "model", arch, ir_path=models / "m.ir",
+            out_dir=models, build=build)
 
 
 def test_export_step_uses_the_full_contract(tmp_path, monkeypatch) -> None:
@@ -2542,14 +2488,17 @@ def test_export_step_uses_the_full_contract(tmp_path, monkeypatch) -> None:
     sidecar.pop("moe_config")
     (models / "m.ir").write_text(json.dumps(ir))
     (models / "m_tp2_pp2_placement.json").write_text(json.dumps(sidecar))
-    monkeypatch.setattr(pipeline, "_run", lambda *a, **k: None)
-    monkeypatch.setattr(pipeline, "genesim_models_dir", lambda: models)
+    import scripts.export_pp_placement as epp
+    monkeypatch.setattr(epp, "export_compiled", lambda *a, **k: None)
     arch = SimpleNamespace(
         artifact="m", required_roles=frozenset(), sim_config=None)
+    build = {"compiled": None, "strategy": SimpleNamespace(name="tp2_pp2"),
+             "hw": None, "hardware": None}
 
     with pytest.raises(pipeline.StepFailed, match="moe_config"):
         pipeline.step_bcd_export(
-            2, 4, tmp_path / "logs", tmp_path / "model", arch)
+            tmp_path / "model", arch, ir_path=models / "m.ir",
+            out_dir=models, build=build)
 
 
 # ── round13/14 问题3：严格入口的配置与 IR/sidecar 是必需输入 ──────────
@@ -2581,7 +2530,7 @@ def test_strict_entry_requires_config_and_artifacts(
         _write_sim_config(
             config, bundle_dir=tmp_path / "not_a_bundle")
     with pytest.raises(StepFailed, match="产物束配置键|产物束没有清单"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 @pytest.mark.parametrize("entry", ["freshness", "sim_ir", "trace"])
@@ -2593,7 +2542,7 @@ def test_strict_entry_rejects_a_missing_config_file(
     genesim, _ir, _sidecar, config = _strict_contract_genesim(tmp_path)
     config.unlink()
     with pytest.raises(StepFailed, match="仿真配置不存在"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 
@@ -2797,7 +2746,7 @@ def test_strict_entry_requires_a_valid_pimir_artifact(
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(
             StepFailed, match="pimir_path|pimir_sha256|读不到|哈希"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 @pytest.mark.parametrize("entry", ["freshness", "sim_ir", "trace"])
@@ -2811,7 +2760,7 @@ def test_sidecar_self_report_requires_a_valid_pimir_artifact(
     _break_pimir_artifact(genesim, sidecar, "missing_file")
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=False)
     with pytest.raises(StepFailed, match="读不到|pimir_path"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 # ── round15 问题2：trace 验收的配置是必需输入 ───────────────────────
@@ -3166,7 +3115,7 @@ def test_strict_entries_require_a_complete_bpath_unit(
         unit.pop(key)
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="编译单位|trace_tokens"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 @pytest.mark.parametrize("entry", ["freshness", "sim_ir"])
@@ -3183,7 +3132,7 @@ def test_strict_entries_reject_units_that_drop_symbolic_dims(
     sidecar["operators"]["3"]["local_output_shapes"] = [[1, 16]]
     config = _contract_verify_config(tmp_path, ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="符号维|编译单位"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 def test_skip_simulation_requires_a_complete_bpath_unit(
@@ -3212,7 +3161,7 @@ def test_bpath_entry_with_a_fake_shard_is_rejected(
         unit.pop(key)
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="非 GEMM 却带分片|编译单位"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 @pytest.mark.parametrize("entry", ["freshness", "sim_ir", "trace"])
@@ -3225,7 +3174,7 @@ def test_device_gemm_without_shards_is_rejected(
     sidecar["operators"]["2"].pop("shards")
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="GEMM 却没有分片"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 def test_skip_simulation_rejects_a_fake_shard_on_a_bpath_entry(
@@ -3253,7 +3202,7 @@ def test_unit_tokens_must_match_the_pimir(
     sidecar["operators"]["3"]["trace_tokens"] = 128
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="traceTokens|编译单位"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 @pytest.mark.parametrize("entry", ["freshness", "sim_ir"])
@@ -3267,7 +3216,7 @@ def test_unit_feature_width_must_match_the_pimir(
     sidecar["operators"]["3"]["local_output_shapes"] = [["Tq", 32]]
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="末维|编译单位"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 @pytest.mark.parametrize("entry", ["freshness", "sim_ir"])
@@ -3293,7 +3242,7 @@ def test_unit_must_match_the_pimir_actually_referenced(
         old.read_bytes()).hexdigest()
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="traceTokens|编译单位"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 @pytest.mark.parametrize("entry", ["freshness", "sim_ir"])
@@ -3318,7 +3267,7 @@ def test_pimir_without_trace_tokens_is_rejected(
         old.read_bytes()).hexdigest()
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="traceTokens|编译单位"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 # ── round17 问题4：独立仿真入口的共享产物必须与编译默认一致 ─────────
@@ -3386,7 +3335,7 @@ def test_audit_rejects_a_fused_gemm_without_act_spec(tmp_path: Path) -> None:
         "layer": 0, "role": "gate_proj", "expert": 0, "activation": "silu",
     }]
     with pytest.raises(StepFailed, match="激活|act_spec"):
-        validate_sidecar_contract(ir, sidecar, require_absorbed_closure=False)
+        validate_sidecar_contract(ir, sidecar)
 
 
 def test_audit_rejects_a_host_gemm_claim_without_source_ir_evidence(
@@ -3419,7 +3368,7 @@ def test_strict_entries_reject_a_host_gemm_claim(
     unit.pop("semantic_role")
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="host|设备 GEMM 却没有分片"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 def test_skip_simulation_rejects_a_host_gemm_claim(
@@ -3547,7 +3496,7 @@ def test_strict_entries_reject_an_invalid_apath_pimir(
                 op_entry.pop("kernel_tile_n")
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="A 路|分块 GEMM|kernel_tile_n"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 @pytest.mark.parametrize("case", ["bpath", "notile"])
@@ -3834,7 +3783,7 @@ def test_strict_entries_reject_a_bpath_semantic_swap(
         pimir.read_bytes()).hexdigest()
     config = _contract_verify_config(tmp_path, _ir, sidecar, require=True)
     with pytest.raises(StepFailed, match="顶层原语|语义|pimir"):
-        _run_post_refine_entry(entry, genesim, config)
+        _run_verify_entry(entry, genesim, config)
 
 
 def test_skip_simulation_rejects_a_bpath_semantic_swap(
@@ -3881,13 +3830,12 @@ def test_genesim_pimir_facts_agree_on_each_calibrated_product() -> None:
         assert bpath_pimir_semantic_problems(op_type, theirs, "op") == []
 
 
-def _whole_graph_main(tmp_path, monkeypatch, *, whole_graph=False,
-                      legacy=False, ab_compare=True) -> tuple[int, dict]:
-    """把主链按给定模式开关跑通（全步骤替身），返回 (退出码, 调用记录)。
+def _whole_graph_main(tmp_path, monkeypatch) -> tuple[int, dict]:
+    """把缺省主链跑通（全步骤替身），返回 (退出码, 调用记录)。
 
-    缺省（whole_graph=False、legacy=False）就是翻转后的缺省行为：整图单链。
-    主链现在产束：步骤替身把产物直接写进束临时目录（run_name 固定，目录
-    可预知），整图三件按相对名登记进 sidecar，与真实导出同一形态。
+    无模式开关：整图单链。主链现在产束：步骤替身把产物直接写进束临时
+    目录（run_name 固定，目录可预知），整图三件按相对名登记进 sidecar，
+    与真实导出同一形态。
     """
     from types import SimpleNamespace
 
@@ -3917,9 +3865,6 @@ def _whole_graph_main(tmp_path, monkeypatch, *, whole_graph=False,
             "operators": [], "dependencies": [], "subgraphs": []})
         (bundle_tmp / "m.ir").write_text(empty_ir)
         (bundle_tmp / "m_tp1_pp1_placed.ir").write_text(empty_ir)
-        (bundle_tmp / "m_pimir.ir").write_text(empty_ir)
-        (bundle_tmp / f"m_{pipeline._refine_ir_level()}_extensions.json"
-         ).write_text("{}")
         for name in ("m_prefill.mlir", "m_decode.mlir", "m_report.json"):
             (bundle_tmp / name).write_text("// pim.whole-graph version 1\n")
         return bundle_tmp
@@ -3930,8 +3875,7 @@ def _whole_graph_main(tmp_path, monkeypatch, *, whole_graph=False,
         backend="genesim", run_name="wgmain", token_check="warn",
         decode_steps=1, num_stages=1, num_dpus=4,
         model_dir=str(tmp_path / "model"),
-        max_requests=1, skip_simulation=False, ab_compare=ab_compare,
-        whole_graph=whole_graph, legacy=legacy,
+        max_requests=1, skip_simulation=False,
         log_dir=str(tmp_path / "logs"), no_pu_mapping=True,
         batch_size=1, act_pool_slots=None, num_parallel_slots=None,
         arrival_interval_ns=None,
@@ -3950,8 +3894,6 @@ def _whole_graph_main(tmp_path, monkeypatch, *, whole_graph=False,
     monkeypatch.setattr(pipeline, "step_bcd_export", lambda *a, **k: (
         calls["steps"].append("bcd"),
         fill_bundle_tmp() / "m_tp1_pp1_placement.json")[1])
-    monkeypatch.setattr(pipeline, "step_a2_refine_pimir_ir", lambda *a, **k: (
-        calls["steps"].append("a2"), fill_bundle_tmp() / "m_pimir.ir")[1])
 
     def fake_sim(*a, **k):
         label = k.get("label") or a[3] if len(a) > 3 else k.get("label")
@@ -4007,10 +3949,10 @@ def _hand_skeleton_ir(model_dir: Path) -> dict:
     return ir
 
 
-def test_step_a_whole_graph_uses_self_skeleton(
+def test_step_a_uses_self_skeleton(
     tmp_path, monkeypatch,
 ) -> None:
-    """U2：整图模式 step_a 自产骨架，不再 subprocess 调 genesim model_parser。"""
+    """U2：step_a 自产骨架，不再 subprocess 调 genesim model_parser。"""
     from types import SimpleNamespace
 
     import scripts.run_full_pipeline as pipeline
@@ -4039,7 +3981,7 @@ def test_step_a_whole_graph_uses_self_skeleton(
 
     ir_path = pipeline.step_a_model_ir(
         genesim, model_dir, tmp_path, "llama", arch,
-        out_dir=artifacts, whole_graph=True,
+        out_dir=artifacts,
         num_request_slots=1, batch_size=1, num_stages=1, num_dpus=4)
 
     # 不调 genesim 脚本；骨架落在 artifacts 目录供 bcd 消费。
@@ -4048,44 +3990,6 @@ def test_step_a_whole_graph_uses_self_skeleton(
     assert ir_path == artifacts / "m.ir"
     assert ir_path.is_file()
     assert calls["emit"][0][1]["num_dpus"] == 4
-
-
-def test_step_a_legacy_mode_still_calls_model_parser(
-    tmp_path, monkeypatch,
-) -> None:
-    """旧链模式保持原样：仍是 genesim model_parser 产骨架。"""
-    from types import SimpleNamespace
-
-    import scripts.run_full_pipeline as pipeline
-
-    model_dir = _self_skeleton_model_dir(tmp_path)
-    genesim = tmp_path / "genesim"
-    (genesim / "models").mkdir(parents=True)
-    artifacts = tmp_path / "artifacts"
-    calls: dict = {"runs": [], "emit": []}
-
-    def fake_run(cmd, **kwargs):
-        calls["runs"].append(str(cmd))
-        if "model_parser.py" in str(cmd):
-            out = Path(cmd[cmd.index("--output") + 1])
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(_hand_skeleton_ir(model_dir)))
-
-    monkeypatch.setattr(pipeline, "_run", fake_run)
-    monkeypatch.setattr(
-        pipeline, "_emit_self_skeleton",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError(
-            "旧链模式不应调自产骨架")))
-    arch = SimpleNamespace(artifact="m", required_roles=frozenset({
-        "q_proj", "k_proj", "v_proj", "o_proj",
-        "gate_proj", "up_proj", "down_proj", "lm_head"}))
-
-    pipeline.step_a_model_ir(
-        genesim, model_dir, tmp_path, "llama", arch,
-        out_dir=artifacts, whole_graph=False)
-
-    assert any("model_parser.py" in run for run in calls["runs"])
-    assert (artifacts / "m.ir").is_file()
 
 
 def test_whole_graph_mode_is_single_chain(tmp_path, monkeypatch) -> None:
@@ -4098,33 +4002,26 @@ def test_whole_graph_mode_is_single_chain(tmp_path, monkeypatch) -> None:
     assert any("compare_whole_graph" in run for run in calls["runs"])
 
 
-def test_whole_graph_flag_is_a_harmless_alias(tmp_path, monkeypatch) -> None:
-    """--whole-graph 保留为无害别名：显式传等价缺省，同样单链。"""
-    code, calls = _whole_graph_main(tmp_path, monkeypatch, whole_graph=True)
-    assert code == 0
-    assert "a2" not in calls["steps"], calls["steps"]
-    assert [s for s in calls["steps"] if s.startswith("e:")] == ["e:whole"]
-
-
-def test_legacy_flag_runs_the_old_chain(tmp_path, monkeypatch) -> None:
-    """--legacy 开旧链：a2 精化 + pimir 仿真腿，不起整图对账。"""
-    code, calls = _whole_graph_main(
-        tmp_path, monkeypatch, legacy=True, ab_compare=False)
-    assert code == 0
-    assert "a2" in calls["steps"], calls["steps"]
-    assert [s for s in calls["steps"] if s.startswith("e:")] == ["e:pimir"]
-    assert not any("compare_whole_graph" in run for run in calls["runs"])
-
-
-def test_whole_graph_and_legacy_are_mutually_exclusive(
-        tmp_path, monkeypatch) -> None:
-    """--whole-graph 与 --legacy 同传直接报参数错。"""
+def test_no_legacy_flag(monkeypatch) -> None:
+    """旧链开关已物理删除：--legacy 直接参数报错，管线只有整图单链。"""
     import sys as _sys
 
     import scripts.run_full_pipeline as pipeline
 
     monkeypatch.setattr(
-        _sys, "argv", ["run_full_pipeline.py", "--whole-graph", "--legacy"])
+        _sys, "argv", ["run_full_pipeline.py", "--legacy"])
+    with pytest.raises(SystemExit):
+        pipeline.parse_args()
+
+
+def test_no_whole_graph_alias(monkeypatch) -> None:
+    """--whole-graph 别名随旧链一起删除：缺省即整图，无需任何模式开关。"""
+    import sys as _sys
+
+    import scripts.run_full_pipeline as pipeline
+
+    monkeypatch.setattr(
+        _sys, "argv", ["run_full_pipeline.py", "--whole-graph"])
     with pytest.raises(SystemExit):
         pipeline.parse_args()
 
@@ -4172,7 +4069,7 @@ def test_whole_graph_compiles_once_and_reuses_the_build(
     artifacts = tmp_path / "artifacts"
     ir_path = pipeline.step_a_model_ir(
         genesim, _compile_once_model_dir, tmp_path, "llama", arch, "",
-        out_dir=artifacts, whole_graph=True, build=build,
+        out_dir=artifacts, build=build,
         num_request_slots=1, batch_size=1, num_stages=1, num_dpus=4)
     assert calls["compile"] == 1
     assert ir_path.is_file()
@@ -4194,10 +4091,8 @@ def test_whole_graph_compiles_once_and_reuses_the_build(
     # 证明导出确实走了进程内分支（子进程路径会先报「没找到 sidecar」）。
     with pytest.raises(pipeline.StepFailed, match="没有任何放置结果"):
         pipeline.step_bcd_export(
-            1, 4, tmp_path, _compile_once_model_dir, arch,
-            moe_execution="", ir_path=ir_path, out_dir=artifacts,
-            num_request_slots=1, batch_size=1,
-            whole_graph=True, build=build)
+            _compile_once_model_dir, arch,
+            ir_path=ir_path, out_dir=artifacts, build=build)
 
     assert calls["compile"] == 1  # bcd 没有第二次编译
     assert seen["args"][0] is build["compiled"]  # 同一份编译产物
