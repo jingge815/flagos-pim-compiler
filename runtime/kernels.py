@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import glob
+import json
 import os
 import threading
 from dataclasses import dataclass
@@ -291,8 +292,9 @@ def compiled_linear_kernel(hal, dpu_id: int, cmd) -> None:
     num_tasklets = hardware.num_tasklets
     # 键包含数据类型、tasklet 数和硬件配置；activation 变了要重编。
     ctx = _ctx_of(cmd)
+    # 硬件 payload 含嵌套的优化开关，先转成稳定 JSON 串再作缓存键。
     key = (ctx, "linear", arg_shapes, dtype, cmd.payload.get("activation"),
-           tuple(hardware.to_payload().items()))
+           json.dumps(hardware.to_payload(), sort_keys=True))
     fn = _COMPILED_KERNEL_CACHE.get(key)
     if fn is None:
         # 锁内检查编译缓存。
@@ -1372,7 +1374,7 @@ def _compiled_kv_cache(value_shape: tuple[int, ...], cache_elems: int,
 
 
 def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
-    """`aten.scaled_dot_product_attention` 的 DPU 内核。
+    """`aten.scaled_dot_product_attention` 的 DPU 内核（逐槽读写 KV）。
 
     `compile_llama2` 不拆头，导出的图里 SDPA 仍是一个节点，所以 Llama 的
     执行计划走这里。每个头交给 `_paged_attention`：块表地址直接进内核，

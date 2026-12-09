@@ -1,0 +1,343 @@
+{
+  "model": "backend_execution_profile",
+  "time_semantics": "cumulative_memory_service_demand_inside_operator_execution_intervals",
+  "total_memory_service_time_s": 0.8441215574270547,
+  "total_ideal_memory_service_time_s": 0.6899725874431507,
+  "memory_efficiency": 0.8173853414503931,
+  "profile_complete": false,
+  "total_memory_bytes": 297694195534.2407,
+  "total_compute_demand_time_s": 9.6095095890407,
+  "total_overhead_time_s": 0.011879999999999684,
+  "total_operator_execution_time_s": 10.37620872714711,
+  "compute_ratio": 0.017723300215264762,
+  "compute_ratio_semantics": "cumulative_compute_demand_time_divided_by_cumulative_operator_execution_plus_transfer_time",
+  "memory_ratio": 0.0015568557002657655,
+  "memory_ratio_semantics": "cumulative_memory_service_time_divided_by_cumulative_operator_execution_plus_transfer_time",
+  "devices": {
+    "0": {
+      "memory_service_time_s": 0.12543426282304865,
+      "ideal_memory_time_s": 0.12543426282304865,
+      "memory_bytes": 12543426282.304668
+    },
+    "1": {
+      "memory_service_time_s": 0.10545363231479293,
+      "ideal_memory_time_s": 0.07384001062641692,
+      "memory_bytes": 23327777919.43198
+    },
+    "2": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "3": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "4": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "5": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "6": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "7": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "8": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "9": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "10": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "11": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "12": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "13": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "14": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "15": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "16": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "17": {
+      "memory_service_time_s": 0.10438205533046231,
+      "ideal_memory_time_s": 0.07321626265123055,
+      "memory_bytes": 23291987007.43198
+    },
+    "18": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "19": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "20": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "21": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "22": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "23": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "24": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "25": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "26": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "27": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "28": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "29": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "30": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "31": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "32": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "33": {
+      "memory_service_time_s": 0.10438205533046231,
+      "ideal_memory_time_s": 0.07321626265123055,
+      "memory_bytes": 23291987007.43198
+    },
+    "34": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "35": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "36": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "37": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "38": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "39": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "40": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "41": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "42": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "43": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "44": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "45": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "46": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "47": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "48": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "49": {
+      "memory_service_time_s": 0.10541640779918345,
+      "ideal_memory_time_s": 0.07380817383524904,
+      "memory_bytes": 23325951111.43198
+    },
+    "50": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "51": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "52": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "53": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "54": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "55": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "56": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "57": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "58": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "59": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "60": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "61": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "62": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "63": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    },
+    "64": {
+      "memory_service_time_s": 0.0049842190638188935,
+      "ideal_memory_time_s": 0.00450762691426201,
+      "memory_bytes": 3198551103.4321995
+    }
+  }
+}

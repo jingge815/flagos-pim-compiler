@@ -12,6 +12,7 @@ import torch
 from torch.fx import GraphModule
 
 from comm.plan import build_comm_plan
+from contracts.dtypes import WeightResidency
 from contracts.graph_meta import SPEC_META_KEY
 from contracts.op_contract import DpuShard, PIMHardwareConfig
 from contracts.pim_tensor_spec import RedistributeEdge
@@ -298,7 +299,8 @@ def _q_proj_layer_of(node) -> int:
 
 
 def peak_kernel_mram_bytes(nodes, *, hardware: PIMHardwareConfig,
-                           widths: dict | None = None) -> int:
+                           widths: dict | None = None,
+                           force_compile: bool = False) -> int:
     """计划里各内核回传的单台 MRAM 占用取最大值，取不到回传时返回 0。
 
     `widths` 非空时，顺手把回传的元素宽度按 GML op_type 收进去，
@@ -319,11 +321,13 @@ def peak_kernel_mram_bytes(nodes, *, hardware: PIMHardwareConfig,
     from contracts.ir_payloads import placement_of_module
     from contracts.op_contract import OpCompileRequest
     from opcompiler_bridge.driver import compile_op
+    from opcompiler_bridge.parallel import run_jobs
     from runtime.exec_plan_gen import _fused_activation_of, _shard_decision_of
     from runtime.kernels import _compiled_linear_supports
 
-    peak = 0
+    # 1. 串行收集唯一编译任务：探测的跳过与去重逻辑保持串行语义不变。
     seen: set[tuple] = set()
+    jobs: list[tuple] = []
     for node in nodes:
         if "linear" not in str(getattr(node, "target", "")):
             continue
@@ -356,32 +360,44 @@ def peak_kernel_mram_bytes(nodes, *, hardware: PIMHardwareConfig,
             if not _compiled_linear_supports([x_shape, w_shape], dtype):
                 continue
             raw = _shard_decision_of(spec, spec.shard_map[dpu_id])
-            try:
-                result = compile_op(OpCompileRequest(
-                    op="linear", arg_shapes=[x_shape, w_shape],
-                    hardware=hardware, dtype=dtype,
-                    num_tasklets=hardware.num_tasklets,
-                    shard=None if raw is None else DpuShard.from_payload(raw),
-                    activation=activation))
-            except (RuntimeError, ValueError):
-                # 这是**探测**，不是编译：拿不到就跳过这个形状，绝不让它打断
-                # 整个 compile_llama2。三种拿不到的情形都走这里：
-                #   - `ToolchainUnavailable`（RuntimeError 子类）：没装 PIM pass
-                #   - `ValueError`：形状不满足 A 路契约（K 维、2 的幂等）
-                #   - `RuntimeError`：`triton-opt` 自己拒了。实测 tp4 的
-                #     `M=1 N=16 K=64` 没有合法的 2 的幂分块，而运行时对这种
-                #     形状本来就退回 numpy 内核 —— 它不占内核 tile。
-                continue
-            if not result.pimir:
-                continue
-            back = placement_of_module(result.pimir)
-            if back.placed_mram_bytes:
-                peak = max(peak, back.placed_mram_bytes)
-            # 宽度与图上 dtype 相同就是回声，不是新信息：探测按 spec.dtype 编译，
-            # 回传必然等于 dtype_bytes(spec.dtype)。只留真正不同的那个。
-            if (widths is not None and back.placed_elem_bytes
-                    and back.placed_elem_bytes != dtype_bytes(dtype)):
-                widths.setdefault("Gemm", back)
+            jobs.append((x_shape, w_shape, dtype, activation, raw))
+
+    def probe(job: tuple):
+        # 这是**探测**，不是编译：拿不到就返回 None，绝不让它打断整个
+        # compile_llama2。三种拿不到的情形都走这里：
+        #   - `ToolchainUnavailable`（RuntimeError 子类）：没装 PIM pass
+        #   - `ValueError`：形状不满足 A 路契约（K 维、2 的幂等）
+        #   - `RuntimeError`：`triton-opt` 自己拒了。实测 tp4 的
+        #     `M=1 N=16 K=64` 没有合法的 2 的幂分块，而运行时对这种
+        #     形状本来就退回 numpy 内核 —— 它不占内核 tile。
+        x_shape, w_shape, dtype, activation, raw = job
+        try:
+            result = compile_op(OpCompileRequest(
+                op="linear", arg_shapes=[x_shape, w_shape],
+                hardware=hardware, dtype=dtype,
+                num_tasklets=hardware.num_tasklets,
+                shard=None if raw is None else DpuShard.from_payload(raw),
+                activation=activation), force=force_compile)
+        except (RuntimeError, ValueError):
+            return None
+        if not result.pimir:
+            return None
+        return placement_of_module(result.pimir)
+
+    # 2. 并行探测：各任务走 compile_op 的独立缓存 key 与文件锁，互不影响；
+    #    结果按提交顺序聚合，与串行版逐项一致。
+    peak = 0
+    for job, back in zip(jobs, run_jobs(probe, jobs)):
+        if back is None:
+            continue
+        if back.placed_mram_bytes:
+            peak = max(peak, back.placed_mram_bytes)
+        # 宽度与图上 dtype 相同就是回声，不是新信息：探测按 spec.dtype 编译，
+        # 回传必然等于 dtype_bytes(spec.dtype)。只留真正不同的那个。
+        dtype = job[2]
+        if (widths is not None and back.placed_elem_bytes
+                and back.placed_elem_bytes != dtype_bytes(dtype)):
+            widths.setdefault("Gemm", back)
     return peak
 
 
@@ -851,13 +867,26 @@ def compile_llama2(
     )
 
 
-def write_weight_shards(gm: GraphModule, mem_plans: dict[int, DPUPlan], backend) -> None:
-    """按内存蓝图将权重的本地分片写入各 DPU 的 MRAM。"""
+def write_weight_shards(gm: GraphModule, mem_plans: dict[int, DPUPlan], backend,
+                        *, dpu_id_offset: int = 0) -> None:
+    """按内存蓝图将权重的本地分片写入各 DPU 的 MRAM。
+
+    `dpu_id_offset` 把写入目标平移到副本 g 的物理块（g×num_dpus）——
+    mem_plans 键仍是副本 0 的基数（spec 查询按基数），缺省 0 即原行为。
+
+    按部署常驻位宽规划出来的权重区放的是压缩后的字节，数值类型的完整分片
+    写进去会越界压到 KV 区，所以这类蓝图只供仿真评估，到这里直接拒绝。
+    """
     by_target = {n.target: n for n in gm.graph.nodes if n.op == "get_attr"}
     for dpu_id, plan in mem_plans.items():
         for name, off in plan.weight.items():
             node = by_target[name]
-            detail = node.meta[SPEC_META_KEY].shard_map[dpu_id]
+            spec = node.meta[SPEC_META_KEY]
+            if spec.residency_bits is not None:
+                raise ValueError(
+                    f"权重 {name} 按部署位宽 {spec.residency_bits} 常驻，权重区放不下"
+                    "数值类型的完整分片；压缩常驻的蓝图只用于仿真评估，不能由主机编排器执行")
+            detail = spec.shard_map[dpu_id]
             obj = gm
             for part in name.split("."):
                 obj = getattr(obj, part)
@@ -868,9 +897,16 @@ def write_weight_shards(gm: GraphModule, mem_plans: dict[int, DPUPlan], backend)
                 local = obj[:, detail.start_idx : detail.end_idx].numpy()
             else:
                 local = obj.numpy()
-            backend.write_local(dpu_id, off, np.ascontiguousarray(local))
+            backend.write_local(dpu_id + dpu_id_offset, off,
+                                np.ascontiguousarray(local))
 
 
 def load_weights(compiled: CompiledModel, backend) -> None:
-    """`write_weight_shards` 的 `CompiledModel` 入口（权重区 offset 两图共用）。"""
-    write_weight_shards(compiled.prefill_gm, compiled.mem_plans, backend)
+    """`write_weight_shards` 的 `CompiledModel` 入口（权重区 offset 两图共用）。
+
+    DP 副本（R21-02b）：每个副本的物理块各写一份权重（权重复制 ×G）；
+    replicas=1 时单副本即原行为。"""
+    num_dpus = compiled.strategy.num_dpus
+    for replica in range(compiled.strategy.replicas):
+        write_weight_shards(compiled.prefill_gm, compiled.mem_plans, backend,
+                            dpu_id_offset=replica * num_dpus)

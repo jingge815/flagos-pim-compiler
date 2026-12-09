@@ -1,0 +1,127 @@
+version: 1
+run_name: ceva-phase-bench-strategy-pp1-b1
+model:
+  model_dir: null
+  ir: null
+  prefill_seq_len: 128
+  max_seq: null
+  # 部署常驻位宽：厂商 GS 输出里线性层权重每元素半字节、lm_head 一字节。
+  weight_residency:
+    linear: 4
+    lm_head: 8
+    embedding: 8
+  trace:
+    path: ../../../genesim/traces/phase_bench_1r_in128_pad256_out64.json
+    num_requests: 1
+    synthetic: null
+profile:
+  path: ../../contracts/profiles/ceva_64core_4e.json
+optimization:
+  constant_fold: true
+  cse: true
+  dce: true
+  loop_tiling: true
+space:
+  strategy:
+    enabled: true
+    num_dpus:
+    - 1
+    num_stages:
+    - 1
+  op:
+    enabled: true
+    num_tasklets:
+    - 4
+  optimization:
+    enabled: false
+    field: cse
+    values:
+    - true
+  hardware:
+    enabled: false
+    fields: {}
+placement:
+  enabled: false
+  algorithm: simulated_annealing
+  evaluation_backend: pipeline
+  validation_backend: pipeline
+  objective_metric: total_time_s
+  objective_weights:
+    compute: 0.5
+    communication: 0.25
+    memory: 0.25
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  seed: 0
+  moves:
+    max_segment_ops: 8
+    max_layer_block_layers: 4
+    weights: {}
+  algorithm_params: {}
+search:
+  algorithm: enumerate
+  seed: 0
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  layer_weights:
+    strategy: 1
+    op: 0
+    hardware: 0
+  algorithm_params: {}
+cache:
+  mode: fast
+simulation:
+  use_cost_sidecar: false
+  vendor_phase_file: ../../../genesim/models/llama2_7b_vendor_phase_in256_pp1.json
+  vendor_device_factors:
+    decode:
+      factor: 0.56442
+      shape:
+        query_tokens: 1
+        kv_slots: 1024
+        dtype: float16
+      engines_per_dpu: 4
+      engine_spec: 8k
+      workload:
+        stage: decode
+        graph: decode
+        steps: 10
+      device_cycles: 18846471.6
+      analyzer_cycles: 1043458
+      analyzer_replicas: 32
+      m1_sha256: 4341847f4bbc673a9ebd2e28468a7c6d296f4c58764df981218dfb7852b46b3d
+      device_counters:
+        path: /data/fjg/ceva/runs/merged_ceva_20261115/run/performance_counters.txt
+        sha256: c95b000b20e3e4816a3a1bb679e80f218efbcb92309716e61ac3e43c2e46b529
+    prefill:
+      factor: 3.0738025518262795
+      shape:
+        dtype: float16
+        kv_slots: 256
+        query_tokens: 256
+      engines_per_dpu: 4
+      engine_spec: 8k
+      workload:
+        stage: prefill
+        graph: prompt
+        steps: 1
+      device_cycles: 257750590.0
+      analyzer_cycles: 2620437.0
+      analyzer_replicas: 32
+      m1_sha256: c9bbaa23076b95c829302a8cff5b66af927b1b6e56aa11dd12a7657e0694c7fc
+      device_counters:
+        path: /data/fjg/ceva/runs/ours_in256_dev/run/performance_counters.txt
+        sha256: baf5efde3970fdbc131759fb0223fb16ade44842c364c3e9a7d8b87749e8adc6
+calibration:
+  validation_report: null
+sweep:
+  fields: {}
+  core_policy: fixed_dpus
+  knee_improvement_threshold: 0.05
+  pareto:
+    resource: total_physical_memory_bytes
+    direction: minimize
+output:
+  dir: ../../test-results/ceva-phase-bench/strategy-pp1-b1

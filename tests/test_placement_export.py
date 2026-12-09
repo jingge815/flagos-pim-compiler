@@ -23,6 +23,49 @@ NUM_DPUS = 4
 HIDDEN_SIZE = 64
 INTERMEDIATE_SIZE = 176
 NUM_HEADS = 4
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _tiny_llama_at_batch(batch: int) -> GraphModule:
+    """同款 tiny 模型按 [batch, S] 导出：batch 维进图后同链标注与传播。"""
+    sequence_length = 16
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=32000,
+            hidden_size=HIDDEN_SIZE,
+            intermediate_size=INTERMEDIATE_SIZE,
+            num_hidden_layers=1,
+            num_attention_heads=NUM_HEADS,
+            num_key_value_heads=NUM_HEADS,
+            max_position_embeddings=sequence_length,
+            bos_token_id=1,
+            eos_token_id=2,
+            pad_token_id=0,
+        )
+    ).eval()
+    input_ids = (
+        torch.arange(sequence_length, dtype=torch.long)
+        .unsqueeze(0).repeat(batch, 1)
+    )
+    blocked = torch.triu(torch.ones(sequence_length, sequence_length, dtype=torch.bool), diagonal=1)
+    causal_mask = torch.zeros((1, 1, sequence_length, sequence_length), dtype=torch.float32)
+    causal_mask.masked_fill_(blocked, torch.finfo(causal_mask.dtype).min)
+    gm = torch.export.export(
+        _FixedMaskLlama(model), (input_ids, causal_mask), strict=True
+    ).module()
+    partition_graph(gm)
+    shard_config = llama_strategy(
+        NUM_DPUS,
+        num_stages=1,
+        num_heads=NUM_HEADS,
+        num_kv_heads=NUM_HEADS,
+        intermediate_size=INTERMEDIATE_SIZE,
+        vocab_size=32000,
+        num_layers=1,
+    )
+    propagate_specs(gm, shard_config)
+    return gm
 
 
 @pytest.fixture(scope="module")
@@ -395,6 +438,212 @@ def test_kv_writeback_never_enters_the_communication_account(
     assert "local_slice" not in account
 
 
+def _export_with_one_collective(
+    annotated_tiny_llama, tmp_path, **overrides
+):
+    """在清空原重分布边后注入一条集合通信边，验证导出侧数值契约。"""
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+
+    gm = deepcopy(annotated_tiny_llama)
+    for node in gm.graph.nodes:
+        if REDISTRIBUTE_META_KEY in node.meta:
+            node.meta[REDISTRIBUTE_META_KEY] = []
+    carrier = next(
+        node for node in gm.graph.nodes if node.op == "call_function")
+    edge = SimpleNamespace(
+        edge_id=9001,
+        type="all_gather",
+        nbytes=4096,
+        src_loc={"device": "DPU", "dpus": [0, 1]},
+        dst_loc={"device": "DPU", "dpus": [0, 1]},
+        dtype="float16",
+        shape=(16, 64),
+    )
+    for name, value in overrides.items():
+        setattr(edge, name, value)
+    carrier.meta[REDISTRIBUTE_META_KEY] = [edge]
+
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    return export_placement_to_genesim(
+        gm, ir_path, tmp_path / "placed.ir", tmp_path / "sidecar.json",
+    )
+
+
+@pytest.mark.parametrize("overrides", [
+    {"nbytes": True},
+    {"nbytes": 4096.9},
+    {"nbytes": -4096},
+    {"nbytes": 0},
+    {"nbytes": 10 ** 1000},
+    {"src_loc": {"device": "DPU", "dpus": [0.0]}},
+    {"src_loc": {"device": "DPU", "dpus": [True]}},
+    {"src_loc": {"device": "DPU", "dpus": [-1]}},
+    {"src_loc": {"device": "DPU", "dpus": []},
+     "dst_loc": {"device": "DPU", "dpus": []}},
+])
+def test_export_rejects_malformed_collective_fields(
+    annotated_tiny_llama, tmp_path, overrides
+) -> None:
+    """畸形 nbytes/dpu_ids 必须在写 sidecar 之前被拒绝。"""
+    with pytest.raises(ValueError):
+        _export_with_one_collective(
+            annotated_tiny_llama, tmp_path, **overrides)
+    assert not (tmp_path / "sidecar.json").exists()
+
+
+def test_collective_number_contract_matches_the_cost_model() -> None:
+    """字节量与派生系数必须能被 GeneSim 的浮点成本模型表示。
+
+    任意精度整数能通过正整数检查，但常量分支的 float() 会溢出，
+    序列分支的除法也会溢出或下溢成 0；导出侧必须与消费端拒绝同一批值。
+    """
+    from genesim_bridge.placement_export import _collective_number_errors
+
+    for nbytes, seq_len in (
+        (10 ** 1000, None),
+        (10 ** 1000, 16),
+        (4096, 10 ** 1000),
+    ):
+        assert _collective_number_errors(nbytes, seq_len), (nbytes, seq_len)
+    for nbytes, seq_len in (
+        (4096, None),
+        (4096, 16),
+        (2 ** 100, None),
+        (2 ** 100, 2 ** 20),
+    ):
+        assert _collective_number_errors(nbytes, seq_len) == []
+
+
+def test_export_accepts_large_representable_collective_numbers(
+    annotated_tiny_llama, tmp_path
+) -> None:
+    """可表示的大整数原样导出，不能被新契约误拒。"""
+    big = 2 ** 100
+    sidecar = _export_with_one_collective(
+        annotated_tiny_llama, tmp_path, nbytes=big)
+    assert sidecar["collectives"] == [{
+        "type": "all_gather",
+        "nbytes": big,
+        "dpu_ids": [0, 1],
+        "seq_len": 16,
+    }]
+
+
+def test_export_writes_legal_collective_fields_exactly(
+    annotated_tiny_llama, tmp_path
+) -> None:
+    """合法整数原样写出，不做 int() 之外的静默改写。"""
+    sidecar = _export_with_one_collective(annotated_tiny_llama, tmp_path)
+    assert sidecar["collectives"] == [{
+        "type": "all_gather",
+        "nbytes": 4096,
+        "dpu_ids": [0, 1],
+        "seq_len": 16,
+    }]
+
+
+def _export_with_collectives(gm, tmp_path, edges):
+    """清空图上原重分布边后注入给定边列表，返回导出 sidecar。"""
+    from copy import deepcopy
+
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+
+    gm = deepcopy(gm)
+    for node in gm.graph.nodes:
+        if REDISTRIBUTE_META_KEY in node.meta:
+            node.meta[REDISTRIBUTE_META_KEY] = []
+    carrier = next(node for node in gm.graph.nodes if node.op == "call_function")
+    carrier.meta[REDISTRIBUTE_META_KEY] = list(edges)
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    return export_placement_to_genesim(
+        gm, ir_path, tmp_path / "placed.ir", tmp_path / "sidecar.json",
+    )
+
+
+def test_collectives_bytes_stay_per_row_across_export_batches(tmp_path) -> None:
+    """K6 不变性（导出侧）：集合通信字节不得携带编译档 batch 维。
+
+    多档扫参按档列表最大档编译图，[B_export, S] 图上量出的激活与 token id
+    字节乘过 batch 维；sidecar 必须写单行口径（消费侧按本次 forward 的
+    真实行数计价），否则同一 B 运行的通信量正比于档列表里的最大档
+    （round12–14 严重问题 2，b4g1 两代 sidecar 下 wall 差 16.5% 的根因）。
+    """
+    baseline = None
+    for batch in (1, 4, 8):
+        gm = _tiny_llama_at_batch(batch)
+        sidecar = _export_with_collectives(
+            gm, tmp_path, _real_collective_edges(gm))
+        got = [
+            (e["type"], tuple(e["dpu_ids"]), e["seq_len"], e["nbytes"])
+            for e in sidecar["collectives"]
+        ]
+        assert got, "fixture 图上应有集合通信边"
+        if baseline is None:
+            baseline = got
+        else:
+            assert got == baseline, f"B_export={batch} 的通信字节不是单行口径"
+
+
+def _real_collective_edges(gm: GraphModule):
+    """取出图上真实的 all_gather/scatter 重分布边（注入用原样保留）。"""
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+
+    edges = [
+        edge
+        for node in gm.graph.nodes
+        for edge in node.meta.get(REDISTRIBUTE_META_KEY, [])
+        if edge.type in ("all_gather", "scatter")
+    ]
+    return edges
+
+
+def test_sidecar_version_declares_per_row_collectives_contract(tmp_path) -> None:
+    """sidecar 版本必须钉住单行通信口径的契约代（round15 问题 2）。
+
+    v6 起 collectives[].nbytes 语义为单行口径；口径变更不递增版本会让
+    旧口径产物与新计价公式静默混用（K6 的隐蔽形态）。导出侧版本必须与
+    消费侧契约常量一致（refine_profile.SIDECAR_SCHEMA_VERSION 与 genesim
+    的 PLACEMENT_SCHEMA_VERSION），口径变更 = 显式递增版本并同步两侧。
+    """
+    from genesim_bridge.refine_profile import SIDECAR_SCHEMA_VERSION
+
+    gm = _tiny_llama_at_batch(4)
+    sidecar = _export_with_collectives(
+        gm, tmp_path, _real_collective_edges(gm))
+    assert sidecar["version"] == SIDECAR_SCHEMA_VERSION == 6
+
+
+def test_collective_batch_dim_division_rule(tmp_path) -> None:
+    """按形状首维识别 batch 维：激活与 token id 除回单行，掩码不除。"""
+    from types import SimpleNamespace
+
+    def edge(edge_id, type_, nbytes, dtype, shape):
+        return SimpleNamespace(
+            edge_id=edge_id, type=type_, nbytes=nbytes,
+            src_loc={"device": "DPU", "dpus": [0, 1]},
+            dst_loc={"device": "DPU", "dpus": [0, 1]},
+            dtype=dtype, shape=shape,
+        )
+
+    activation = edge(9001, "all_gather", 8 * 16 * 64 * 2, "float16", (8, 16, 64))
+    token_ids = edge(9002, "scatter", 8 * 16 * 8, "int64", (8, 16))
+    mask = edge(9003, "all_gather", 16 * 16 * 2, "float16", (1, 1, 16, 16))
+    sidecar = _export_with_collectives(
+        _tiny_llama_at_batch(8), tmp_path, [activation, token_ids, mask])
+    by_id = {e["nbytes"]: e for e in sidecar["collectives"]}
+    # [8,16,64] 激活与 [8,16] token id 携带 batch 因子：除 8 后写单行字节。
+    assert 16 * 64 * 2 in by_id and by_id[16 * 64 * 2]["seq_len"] == 16
+    assert 16 * 8 in by_id and by_id[16 * 8]["seq_len"] is None
+    # [1,1,16,16] 掩码是广播形状、不含 batch 因子，原值保留。
+    assert 16 * 16 * 2 in by_id and by_id[16 * 16 * 2]["seq_len"] is None
+    assert 8 * 16 * 64 * 2 not in by_id and 8 * 16 * 8 not in by_id
+
+
 def _two_layer_graph() -> GraphModule:
     """两层的小模型图，用来验证层到流水段的钉死。"""
     sequence_length = 16
@@ -470,6 +719,11 @@ def test_non_gemm_ops_are_pinned_to_their_layer_stage(tmp_path) -> None:
 
     gemm = sidecar["operators"]["0"]
     assert gemm["shards"], "GEMM 的分片被钉层逻辑冲掉了"
+    assert gemm["pimir_route"] == "a", gemm
+    header = Path(gemm["pimir_path"]).read_text().split("}", 1)[0]
+    for name in ("pim.num-dpus", "pim.num-tasklets", "pim.mram-bytes",
+                 "pim.wram-bytes", "pim.dma-align", "pim.target"):
+        assert name in header, (name, header)
 
 
 def test_bpath_entries_keep_the_sidecar_shape() -> None:
@@ -501,6 +755,14 @@ def test_bpath_entries_keep_the_sidecar_shape() -> None:
         assert entry is not None, f"{op_type} 没进 sidecar"
         assert entry["op_type"] == op_type
         assert "pimir_path" in entry, f"{op_type} 没有 pimir_path"
+        # 消费方按路由核对实际写出的预算属性；B 路也必须写 DPU/tasklet，
+        # 否则改 tasklet 时 B 路 PIMIR 字节不变，无法证明参数进了产物。
+        assert entry["pimir_route"] == "b", entry
+        header = Path(entry["pimir_path"]).read_text().split("}", 1)[0]
+        for name in ("pim.num-dpus", "pim.num-tasklets", "pim.mram-bytes",
+                     "pim.wram-bytes", "pim.dma-align", "pim.target"):
+            assert name in header, (op_type, name, header)
+        assert "kind = replicate" in header, (op_type, header)
         # 关键：缺了它，消费方 `entry["shards"]` 会抛 KeyError。
         assert "shards" in entry, f"{op_type} 的条目没有 shards"
 
@@ -508,6 +770,33 @@ def test_bpath_entries_keep_the_sidecar_shape() -> None:
     for entry in sidecar["operators"].values():
         assert isinstance(entry["shards"], list), entry["op_type"]
     assert sidecar["operators"]["0"]["shards"] == [{"dpu_id": 0}]
+
+
+def test_bpath_entry_records_symbolic_dim_placeholders() -> None:
+    """B 路条目要登记符号维的占位值。
+
+    仿真侧靠它把整算子相位轨迹的静态形状缩放到实际请求；缺了它，运行时
+    要么按请求行数重复整条轨迹（128 倍失真），要么拒绝执行。
+    """
+    from genesim_bridge.placement_export import (
+        _SYMBOLIC_DIM, _attach_bpath_pimir,
+    )
+
+    operators = {
+        0: {"op_id": 0, "op_type": "GEMV_SCORE",
+            "input_shapes": [["Tq", 128], ["Tp+Tq", 128]],
+            "output_shapes": [["Tq", "Tp+Tq"]]},
+        1: {"op_id": 1, "op_type": "SILU",
+            "input_shapes": [[8, 64]], "output_shapes": [[8, 64]]},
+    }
+    sidecar = {"operators": {}}
+    _attach_bpath_pimir(operators, sidecar)
+
+    assert sidecar["operators"]["0"]["symbolic_dim_placeholder"] == {
+        "Tq": _SYMBOLIC_DIM,
+        "Tp+Tq": _SYMBOLIC_DIM,
+    }
+    assert sidecar["operators"]["1"]["symbolic_dim_placeholder"] == {}
 
 
 def test_bpath_matmul_ignores_fused_activation() -> None:
@@ -636,8 +925,70 @@ def test_local_shard_widths_follow_each_projection(
             assert shard["local_in_features"] == want_in, (op_id, entry)
             assert shard["local_out_features"] == want_out, (op_id, entry)
 
-    assert sidecar["version"] == 3
+    assert sidecar["version"] == 6
     assert sidecar["ir_num_operators"] == 11
+
+
+def test_sidecar_exports_the_same_byte_budget(
+    annotated_tiny_llama, tmp_path
+) -> None:
+    """放置 sidecar 必须带物理 MRAM、系统预留和可用量。
+
+    GeneSim 的 CEVA 严格模式据此核对 `ceva.local_memory_bytes` 与
+    `ceva.sys_reserve_bytes`；缺了这三项，按另一套预算搜索的分块、放置和
+    计时输入就会被当成当前硬件的产物。
+    """
+    from contracts.op_contract import PIMHardwareConfig
+
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    reserve = 64 * 2**20
+    hardware = PIMHardwareConfig(
+        num_dpus=NUM_DPUS,
+        num_tasklets=16,
+        mram_bytes_per_dpu=8000000000,
+        wram_bytes_per_dpu=65536,
+        dma_align=64,
+    )
+
+    sidecar = export_placement_to_genesim(
+        annotated_tiny_llama, ir_path,
+        tmp_path / "placed.ir", tmp_path / "sc.json",
+        hardware=hardware,
+        sys_reserve_bytes=reserve,
+    )
+
+    assert sidecar["version"] == 6
+    assert sidecar["hardware"] == {
+        "mram_bytes_per_dpu": 8000000000,
+        "sys_reserve_bytes": reserve,
+        "usable_mram_bytes": 8000000000 - reserve,
+    }
+
+
+def test_sidecar_rejects_a_reserve_larger_than_capacity(
+    annotated_tiny_llama, tmp_path
+) -> None:
+    """预留不能吃掉整份预算，否则导出的可用量没有意义。"""
+    from contracts.op_contract import PIMHardwareConfig
+
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    hardware = PIMHardwareConfig(
+        num_dpus=NUM_DPUS,
+        num_tasklets=16,
+        mram_bytes_per_dpu=1 << 20,
+        wram_bytes_per_dpu=65536,
+        dma_align=64,
+    )
+
+    with pytest.raises(ValueError):
+        export_placement_to_genesim(
+            annotated_tiny_llama, ir_path,
+            tmp_path / "placed.ir", tmp_path / "sc.json",
+            hardware=hardware,
+            sys_reserve_bytes=1 << 20,
+        )
 
 
 def test_shard_widths_sum_to_the_global_width(
@@ -992,7 +1343,7 @@ def test_the_measured_tile_carries_the_returned_footprint() -> None:
 
     hw = PIMHardwareConfig(num_dpus=1, num_tasklets=4, mram_bytes_per_dpu=1 << 32,
                            wram_bytes_per_dpu=65536, dma_align=64)
-    tile_n, _path, placed = _measure_kernel_tile_n(4096, 4096, "float16", hw, {})
+    tile_n, _path, placed, _tile_m = _measure_kernel_tile_n(4096, 4096, "float16", hw, {})
     assert tile_n > 0
     assert placed is not None and placed > 0, (
         "测出了分块却没有回传单台占用，sidecar 写不出 placed_mram_bytes")
@@ -1564,6 +1915,37 @@ def test_fused_gate_kernel_carries_the_activation(annotated_tiny_llama, tmp_path
     assert up_ops.count(OPCODE_LUT) == 0
 
 
+def test_sidecar_records_compiler_strategy_and_profile_hash(
+        annotated_tiny_llama, tmp_path) -> None:
+    """sidecar 要能回读策略、DPU 映射、三档容量与编译画像摘要。"""
+    from contracts.hardware_profile import load_profile
+    from graph.strategy import llama_strategy
+
+    profile = load_profile(
+        Path(__file__).resolve().parent.parent / "contracts" / "profiles"
+        / "generic.json")
+    strategy = llama_strategy(
+        4, num_stages=1, num_heads=NUM_HEADS, num_kv_heads=NUM_HEADS,
+        intermediate_size=INTERMEDIATE_SIZE, vocab_size=32000, num_layers=1)
+    hardware = profile.to_pim_hardware_config(4, 4)
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    sidecar = export_placement_to_genesim(
+        annotated_tiny_llama, ir_path, tmp_path / "placed.ir",
+        tmp_path / "sc.json", hardware=hardware, strategy=strategy,
+        profile=profile, sys_reserve_bytes=0,
+        dpu_to_cluster=((0, 0), (0, 1), (0, 2), (0, 3)))
+    compiler = sidecar["compiler"]
+    assert compiler["strategy"]["name"] == strategy.name
+    assert compiler["strategy"]["tp_width"] == 4
+    assert compiler["hardware"]["optimizations"] == (
+        hardware.optimizations.to_payload())
+    assert compiler["compile_profile_sha256"] == profile.compile_profile_sha256()
+    assert compiler["physical_mram_bytes"] == profile.cluster_memory_bytes
+    assert compiler["usable_mram_bytes"] == profile.cluster_memory_bytes
+    assert sidecar["dpu_to_cluster"] == [[0, 0], [0, 1], [0, 2], [0, 3]]
+
+
 def test_placement_export_prepares_fusion_before_sidecar(annotated_tiny_llama, tmp_path) -> None:
     """放置导出入口应先运行图融合，sidecar 才能带上融合清单。"""
     from scripts.export_pp_placement import _fuse_for_placement
@@ -1662,7 +2044,7 @@ def test_measured_gate_kernel_is_fused_by_the_operator_compiler(monkeypatch) -> 
     monkeypatch.setattr(driver, "compile_op", spy)
     hw = PIMHardwareConfig(num_dpus=1, num_tasklets=4, mram_bytes_per_dpu=1 << 32,
                            wram_bytes_per_dpu=65536, dma_align=64)
-    _tile, path, _placed = _measure_kernel_tile_n(
+    _tile, path, _placed, _tile_m = _measure_kernel_tile_n(
         256, 512, "float16", hw, {}, activation="silu")
     assert [r.activation for r in seen] == ["silu"], seen
     text = Path(path).read_text()
@@ -2230,3 +2612,139 @@ def test_bpath_kv_ops_keep_symbolic_history_dims() -> None:
     text = Path(score["pimir_path"]).read_text()
     assert "tensor<1x128xi8>" in text, text
     assert "tensor<128x128xi8>" in text, text
+
+def test_export_declares_toolchain_identity(annotated_tiny_llama, tmp_path):
+    """外置输出目录也要能从 sidecar 读出编译源码与工具内容身份。"""
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    sidecar = export_placement_to_genesim(
+        annotated_tiny_llama, ir_path, tmp_path / "placed.ir",
+        tmp_path / "sidecar.json")
+    toolchain = sidecar["compiler"]["toolchain"]
+    assert len(toolchain["graph_compiler"]["source_sha256"]) == 64
+    assert toolchain["tools"]["triton_opt"]["sha256"]
+    assert toolchain["tools"]["gcc"]["path"]
+
+
+def test_tensor_pu_capacity_aggregates_residents_on_the_same_pu() -> None:
+    """两个单块都合法但落在同一 TensorPU 时，合计超限必须拒绝。"""
+    from types import SimpleNamespace
+
+    from contracts.hardware_profile import load_profile
+    from genesim_bridge.placement_export import validate_tensor_pu_capacity
+    from memory.mem_planner import ResidentAllocation
+
+    generic = load_profile(REPO_ROOT / "contracts" / "profiles" / "generic.json")
+    profile = generic.with_fields(tensors_per_cluster=2)
+    capacity = profile.tensor_pu_memory_bytes
+    six_tenths = capacity * 6 // 10
+
+    def plan(*allocations):
+        return SimpleNamespace(resident_allocations=tuple(allocations))
+
+    # 索引 0 与 1 轮转到不同 TPU：同量分散合法，不能按整簇占用误拒。
+    spread = SimpleNamespace(mem_plans={0: plan(
+        ResidentAllocation("w0", "w0", six_tenths),
+        ResidentAllocation("w1", "w1", six_tenths))})
+    assert validate_tensor_pu_capacity(profile, spread) == six_tenths
+
+    # 索引 0 与 2 轮转到同一 TPU：单块都小于限额，合计 1.2 倍必须拒绝。
+    together = SimpleNamespace(mem_plans={0: plan(
+        ResidentAllocation("w0", "w0", six_tenths),
+        ResidentAllocation("w1", "w1", 0),
+        ResidentAllocation("w2", "w2", six_tenths))})
+    with pytest.raises(ValueError, match="TensorPU"):
+        validate_tensor_pu_capacity(profile, together)
+
+
+def test_tensor_pu_capacity_rejects_one_oversized_block() -> None:
+    from types import SimpleNamespace
+
+    from contracts.hardware_profile import load_profile
+    from genesim_bridge.placement_export import validate_tensor_pu_capacity
+    from memory.mem_planner import ResidentAllocation
+
+    generic = load_profile(REPO_ROOT / "contracts" / "profiles" / "generic.json")
+    capacity = generic.tensor_pu_memory_bytes
+    compiled = SimpleNamespace(mem_plans={0: SimpleNamespace(
+        resident_allocations=(
+            ResidentAllocation("w0", "w0", capacity + 1),))})
+    with pytest.raises(ValueError, match="TensorPU"):
+        validate_tensor_pu_capacity(generic, compiled)
+
+
+def test_export_rejects_single_tensor_pu_overflow_before_products(
+        tmp_path, monkeypatch) -> None:
+    """图编译导出在写放置产物之前就拒绝单 PU 装不下的方案。"""
+    from types import SimpleNamespace
+
+    import runtime.compile as runtime_compile
+    from contracts.hardware_profile import load_profile
+    from genesim_bridge.placement_export import export_placement_for_strategy
+    from memory.mem_planner import ResidentAllocation
+
+    generic = load_profile(REPO_ROOT / "contracts" / "profiles" / "generic.json")
+    capacity = generic.tensor_pu_memory_bytes
+    compiled = SimpleNamespace(mem_plans={0: SimpleNamespace(
+        resident_allocations=(
+            ResidentAllocation("w0", "w0", capacity + 1),))})
+    monkeypatch.setattr(
+        runtime_compile, "compile_llama2", lambda *args, **kwargs: compiled)
+
+    strategy = SimpleNamespace(
+        num_dpus=8, num_stages=4, replicas=1, weight_rules=(),
+        dpu_ids=tuple(range(8)))
+    with pytest.raises(ValueError, match="TensorPU"):
+        export_placement_for_strategy(
+            object(), tmp_path / "base.ir", tmp_path / "out",
+            strategy=strategy, hw=generic.to_hw_budget(),
+            hardware=generic.to_pim_hardware_config(8, 4),
+            prefill_seq_len=16, max_seq=32, profile=generic)
+    assert not (tmp_path / "out" / "placement.json").exists()
+
+
+# ---- 评审 round05：逐请求 KV 峰值与并发上限进入单 PU 容量判据 ----
+
+def test_tensor_pu_capacity_uses_the_request_concurrency() -> None:
+    """并发上限改变请求峰值；编译前置与仿真用同一 top-N 口径。"""
+    from types import SimpleNamespace
+
+    from contracts.hardware_profile import load_profile
+    from genesim_bridge.placement_export import validate_tensor_pu_capacity
+    from memory.mem_planner import ResidentAllocation
+
+    generic = load_profile(REPO_ROOT / "contracts" / "profiles" / "generic.json")
+    capacity = generic.tensor_pu_memory_bytes
+    tensor = ResidentAllocation(
+        "kv-unit", "kv:0:0:k", 0,
+        (capacity * 6 // 10, capacity * 6 // 10))
+    compiled = SimpleNamespace(mem_plans={0: SimpleNamespace(
+        resident_allocations=(tensor,))})
+    assert validate_tensor_pu_capacity(
+        generic, compiled, concurrency=1) == capacity * 6 // 10
+    with pytest.raises(ValueError, match="TensorPU"):
+        validate_tensor_pu_capacity(generic, compiled, concurrency=2)
+
+
+def test_export_single_pu_limit_is_the_usable_capacity_share() -> None:
+    """导出前置消费画像的单 PU 限额，预留后的物理均分不再被接受。"""
+    from types import SimpleNamespace
+
+    from contracts.hardware_profile import load_profile
+    from genesim_bridge.placement_export import validate_tensor_pu_capacity
+    from memory.mem_planner import ResidentAllocation
+
+    profile = load_profile(
+        REPO_ROOT / "contracts" / "profiles" / "generic.json").with_fields(
+        sys_reserve_bytes=1024)
+    limit = profile.tensor_pu_memory_bytes
+    legacy = profile.cluster_memory_bytes // profile.tensors_per_cluster
+    assert legacy > limit
+
+    def compiled(size):
+        return SimpleNamespace(mem_plans={0: SimpleNamespace(
+            resident_allocations=(ResidentAllocation("w", "w", size),))})
+
+    assert validate_tensor_pu_capacity(profile, compiled(limit)) == limit
+    with pytest.raises(ValueError, match="TensorPU"):
+        validate_tensor_pu_capacity(profile, compiled(legacy))

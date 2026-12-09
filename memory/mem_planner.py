@@ -7,7 +7,7 @@ from math import prod
 
 from torch.fx import Node
 
-from contracts.dtypes import dtype_bytes
+from contracts.dtypes import dtype_bytes, residency_bytes
 from contracts.graph_meta import DEVICE_DPU, REDISTRIBUTE_META_KEY, SPEC_META_KEY
 from contracts.op_contract import (
     DPU_DMA_ALIGN, DPU_MRAM_BYTES, DPU_SYS_RESERVE_BYTES,
@@ -88,6 +88,16 @@ class DPUPlan:
     # 只在 exact 模式非空；地址在激活窗口内，随窗口平移。
     moe_prefill: dict = field(default_factory=dict)   # 名 -> MoEBuffer
     moe_decode: dict = field(default_factory=dict)    # 名 -> MoEBuffer
+    # 单块最大常驻/瞬时分配的字节数。多 TensorPU 的簇可以整簇共享容量，
+    # 但任何一块张量必须能放进单个 TensorPU。
+    peak_allocation_bytes: int = 0
+    # 内核 tile 字节数（算子编译器回传的瞬时占用），容量表与超限报错用。
+    kernel_mram_bytes: int = 0
+    # KV 槽数（=closed batch 的 B 档），容量表的 batch 标注。
+    kv_slots: int = 1
+    # 逐常驻分配台账：权重分片、KV 与内核 tile。同一 TensorPU 上按
+    # tensor_key 去重模型常驻，请求峰值再相加，与 GeneSim 的容量语义一致。
+    resident_allocations: tuple["ResidentAllocation", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -101,6 +111,16 @@ class MoEBuffer:
     @property
     def nbytes(self) -> int:
         return prod(self.shape) * dtype_bytes(self.dtype)
+
+
+@dataclass(frozen=True)
+class ResidentAllocation:
+    """一笔常驻分配；owner 是初始放置单元，tensor_key 用于去重。"""
+
+    owner: str
+    tensor_key: str
+    model_bytes: int = 0
+    request_bytes_by_request: tuple[int, ...] = ()
 
 
 @dataclass
@@ -132,6 +152,20 @@ def bytes_of(local_shape: tuple[int, ...], itemsize: int,
     return local_shape[0] * elem_strides[0] * itemsize
 
 
+def weight_bytes(detail, spec) -> int:
+    """权重分片在器件上的常驻字节数。
+
+    规格上标了部署常驻位宽就按位宽折算（GS 编译压缩后的占用量），
+    没标按数值类型占满。
+    """
+    if spec.residency_bits is None:
+        return bytes_of(detail.local_shape, dtype_bytes(spec.dtype), detail.elem_strides)
+    numel = prod(detail.local_shape)
+    if detail.elem_strides:
+        numel = detail.local_shape[0] * detail.elem_strides[0]
+    return residency_bytes(numel, spec.residency_bits)
+
+
 def weights_of(dpu_nodes: list[Node], dpu_id: int) -> dict[str, Node]:
     """返回归属指定 DPU 的权重节点，以权重名称为键。"""
     out: dict[str, Node] = {}
@@ -146,22 +180,23 @@ def weights_of(dpu_nodes: list[Node], dpu_id: int) -> dict[str, Node]:
 
 
 def _pack_weights(
-    dpu_id: int, prefill_nodes: list[Node], decode_nodes: list[Node], align: int
+    dpu_id: int, prefill_nodes: list[Node], decode_nodes: list[Node], align: int,
 ) -> tuple[dict[str, int], int]:
-    """打包两张图共享的权重，并回填每个权重的 MRAM 偏移。"""
+    """打包多张图共享的权重，并回填每个权重的 MRAM 偏移。"""
     prefill_weights = weights_of(prefill_nodes, dpu_id)
     decode_weights = weights_of(decode_nodes, dpu_id)
     names = sorted(set(prefill_weights) | set(decode_weights))
     offsets: dict[str, int] = {}
     off = 0
     for name in names:
-        nodes = [n for n in (prefill_weights.get(name), decode_weights.get(name)) if n is not None]
+        nodes = [n for n in (prefill_weights.get(name),
+                             decode_weights.get(name)) if n is not None]
         details = [n.meta[SPEC_META_KEY].shard_map[dpu_id] for n in nodes]
         first = details[0]
         for detail in details[1:]:
             if detail.local_shape != first.local_shape or detail.shard_dim != first.shard_dim:
                 raise ValueError(
-                    f"权重 {name} 在 prefill/decode 两图的切分不一致: {detail} vs {first}"
+                    f"权重 {name} 在 prefill/decode 图的切分不一致: {detail} vs {first}"
                 )
         offsets[name] = off
         for node in nodes:
@@ -170,8 +205,7 @@ def _pack_weights(
             # 全局的 `HwBudget.align` 里（设计 §4.4.2 的回填写法）。
             spec.shard_map[dpu_id] = replace(
                 spec.shard_map[dpu_id], mram_offset=off, align_bytes=align)
-        itemsize = dtype_bytes(nodes[0].meta[SPEC_META_KEY].dtype)
-        off += align_up(bytes_of(first.local_shape, itemsize, first.elem_strides), align)
+        off += align_up(weight_bytes(first, nodes[0].meta[SPEC_META_KEY]), align)
     return offsets, off
 
 
@@ -447,7 +481,8 @@ def plan_dpu(
         for name, (shape, dtype) in moe_decode_shapes.items()}
 
     # 写回激活节点的 MRAM 偏移。
-    for nodes, offsets in ((prefill_nodes, act_prefill), (decode_nodes, act_decode)):
+    write_back = [(prefill_nodes, act_prefill), (decode_nodes, act_decode)]
+    for nodes, offsets in write_back:
         by_name = {n.name: n for n in nodes}
         for name, node_off in offsets.items():
             if name.startswith("redist_dst:") or name.startswith("moe:"):
@@ -459,8 +494,9 @@ def plan_dpu(
                                               align_bytes=hw.align)
 
     # 写回重分布落地缓冲的 MRAM 偏移。
-    for edges, offsets in ((_redistribute_edges_landing_on(prefill_nodes, dpu_id), act_prefill),
-                           (_redistribute_edges_landing_on(decode_nodes, dpu_id), act_decode)):
+    landing = [(_redistribute_edges_landing_on(prefill_nodes, dpu_id), act_prefill),
+               (_redistribute_edges_landing_on(decode_nodes, dpu_id), act_decode)]
+    for edges, offsets in landing:
         for edge_id, edge in edges.items():
             name = f"redist_dst:e{edge_id}"
             edge.dst_spec.shard_map[dpu_id] = replace(
@@ -478,10 +514,20 @@ def plan_dpu(
     kernel_bytes = kernel_mram_bytes or 0
     peak = total + kernel_bytes
     if peak > budget:
-        detail = (f"（三区 {total} + 内核 tile {kernel_bytes}）"
-                  if kernel_bytes else "")
+        weight_zone = kv_base
+        region_bytes = {
+            "权重": weight_zone,
+            "KV": kv_spec.kv_allocated_bytes,
+            "激活": total - act_base,
+            "内核 tile": kernel_bytes,
+        }
+        # 单独就超预算的那一区就是卡点；都不单独超则是合计超限。
+        culprits = [name for name, size in region_bytes.items() if size > budget]
+        stuck = "/".join(culprits) if culprits else "合计"
+        breakdown = " + ".join(f"{name} {size}" for name, size in region_bytes.items())
         raise ValueError(
-            f"dpu{dpu_id} 内存超限: peak={peak}{detail} > 可用预算={budget}")
+            f"dpu{dpu_id} 内存超限: peak={peak}（{breakdown}）> 可用预算={budget}，"
+            f"卡在: {stuck}")
 
     return DPUPlan(
         weight=weight,
@@ -567,13 +613,170 @@ def format_mem_plan(plans: dict[int, DPUPlan], hw: HwBudget) -> str:
         f"- 预留 {hw.sys_reserve_bytes / 2**20:.1f}MiB = {budget / 2**20:.1f}MiB）=="
     ]
     for dpu_id, plan in sorted(plans.items()):
-        weight_bytes = plan.kv_base
+        weight_zone = plan.kv_base
         kv_bytes_ = plan.act_base - plan.kv_base
         act_bytes = plan.total - plan.act_base
         margin = budget - plan.total
         lines.append(
-            f"dpu{dpu_id}: weight={weight_bytes / 2**20:.2f}MiB kv={kv_bytes_ / 2**20:.2f}MiB "
+            f"dpu{dpu_id}: weight={weight_zone / 2**20:.2f}MiB kv={kv_bytes_ / 2**20:.2f}MiB "
             f"act={act_bytes / 2**20:.2f}MiB total={plan.total / 2**20:.2f}MiB "
             f"margin={margin / 2**20:.2f}MiB"
         )
     return "\n".join(lines)
+
+
+def format_capacity_table(plans: dict[int, DPUPlan], hw: HwBudget) -> str:
+    """按 DPU 打印 batch 档容量表：权重/KV/激活/内核 tile/合计/预算六列。
+
+    回答「这一档 B 装不装得下、卡在哪一区」：slots 列即 batch 档位，
+    余量为负说明超限（plan_dpu 会先抛，这里只做成功结果的呈现）。
+    """
+    budget = hw.mram_bytes - hw.sys_reserve_bytes
+    slots = {plan.kv_slots for plan in plans.values()}
+    batch_note = f"slots={slots.pop()}" if len(slots) == 1 else "slots=mixed"
+    lines = [
+        f"== 容量表（{batch_note}，{len(plans)} 台 DPU，"
+        f"预算 {budget / 2**20:.2f}MiB）==",
+        f"{'dpu':>5} {'slots':>5} {'权重[MiB]':>10} {'KV[MiB]':>9} "
+        f"{'激活[MiB]':>9} {'内核 tile[MiB]':>12} {'合计[MiB]':>9} {'余量[MiB]':>9}",
+    ]
+    for dpu_id, plan in sorted(plans.items()):
+        weight_zone = plan.kv_base
+        kv_bytes_ = plan.act_base - plan.kv_base
+        act_bytes = plan.total - plan.act_base
+        peak = plan.total + plan.kernel_mram_bytes
+        lines.append(
+            f"{f'dpu{dpu_id}':>5} {plan.kv_slots:>5} "
+            f"{weight_zone / 2**20:>10.3f} {kv_bytes_ / 2**20:>9.3f} "
+            f"{act_bytes / 2**20:>9.3f} {plan.kernel_mram_bytes / 2**20:>12.3f} "
+            f"{peak / 2**20:>9.3f} {(budget - peak) / 2**20:>9.3f}"
+        )
+    return "\n".join(lines)
+
+
+def capacity_batch_fit(plans: dict[int, DPUPlan], hw: HwBudget) -> dict:
+    """编译期容量折算：KV 与激活随 batch 线性缩放，权重与内核 tile 固定。
+
+    逐 DPU 给出固定字节、编译档槽数下的可变字节（KV+激活）与可装下的
+    最大 batch；墙位取各 DPU 最紧者 +1。可变字节为零的 DPU 不受 batch
+    约束（max_batch=None）。激活线性缩放在 batch 维 replicate 下成立，
+    对齐取整按向下兼容处理（估算口径，超限时 plan_dpu 仍会硬失败）。
+    """
+    budget = hw.mram_bytes - hw.sys_reserve_bytes
+    dpus: dict[str, dict[str, int | None]] = {}
+    wall_batch: int | None = None
+    for dpu_id, plan in sorted(plans.items()):
+        fixed = plan.kv_base + plan.kernel_mram_bytes
+        var_at_slots = plan.total - plan.kv_base
+        if var_at_slots <= 0 or plan.kv_slots < 1:
+            max_batch = None
+        else:
+            max_batch = (budget - fixed) * plan.kv_slots // var_at_slots
+        dpus[str(dpu_id)] = {
+            "fixed_bytes": int(fixed),
+            # fixed = 权重区（kv_base）+ 内核 tile：DP 副本的静态权重复制
+            # 只取权重部分，tile 单列（R17-04）。
+            "kernel_tile_bytes": int(plan.kernel_mram_bytes),
+            "var_bytes_at_slots": int(var_at_slots),
+            "slots": plan.kv_slots,
+            "max_batch": max_batch,
+        }
+        if max_batch is not None:
+            wall_batch = (max_batch + 1 if wall_batch is None
+                          else min(wall_batch, max_batch + 1))
+    return {"budget_bytes": int(budget), "dpus": dpus, "wall_batch": wall_batch}
+
+
+def _attention_unit_map(nodes: list[Node]) -> dict[int, str]:
+    """层号 → 该层 attention 执行算子名；没有 attention 的图返回空。"""
+    from runtime.compile import _q_proj_layer_of
+
+    units: dict[int, str] = {}
+    for node in nodes:
+        if "scaled_dot_product_attention" not in str(
+                getattr(node, "target", "")):
+            continue
+        try:
+            layer = _q_proj_layer_of(node)
+        except ValueError:
+            continue
+        units.setdefault(layer, node.name)
+    return units
+
+
+def _top_requests(values: tuple[int, ...], concurrency: int | None) -> int:
+    """请求峰值上界：取最大的若干个请求占用相加。"""
+    if not values:
+        return 0
+    if concurrency is None or concurrency >= len(values):
+        return sum(values)
+    if concurrency <= 0:
+        return 0
+    return sum(sorted(values, reverse=True)[:concurrency])
+
+
+def tensor_pu_usage(
+    allocations,
+    tensors_per_cluster: int,
+    *,
+    concurrency: int | None = None,
+) -> dict[int, dict[str, int]]:
+    """按执行单元轮转的初始放置聚合常驻占用。
+
+    与 GeneSim `tensor_pu_capacity_metrics` 相同的容量语义：同一 TensorPU
+    上的同一 tensor_key 只算一次模型常驻；逐请求峰值按请求下标相加后，
+    再取最大的 concurrency 个请求求和。轮转单位是执行单元（同一算子的
+    全部权重与 KV 块落在同一 PU），而不是逐笔分配的下标。
+    """
+    if isinstance(tensors_per_cluster, bool) or not isinstance(
+            tensors_per_cluster, int) or tensors_per_cluster <= 0:
+        raise ValueError(
+            f"tensors_per_cluster 必须是正整数，收到 {tensors_per_cluster!r}")
+    unit_order: list[str] = []
+    by_unit: dict[str, list] = {}
+    for allocation in allocations:
+        if allocation.owner not in by_unit:
+            unit_order.append(allocation.owner)
+            by_unit[allocation.owner] = []
+        by_unit[allocation.owner].append(allocation)
+    per_pu: dict[int, dict[str, dict]] = {}
+    for unit_index, owner in enumerate(unit_order):
+        slot = unit_index % tensors_per_cluster
+        tensors = per_pu.setdefault(slot, {})
+        for allocation in by_unit[owner]:
+            entry = tensors.setdefault(
+                allocation.tensor_key, {"model_bytes": 0, "requests": ()})
+            entry["model_bytes"] = max(
+                entry["model_bytes"], int(allocation.model_bytes))
+            requests = tuple(int(value) for value in
+                             allocation.request_bytes_by_request)
+            if requests:
+                if entry["requests"]:
+                    width = max(len(entry["requests"]), len(requests))
+                    padded = tuple(entry["requests"]) + (0,) * (
+                        width - len(entry["requests"]))
+                    incoming = requests + (0,) * (width - len(requests))
+                    entry["requests"] = tuple(
+                        max(left, right)
+                        for left, right in zip(padded, incoming))
+                else:
+                    entry["requests"] = requests
+    usage: dict[int, dict[str, int]] = {}
+    for slot, tensors in per_pu.items():
+        model_bytes = sum(
+            entry["model_bytes"] for entry in tensors.values())
+        # 与 GeneSim `tensor_pu_capacity_metrics` 相同：先把各张量的逐请求
+        # 峰值按请求下标相加，再取最大的 concurrency 个请求求和。
+        totals: list[int] = []
+        for entry in tensors.values():
+            for index, value in enumerate(entry["requests"]):
+                if index == len(totals):
+                    totals.append(0)
+                totals[index] += value
+        request_bytes = _top_requests(tuple(totals), concurrency)
+        usage[slot] = {
+            "model_bytes": model_bytes,
+            "request_bytes": request_bytes,
+            "total_bytes": model_bytes + request_bytes,
+        }
+    return usage

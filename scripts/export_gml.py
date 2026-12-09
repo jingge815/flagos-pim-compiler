@@ -389,6 +389,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help="CEVA 模式只导某一层，调试用")
     parser.add_argument("--window-pool", type=int, default=1,
                         help="CEVA 窗口变体份数（池深）；默认 1 只导窗口 0")
+    parser.add_argument("--num-ceva", type=int, default=1,
+                        help="级联核数，默认 1（单核行为不变）")
+    parser.add_argument("--ceva-max-seq", type=int, default=1024,
+                        help="CEVA 整包编译窗口（prefill Tq 与 decode KV 窗口），"
+                        "默认 1024；补编其他形状档位时指定（如 128），"
+                        "一个包内只允许一种窗口")
+    parser.add_argument("--strategy", choices=("single", "pp2", "tp2"),
+                        default="single", help="级联切分策略")
     # 旧的自研 prepare_out 支线已删除，net.ini 由厂商 GC/L2A 生成。
     parser.add_argument("--orchestrate", action="store_true",
                         help=argparse.SUPPRESS)
@@ -414,6 +422,11 @@ def main() -> int:
         if not args.use_opcompiler:
             # 设计 3.2：CEVA 链路的相位必须来自 FlagTree，并校验跨相依赖。
             parser.error("--ceva-reference 必须同时给 --use-opcompiler")
+        if (args.num_ceva == 1) != (args.strategy == "single"):
+            parser.error("--num-ceva 与 --strategy 不匹配：单核用 single，"
+                         "多核用 pp2/tp2")
+        if args.strategy == "tp2" and args.ceva_max_seq != 1024:
+            parser.error("--strategy tp2 只支持 --ceva-max-seq 1024 编译窗口")
         return _main_ceva(args)
 
     from contracts.compile_slots import CompileSlots
@@ -515,13 +528,23 @@ def _main_ceva(args) -> int:
     from runtime.exec_plan_gen import resolve_moe_execution
     ceva.require_supported_moe_execution(resolve_moe_execution(model.config))
     ceva.load_vendor_checkpoint(model, args.ceva_reference, include_head=True)
-    targets = bundle_targets(args.stage, args.layer_index,
-                             model.config.num_hidden_layers)
+    if args.strategy == "tp2":
+        # tp2 每层拆 attn/mlp 两段，目标是 (stage, layer, shard_kind) 三元组。
+        # 编译窗口组合校验在 main() 的参数校验区（round21 问题3）。
+        targets = ceva.tp2_targets(model.config.num_hidden_layers)
+        if args.layer_index is not None:
+            targets = [t for t in targets if t[1] in (args.layer_index, None)]
+    else:
+        targets = bundle_targets(args.stage, args.layer_index,
+                                 model.config.num_hidden_layers)
     print(f"CEVA 导出 {len(targets)} 张子图 -> {args.out_dir}")
     manifest = ceva.export_ceva_bundle(model, args.ceva_reference, args.out_dir, targets,
                                        use_opcompiler=args.use_opcompiler,
                                        moe_execution=resolve_moe_execution(model.config),
-                                       window_pool=args.window_pool)
+                                       window_pool=args.window_pool,
+                                       strategy=None if args.strategy == "single"
+                                       else args.strategy,
+                                       max_seq=args.ceva_max_seq)
     print(f"清单: {manifest}")
     return 0
 

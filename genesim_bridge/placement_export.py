@@ -6,12 +6,14 @@ import hashlib
 import json
 import math
 import re
+from dataclasses import dataclass
 from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict
 
 from torch.fx import GraphModule
 
+from contracts.dtypes import WeightResidency
 from contracts.graph_meta import (DEVICE_DPU, FUSED_TAIL_META_KEY, REDISTRIBUTE_META_KEY, SPEC_META_KEY)
 from genesim_bridge.ir_fingerprint import assert_ir_fingerprint
 from graph.spec_prop import _consumers_through_slices
@@ -87,6 +89,102 @@ def _activation_of(weight_node) -> str | None:
 
 
 
+def _compiler_identity() -> dict:
+    """按需导入驱动层身份，避免放置导出模块反向依赖调优包。"""
+    from opcompiler_bridge.driver import compiler_identity
+
+    return compiler_identity()
+
+
+def _collective_number_errors(nbytes: int, seq_len: int | None) -> list[str]:
+    """字节量与派生系数必须能被 GeneSim 的浮点成本模型表示。
+
+    任意精度整数能通过正整数检查，但常量分支的 float() 会溢出；
+    序列分支的 nbytes/seq_len 也可能溢出或下浮成 0。导出侧与
+    GeneSim 的 `collective_edge_errors` 必须拒绝同一批数值。
+    """
+    try:
+        nbytes_number = float(nbytes)
+    except (OverflowError, ValueError):
+        nbytes_number = None
+    if nbytes_number is None or not math.isfinite(nbytes_number):
+        return [f"nbytes 超出浮点可表示范围：{nbytes!r}"]
+    if seq_len is None:
+        return []
+    try:
+        seq_len_number = float(seq_len)
+    except (OverflowError, ValueError):
+        seq_len_number = None
+    if seq_len_number is None or not math.isfinite(seq_len_number):
+        return [f"seq_len 超出浮点可表示范围：{seq_len!r}"]
+    coefficient = nbytes / seq_len
+    if not math.isfinite(coefficient) or coefficient <= 0:
+        return [f"nbytes/seq_len 必须是有限正数：{nbytes!r}/{seq_len!r}"]
+    return []
+
+
+def _collective_entry(edge, export_seq_len: int, export_batch: int) -> dict:
+    """把一条重分布边写成 GeneSim 可消费的集合通信记录（单行字节判据）。
+
+    字段契约与 GeneSim 的 `collective_edge_errors` 保持一致：nbytes 与
+    dpu_ids 必须是正整数，字节量与派生系数还必须能被浮点成本模型表示，
+    非法值不能靠 int() 静默截断或改写。
+    """
+    nbytes = edge.nbytes
+    if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes <= 0:
+        raise ValueError(
+            f"重分布边 {edge.edge_id} 的 nbytes 必须是正整数，"
+            f"收到 {nbytes!r}。")
+    # 图按 [B_export, S] 导出：激活与 token id 的字节都乘过 batch 维。写出前
+    # 除回单行判据，消费侧按本次 forward 的真实行数（Tq）计价，通信量才与
+    # 编译档解耦（K6 根因）；掩码等广播形状首维是 1，不含 batch 因子，不除。
+    if export_batch > 1 and edge.shape and int(edge.shape[0]) == export_batch:
+        if nbytes % export_batch:
+            raise ValueError(
+                f"重分布边 {edge.edge_id} 的 nbytes {nbytes} 无法按导出 "
+                f"batch={export_batch} 整除为单行判据")
+        nbytes //= export_batch
+    dpus = set()
+    for loc in (edge.src_loc, edge.dst_loc):
+        dpus.update(loc.get("dpus", ()))
+    # 先做类型校验再排序：混入字符串时 sorted() 会先抛 TypeError，
+    # 报错就不再指向具体字段。
+    for dpu_id in dpus:
+        if (
+            isinstance(dpu_id, bool)
+            or not isinstance(dpu_id, int)
+            or dpu_id < 0
+        ):
+            raise ValueError(
+                f"重分布边 {edge.edge_id} 的 dpu_ids 必须是非负的非布尔"
+                f"整数，收到 {dpu_id!r}。")
+    dpu_ids = sorted(dpus)
+    if not dpu_ids:
+        raise ValueError(
+            f"重分布边 {edge.edge_id} 没有参与 DPU，"
+            "无法生成集合通信记录。")
+    seq_len = _edge_export_seq_len(edge, export_seq_len)
+    if seq_len is not None and (
+        isinstance(seq_len, bool)
+        or not isinstance(seq_len, int)
+        or seq_len <= 0
+    ):
+        raise ValueError(
+            f"重分布边 {edge.edge_id} 的 seq_len 必须是正整数或 None，"
+            f"收到 {seq_len!r}。")
+    number_errors = _collective_number_errors(nbytes, seq_len)
+    if number_errors:
+        raise ValueError(
+            f"重分布边 {edge.edge_id} 的集合通信数值不合法："
+            + "；".join(number_errors))
+    return {
+        "type": edge.type,
+        "nbytes": nbytes,
+        "dpu_ids": dpu_ids,
+        "seq_len": seq_len,
+    }
+
+
 def _graph_seq_len(gm: GraphModule) -> int:
     """图导出时用的序列长度，取输入 token 的长度。"""
     for node in gm.graph.nodes:
@@ -98,6 +196,24 @@ def _graph_seq_len(gm: GraphModule) -> int:
                 )
             return int(value.shape[-1])
     raise ValueError("图上没有 input_ids，无法确定导出序列长度")
+
+
+def _graph_export_shape(gm: GraphModule) -> tuple[int, int]:
+    """图导出用的输入 [batch, seq_len] 形状：字节的两个口径因子都来自这里。"""
+    for node in gm.graph.nodes:
+        if node.op == "placeholder" and node.name == "input_ids":
+            value = node.meta.get("val")
+            if value is None:
+                raise ValueError(
+                    "input_ids 没有 val，无法确定导出形状"
+                )
+            shape = tuple(int(size) for size in value.shape)
+            if len(shape) != 2:
+                raise ValueError(
+                    f"input_ids 必须是 [batch, seq_len] 二维输入，got {shape}"
+                )
+            return shape[0], shape[-1]
+    raise ValueError("图上没有 input_ids，无法确定导出形状")
 
 
 def _edge_export_seq_len(edge, export_seq_len: int) -> int | None:
@@ -171,7 +287,9 @@ def _fused_activations(gm: GraphModule) -> list[dict]:
 
 
 def _get_attr_node(gm: GraphModule, pattern: str):
-    matches = [n for n in gm.graph.nodes if n.op == "get_attr" and pattern in n.target]
+    """按后缀在图里找权重节点；命中数不为一就直接报错。"""
+    matches = [n for n in gm.graph.nodes
+               if n.op == "get_attr" and pattern in n.target]
     if len(matches) != 1:
         raise ValueError(f"pattern={pattern!r} 应恰好匹配 1 个 get_attr 节点，实际 {len(matches)} 个")
     return matches[0]
@@ -182,10 +300,12 @@ def _measure_kernel_tile_n(
     local_out: int,
     dtype: str,
     hardware: "PIMHardwareConfig | None",
-    cache: Dict[tuple[int, int, str | None], tuple[int, str, int | None]],
+    cache: Dict[tuple[int, int, str | None, int], tuple[int, str, int | None, int]],
     activation: str | None = None,
-) -> tuple[int, str, int | None]:
-    """编译一个本地分片形状，返回 `(tile_n, pim mlir 路径)`。
+    force_compile: bool = False,
+    m_rows: int = 1,
+) -> tuple[int, str, int | None, int]:
+    """编译一个本地分片形状，返回 `(tile_n, pim mlir 路径, 单台占用, tile_m)`。
 
     这是算子编译器影响 GeneSim 代价的实际入口：`pim-tile-to-budget` 按 WRAM 预算
     搜出真实分块（llama2 的 4096 宽投影上是 512），而 GeneSim 原先只能用
@@ -195,11 +315,13 @@ def _measure_kernel_tile_n(
     真实 DMA 量和循环嵌套进入周期数，只喂一个分块常量是不够的（手写模板里
     `tile_size` 会约掉）。
 
-    同一形状只编一次，结果放进 `cache`。第三个返回值是算子编译器回传的
-    单台 MRAM 占用（`pim.placed-mram-bytes`），没回传时为 None。
+    `m_rows` 是激活行数（batch 维合进行数后的 M）：decode 档逐 B 编 M=B
+    （tile_m>1 时权重摊薄才真实生效），prefill 档编 M=S。同一形状同一 M 只编
+    一次，结果放进 `cache`。第三个返回值是算子编译器回传的单台 MRAM 占用
+    （`pim.placed-mram-bytes`），没回传时为 None。
     """
     # 激活也进键：同形状的两个投影一个折激活、一个不折，漏掉就编成同一份。
-    key = (local_in, local_out, activation)
+    key = (local_in, local_out, activation, m_rows)
     if key in cache:
         return cache[key]
 
@@ -215,14 +337,14 @@ def _measure_kernel_tile_n(
     # prefill 的 M 取值无关。
     request = OpCompileRequest(
         op="linear",
-        arg_shapes=[(1, local_in), (local_out, local_in)],
+        arg_shapes=[(m_rows, local_in), (local_out, local_in)],
         hardware=hw,
         dtype=dtype,
         num_tasklets=hw.num_tasklets,
         # 激活随请求下发，由算子层 -pim-fuse-activation 折进 tt.dot。
         activation=activation,
     )
-    result = compile_op(request)
+    result = compile_op(request, force=force_compile)
     if not result.pimir:
         raise RuntimeError(
             f"算子编译没有产出 pim mlir（本地形状 {local_in}->{local_out}）。"
@@ -248,7 +370,8 @@ def _measure_kernel_tile_n(
             "GeneSim 侧要照这份 IR 生成 trace，缺了路径就只能退回手写模板。"
         )
     pimir_path = str(result.pimir_path)
-    cache[key] = (tile_n, pimir_path, cost.mram_bytes_per_dpu)
+    cache[key] = (tile_n, pimir_path, cost.mram_bytes_per_dpu,
+                  int(cost.tile_m or 1))
     return cache[key]
 
 
@@ -427,6 +550,10 @@ def _mlp_elementwise_local_width(
     return candidates.pop() if candidates else None
 
 
+# 符号维的统一取值：形状里出现 "Tq"/"Tp+Tq" 这类符号时按它折算。
+_SYMBOLIC_DIM = 128
+
+
 def _bpath_pimir(mnemonic: str, input_shapes, output_shapes,
                  op_type: str = "",
                  hardware: "PIMHardwareConfig | None" = None) -> str:
@@ -441,7 +568,9 @@ def _bpath_pimir(mnemonic: str, input_shapes, output_shapes,
     重复整份 trace。历史维（`Tp`/`Tp+Tq`）取一块 KV 的占位长度，运行期按
     块数绑定循环次数。两边各乘一次 token 会让代价放大两个数量级。
     """
-    from opcompiler_bridge.driver import compile_op
+    from opcompiler_bridge.driver import (
+        _CACHE_DIR, _compiler_fingerprint, _module_text,
+        _run_oplevel_triton_opt)
     from opcompiler_bridge.oplevel_kernel import (
         concat_kernel, dynamic_quant_kernel, eltwise_kernel, gather_kernel, kv_cache_kernel,
         lut_kernel, mask_kernel, matmul_kernel, normalize_kernel,
@@ -588,7 +717,11 @@ def _attach_bpath_pimir(operators_by_id, sidecar, ir, hardware=None) -> None:
     GeneSim 的 TP 展开只在分片形状与这份单位一致时继承 pimir，trace 验收也
     按它核对 tokens 与字节，避免「按全局形状编、按本地形状执行」的静默错配。
     """
+    # 第一遍收集唯一键，并记下首次出现的算子用于报错定位。
     cache: dict = {}
+    keys: list = []
+    first_of: dict = {}
+    key_of_op: dict = {}
     for op_id, op in operators_by_id.items():
         mnemonic = _BPATH_MNEMONIC.get(op["op_type"])
         if mnemonic is None:
@@ -623,6 +756,9 @@ def _attach_bpath_pimir(operators_by_id, sidecar, ir, hardware=None) -> None:
         })
         entry["pimir_path"] = cache[key]
         entry["pimir_sha256"] = file_sha256(cache[key])
+        # 算子级节点走 B 路：只出现 MRAM/WRAM/DMA/目标，DPU/tasklet 编码
+        # 不在这条路径上；消费侧按路由决定哪些属性必须存在。
+        entry["pimir_route"] = "b"
         # 编译单位回传给仿真侧：token 数与每台 DPU 的形状模板。模板保留 IR
         # 的符号维（Tq/Tp+Tq），消费方才能区分 token 维、历史维与特征维；
         # 历史维固化成 128 会被运行期绑定形状误判成本地宽。
@@ -1146,6 +1282,7 @@ def _pl_collectives(gm: GraphModule, ir: Dict[str, Any], sidecar: Dict[str, Any]
     collectives = []
     seen_edges = set()
     export_seq_len = _graph_seq_len(gm)
+    export_batch = _graph_export_shape(gm)[0]
     # MoE 专家子图的通信在 exact 派发下只发生在命中专家之间。给这些边带上
     # expert_id，GeneSim 才能按行占比（k_e 行）计通信量，而不是全专家都算一遍。
     moe_provenance = None
@@ -1160,17 +1297,7 @@ def _pl_collectives(gm: GraphModule, ir: Dict[str, Any], sidecar: Dict[str, Any]
             ):
                 continue
             seen_edges.add(edge.edge_id)
-            dpus = set()
-            for loc in (edge.src_loc, edge.dst_loc):
-                dpus.update(loc.get("dpus", ()))
-            entry = {
-                "type": edge.type,
-                "nbytes": int(edge.nbytes),
-                "dpu_ids": sorted(dpus),
-            }
-            # 键必须在：调度器把缺 seq_len 当成旧 sidecar 直接报错。不带序列
-            # 维的边显式写 null，仿真侧按常量计，不会被错除。
-            entry["seq_len"] = _edge_export_seq_len(edge, export_seq_len)
+            entry = _collective_entry(edge, export_seq_len, export_batch)
             if moe_provenance is not None:
                 src = node_by_name.get(edge.src)
                 tag = _expert_tag_of(moe_provenance, src) if src else None
@@ -1195,9 +1322,13 @@ def _pl_export_gemms(
     """把每个 GEMM（含模型级输出头 lm_head）的放置结果写进 sidecar 与 IR。"""
     _assert_every_gemm_has_known_role(ir)
 
-    # {(local_in, local_out): tile_n}。同一形状只编一次——llama2 的 224 个 GEMM
-    # 只有 7 种本地形状，逐个编会白跑 217 次。
-    tile_cache: Dict[tuple[int, int, str | None], tuple[int, str, int | None]] = {}
+    # {(local_in, local_out, activation, m_rows): (tile_n, path, placed, tile_m)}。
+    # 同一形状同一 M 只编一次——llama2 的 224 个 GEMM 只有 7 种本地形状。
+    tile_cache: Dict[tuple[int, int, str | None, int], tuple[int, str, int | None, int]] = {}
+    # 测量延后到循环外并行做：这里只收集 (entry, 本地形状, 激活)。
+    gemm_measurements: list[tuple[Dict[str, Any], int, int, str | None]] = []
+    # 权重节点先收一遍：每个 (层, 投影) 找一次节点，现扫全图是 224 次全图遍历。
+    attr_nodes = [n for n in gm.graph.nodes if n.op == "get_attr"]
 
     def export_gemm(op_id: int, layer: int) -> None:
         """把一个 GEMM 的放置结果写进 sidecar；模型级输出头传 layer=-1。"""
@@ -1287,7 +1418,9 @@ def _pl_export_gemms(
         sidecar["operators"][str(op_id)] = entry
 
         if measure_kernel_tiles:
-            tile_n, pimir_path, placed = _measure_kernel_tile_n(
+            # 第四个返回值是内核 tile 的 MRAM 字节数，本副本容量核算走
+            # hw_budget，这里不解包使用。
+            tile_n, pimir_path, placed, _kernel_mram = _measure_kernel_tile_n(
                 int(rep_in), int(rep_out), dtype, hardware, tile_cache,
                 activation=_activation_of(weight_node),
             )
@@ -1335,6 +1468,32 @@ def _pl_export_gemms(
         export_gemm(op["op_id"], -1)
 
 
+def _pin_kv_read_ops(ir, sidecar, kv_specs) -> None:
+    """执行侧 KV head 分片：KV 读取算子钉到持有该 head 的 DPU。
+
+    IR 的 GEMV_SCORE/GEMV_CONTEXT 本就是逐 q_head 的独立链，每条链只读一个
+    KV head（GQA 下多个 q_head 共享），所以「按 head 分片」落到算子级就是
+    顶层 `dpu_id` 指到 head 持有者（kv_specs 的 q_heads_by_kv 给出归属），
+    读取与 KV 常驻都落在布局实际所在的 DPU 上。缺省不跑本函数：维持整段
+    首 DPU 钉扎，B=1 执行放置与旧产物逐位一致。
+    """
+    if not kv_specs:
+        return
+    q_head_owner = {}
+    for spec in kv_specs.values():
+        for kv_head, q_heads in spec.q_heads_by_kv.items():
+            for q_head in q_heads:
+                q_head_owner[q_head] = spec.dpu_id
+    for op in ir["operators"]:
+        if op["op_type"] not in _KV_OP_TYPES:
+            continue
+        if op.get("q_head_id", -1) not in q_head_owner:
+            continue
+        entry = sidecar["operators"].get(str(op["op_id"]))
+        if entry is not None:
+            entry["dpu_id"] = int(q_head_owner[op["q_head_id"]])
+
+
 def _pl_finalize(
     ir: Dict[str, Any],
     operators_by_id: Dict[int, Any],
@@ -1344,6 +1503,7 @@ def _pl_finalize(
     strategy: "ShardStrategy | None",
     kv_specs: "Dict[int, Any] | None",
     measure_kernel_tiles: bool,
+    kv_head_pin: bool = False,
 ) -> None:
     """非 GEMM 的 pimir 回填、未切算子钉死、KV 区标记与豁免清单。"""
     # 非 GEMM 的算子级节点也写 pimir_path：相位链与视图类的真实 IR 才能进
@@ -1353,6 +1513,9 @@ def _pl_finalize(
         _assert_pimir_hardware_contract(sidecar, hardware)
 
     # 放在 B 路回填之后：非 GEMM 的条目是那里新建的，之前还没有可钉的对象。
+    # KV head 钉扎先于整段钉扎执行：写过 dpu_id 的条目后者会跳过。
+    if kv_head_pin:
+        _pin_kv_read_ops(ir, sidecar, kv_specs)
     _pin_unsharded_ops(ir, sidecar, strategy)
     # 读 KV 缓存的注意力算子标成 kv 区。归属来自内存规划的 KV 规格：哪台
     # DPU 持有哪一层的 KV 是它定的，不是按算子类型硬猜。
@@ -1416,6 +1579,8 @@ def export_placement_to_genesim(
     hw_budget: Any = None,
     compiled: Any = None,
     emit_whole_graph: bool = False,
+    profile=None,
+    sys_reserve_bytes: int = 0,
 ) -> Dict[str, Any]:
     """更新 GEMM 的设备提示并输出 IR 文件和代表 DPU 编号。
 
@@ -1449,6 +1614,48 @@ def export_placement_to_genesim(
         hardware=hardware, strategy=strategy, kv_specs=kv_specs,
         measure_kernel_tiles=measure_kernel_tiles)
 
+    # 编译判据的可回读副本：策略、五元组与三档容量，加上编译字段摘要。
+    # 时钟等只影响仿真的字段不进这个摘要，扫时钟不需要假装重编过。
+    from contracts.op_contract import PimOptimizations as _PimOptimizations
+    from contracts.op_contract import default_hardware_config
+    if hardware is None:
+        # 纯放置路径没有编译目标，取默认配置只为填满身份块，不回写上游。
+        hardware = default_hardware_config()
+    sidecar["compiler"] = {
+        "strategy": None if strategy is None else {
+            "name": strategy.name,
+            "num_dpus": strategy.num_dpus,
+            "num_stages": strategy.num_stages,
+            "tp_width": strategy.tp_width,
+            "replicas": strategy.replicas,
+            "total_dpus": strategy.total_dpus,
+            "dpu_ids": list(strategy.dpu_ids or ()),
+        },
+        "hardware": {
+            "num_dpus": hardware.num_dpus,
+            "num_tasklets": hardware.num_tasklets,
+            "mram_bytes_per_dpu": int(hardware.mram_bytes_per_dpu),
+            "wram_bytes_per_dpu": int(hardware.wram_bytes_per_dpu),
+            "dma_align": int(hardware.dma_align),
+            # 编译目标与五元组同属请求级契约，仿真前按画像逐项核对。
+            "compiler_target": hardware.compiler_target,
+            # 优化开关同属编译请求：仿真据此证明消费的是同一批 pass 产物。
+            "optimizations": getattr(
+                hardware, "optimizations", _PimOptimizations()).to_payload(),
+        },
+        "compile_profile_sha256": (
+            None if profile is None else profile.compile_profile_sha256()
+        ),
+        "physical_mram_bytes": int(hardware.mram_bytes_per_dpu),
+        "reserved_mram_bytes": int(sys_reserve_bytes),
+        "usable_mram_bytes": (
+            int(hardware.mram_bytes_per_dpu) - int(sys_reserve_bytes)
+        ),
+        # 编译源码与实际工具的内容身份；GeneSim 只消费这份显式契约，
+        # 不再从 PIM MLIR 的物理路径反推源码仓库。
+        "toolchain": _compiler_identity(),
+    }
+
     if emit_whole_graph:
         # 素材（放置条目、pimir、collectives）此刻都已就绪，赶在写盘前发射，
         # 让 whole_graph 登记随 sidecar 一起落盘。
@@ -1465,3 +1672,216 @@ def export_placement_to_genesim(
     Path(sidecar_path).parent.mkdir(parents=True, exist_ok=True)
     Path(sidecar_path).write_text(json.dumps(sidecar, indent=2))
     return sidecar
+
+
+@dataclass(frozen=True)
+class PlacementExportResult:
+    """一个候选的图/算子编译产物，全部落在同一个目录里。"""
+
+    out_dir: Path
+    placed_ir: Path
+    sidecar: Path
+    partition_plan: Path
+    pimir_paths: tuple[Path, ...]
+    # 主机侧编译结果（R25-03）：含逐槽 prefill 计划（per_slot_prefill 元组，
+    # None = 本次导出未编译逐槽），主机执行器直接消费这份交付。
+    compiled: "object | None" = None
+
+
+def validate_tensor_pu_capacity(profile, compiled,
+                                *, concurrency: int | None = None) -> int:
+    """按逐张量分配台账核验每个 TensorPU 的常驻容量。
+
+    同一簇的多个 TPU 可以共享整簇容量，但每笔常驻分配只能落在一个 TPU：
+    按初始放置顺序轮转分组后，同 PU 的张量按身份去重模型常驻，逐请求
+    峰值按请求下标相加后取最大的 concurrency 个。两块各自合法但合计
+    超限必须在图编译后立即拒绝，不能等 GeneSim 完成执行图构造才发现。
+    返回本图最大的单 PU 常驻字节数。
+    """
+    from memory.mem_planner import tensor_pu_usage
+
+    plans = getattr(compiled, "mem_plans", None) or {}
+    maximum = 0
+    for dpu_id, plan in sorted(plans.items()):
+        allocations = getattr(plan, "resident_allocations", ())
+        usage = tensor_pu_usage(
+            allocations, profile.tensors_per_cluster,
+            concurrency=concurrency)
+        for slot, stats in sorted(usage.items()):
+            if stats["total_bytes"] > profile.tensor_pu_memory_bytes:
+                raise ValueError(
+                    f"dpu{dpu_id} 的 TensorPU {slot} 常驻 {stats['total_bytes']} B"
+                    f"（模型 {stats['model_bytes']} + 请求 "
+                    f"{stats['request_bytes']}），超过单个 TensorPU 容量 "
+                    f"{profile.tensor_pu_memory_bytes} B")
+            maximum = max(maximum, stats["total_bytes"])
+    return maximum
+
+
+def export_placement_for_strategy(
+    model,
+    ir_path: Path,
+    out_dir: Path,
+    *,
+    strategy,
+    plan=None,
+    hw,
+    hardware,
+    prefill_seq_len: int,
+    max_seq: int,
+    profile=None,
+    force_compile: bool = False,
+    measure_kernel_tiles: bool = True,
+    dtype: str = "float16",
+    kv_dtype_bytes: int = 2,
+    file_stem: str | None = None,
+    request_kv_tokens: tuple[int, ...] | None = None,
+    max_concurrent_requests: int | None = None,
+    batch_sizes: tuple[int, ...] = (1,),
+    kv_head_pin: bool = False,
+    per_slot_prefill: bool = False,
+    weight_residency: WeightResidency | None = None,
+) -> PlacementExportResult:
+    """按候选编译图与算子，产出一份完整放置目录。
+
+    这是调优器与旧单次链路共用的唯一图编译入口：内部仍调用
+    `runtime.compile.compile_llama2`，不另写一条只服务调优的路径。
+    调用方负责先把 `out_dir` 建成临时目录，校验完整后再原子发布。
+
+    `plan` 给了就按方案编译并原样落盘；没给时按 `strategy` 合成一份同源方案，
+    保证产物目录里始终能读到「实际使用的切分」。`batch_sizes` 是 batch 扫参
+    档列表：图按最大档编译（KV/内存按最坏档校验），算子按相位逐档出产物。
+    """
+    from contracts.partition_plan import PartitionPlan
+    from graph.fuse_pim import fuse_for_pim
+    from runtime.compile import compile_llama2
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if plan is None:
+        plan = PartitionPlan(
+            num_dpus=strategy.num_dpus,
+            num_stages=strategy.num_stages,
+            weight_rules=tuple(strategy.weight_rules),
+            dpu_ids=(tuple(strategy.dpu_ids) if strategy.dpu_ids else None),
+            replicas=strategy.replicas,
+            source="tune_strategy",
+        )
+    plan_path = out_dir / (f"{file_stem}_plan.json" if file_stem
+                           else "partition_plan.json")
+    plan.write(plan_path)
+
+    compiled = compile_llama2(
+        model, strategy, prefill_seq_len=prefill_seq_len, max_seq=max_seq,
+        hw=hw, hardware=hardware, kv_dtype_bytes=kv_dtype_bytes,
+        force_compile=force_compile,
+        request_kv_tokens=request_kv_tokens,
+        batch_size=max(batch_sizes),
+        per_slot_prefill=per_slot_prefill,
+        weight_residency=weight_residency,
+    )
+    # 多 TensorPU 的簇按整簇容量共享 MRAM，但单块张量只能落在一个 TensorPU。
+    # 请求峰值按本轮轨迹逐请求登记，并发上限与仿真同一配置。
+    if profile is not None:
+        validate_tensor_pu_capacity(
+            profile, compiled, concurrency=max_concurrent_requests)
+    fuse_for_pim(compiled.prefill_gm)
+    placed_ir = out_dir / (f"{file_stem}_placed.ir" if file_stem
+                           else "placed.ir")
+    sidecar_path = out_dir / (f"{file_stem}_placement.json" if file_stem
+                              else "placement.json")
+    # 容量表随产物落盘：图按最大档编译，slots 记编译档，逐 DPU 的可变字节
+    # （KV+激活）按线性折算给出 batch 墙位。max_seq 一并记录——容量表的
+    # 序列长度口径必须可被消费方核对，否则墙位对不上真实 trace。
+    from memory.mem_planner import capacity_batch_fit, format_capacity_table
+
+    capacity = dict(
+        capacity_batch_fit(compiled.mem_plans, hw),
+        slots=max(batch_sizes),
+        max_seq=int(max_seq),
+        table=format_capacity_table(compiled.mem_plans, hw),
+    )
+    if strategy.replicas > 1:
+        # 容量表按副本口径（每副本 N 台 DPU 的折算），记录副本数供消费方
+        # 区分：物理机上每副本只服务 1/G 的请求流。
+        capacity["replicas"] = strategy.replicas
+    # KV 物理布局载荷（顶层 kv_layout）：逐 DPU 的 head 归属、槽数与已分配
+    # 字节。genesim 的容量校验据此把 KV 常驻摊到真正持有 KV head 的
+    # TensorPU，两仓台账可逐 DPU 对账；无 KV 规格时不写该键。
+    # DP 副本 >1 时键按物理 DPU 落（副本 g 偏移 g×N）：每副本一份完整布局，
+    # 各服务本副本请求流；replicas=1 时键就是逻辑编号，与旧产物逐位一致。
+    def _kv_entry(spec) -> Dict[str, Any]:
+        return {
+            "kv_heads": list(spec.kv_heads),
+            "layers": list(spec.layers),
+            "num_slots": int(spec.num_slots),
+            "kv_allocated_bytes": int(spec.kv_allocated_bytes),
+        }
+
+    kv_layout = ({
+        str(physical): _kv_entry(spec)
+        for replica in range(strategy.replicas)
+        for spec in compiled.kv_specs.values()
+        for physical in (spec.dpu_id + replica * strategy.num_dpus,)
+    } if compiled.kv_specs else None)
+    # DP 副本载荷：逐副本物理块与每副本静态复制量。weight_bytes_per_replica
+    # 是纯权重字节（各 DPU 权重区合计，= kv_base）；内核 tile 是算子编译器
+    # 回传的瞬时占用、不是权重复制的一部分，单列 kernel_tile_bytes_per_
+    # replica（R17-04：静态副本字节与动态权重流量分开，纯权重字段不得
+    # 混入 tile）。replicas=1 不写——sidecar 与旧产物逐位一致。
+    dp_replicas = None
+    if strategy.replicas > 1:
+        weight_total = 0
+        kernel_tile_total = 0
+        for stats in capacity["dpus"].values():
+            weight_total += int(stats["fixed_bytes"]) - int(
+                stats["kernel_tile_bytes"])
+            kernel_tile_total += int(stats["kernel_tile_bytes"])
+        dp_replicas = {
+            "replicas": strategy.replicas,
+            "dpus_per_replica": strategy.num_dpus,
+            "replica_dpu_ids": [
+                list(strategy.dpus_of_replica(replica))
+                for replica in range(strategy.replicas)
+            ],
+            "weight_bytes_per_replica": weight_total,
+            "kernel_tile_bytes_per_replica": kernel_tile_total,
+        }
+    sidecar = export_placement_to_genesim(
+        compiled.prefill_gm, Path(ir_path), placed_ir, sidecar_path,
+        dtype=dtype,
+        hardware=hardware,
+        sys_reserve_bytes=hw.sys_reserve_bytes,
+        measure_kernel_tiles=measure_kernel_tiles,
+        dpu_to_cluster=plan.dpu_to_cluster,
+        strategy=strategy,
+        kv_specs=compiled.kv_specs,
+        profile=profile,
+        force_compile=force_compile,
+        batch_sizes=batch_sizes,
+        capacity=capacity,
+        kv_layout=kv_layout,
+        dp_replicas=dp_replicas,
+        kv_head_pin=kv_head_pin,
+        per_slot_prefill=compiled.per_slot_prefill is not None,
+        weight_residency=weight_residency,
+    )
+    # 产物路径聚合覆盖全部相位档：pimir_by_phase 的每一份都要进结果，
+    # 调优指纹才不会漏掉逐档产物。
+    pimir_paths = tuple(sorted({
+        Path(phase["path"])
+        for entry in sidecar["operators"].values()
+        for phase in (entry.get("pimir_by_phase") or {}).values()
+    } | {
+        Path(entry["pimir_path"])
+        for entry in sidecar["operators"].values()
+        if entry.get("pimir_path")
+    }))
+    return PlacementExportResult(
+        out_dir=out_dir,
+        placed_ir=placed_ir,
+        sidecar=sidecar_path,
+        partition_plan=plan_path,
+        pimir_paths=pimir_paths,
+        compiled=compiled,
+    )

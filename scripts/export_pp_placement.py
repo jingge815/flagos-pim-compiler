@@ -38,7 +38,7 @@ from contracts.partition_plan import PartitionPlan
 from genesim_bridge.paths import genesim_models_dir, llama2_7b_model_dir
 from genesim_bridge.placement_export import (
     count_sidecar_classes,
-    export_placement_to_genesim,
+    export_placement_for_strategy,
 )
 from graph.strategy import (
     format_strategy,
@@ -49,14 +49,45 @@ from graph.fuse_pim import fuse_for_pim
 from memory.mem_planner import default_site_capacity
 from runtime.compile import compile_llama2
 
-NUM_DPUS = 8
-NUM_TASKLETS = 4
+# 档位解析与 run_full_pipeline 共用一份实现：两个 CLI 的 --batch 口径单点定义。
+from scripts.run_full_pipeline import parse_batch_list
+
+# 缺省画像：CEVA 64 核 4e，与 GeneSim 的 conf/ceva_64core_4e.yaml 成对。
+DEFAULT_PROFILE = Path(__file__).resolve().parent.parent / "contracts" / "profiles" / "ceva_64core_4e.json"
+DEFAULT_NUM_TASKLETS = 4
 PREFILL_SEQ_LEN = 16
 MAX_SEQ = 64
 
 
+def apply_profile_defaults(args: argparse.Namespace) -> HardwareProfile:
+    """num-dpus/mram-bytes/sys-reserve-bytes 未显式给出时从画像推导。"""
+    profile = load_profile(Path(args.profile))
+    if args.num_dpus is None:
+        args.num_dpus = profile.total_clusters
+    if args.mram_bytes is None:
+        args.mram_bytes = profile.cluster_memory_bytes
+    if args.sys_reserve_bytes is None:
+        args.sys_reserve_bytes = profile.sys_reserve_bytes
+    return profile
+
+
+def build_hw_budget(mram_bytes: int, sys_reserve_bytes: int) -> HwBudget:
+    """按显式字节预算构造单台 DPU 的 MRAM 约束。"""
+    if mram_bytes <= 0:
+        raise SystemExit("--mram-bytes 必须为正")
+    if sys_reserve_bytes < 0 or sys_reserve_bytes >= mram_bytes:
+        raise SystemExit("--sys-reserve-bytes 必须非负且小于 --mram-bytes")
+    return HwBudget(
+        mram_bytes=mram_bytes,
+        align=64,
+        sys_reserve_bytes=sys_reserve_bytes,
+    )
+
+
 def _fuse_for_placement(gm):
-    """给 GeneSim 放置导出图补上融合标记。"""
+    """保留旧的私有入口，内部仍走同一条融合路径。"""
+    from graph.fuse_pim import fuse_for_pim
+
     return fuse_for_pim(gm)
 
 
@@ -91,13 +122,64 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--batch", type=parse_batch_list, default=(1,),
+        help=(
+            "batch 扫参档列表（逗号分隔，如 1,4）：算子按相位逐档出产物，"
+            "图按最大档编译。缺省单档 1。"
+        ),
+    )
+    parser.add_argument(
+        "--max-seq", type=int, default=None,
+        help=(
+            "KV 布局与容量表的最大序列长度。缺省沿用 64（经典单档路径）；"
+            "扫参由 run_full_pipeline 按仿真 trace 的 seq_len+output_length "
+            "传入，保证容量墙与真实序列同源。"
+        ),
+    )
+    parser.add_argument(
+        "--replicas", type=int, default=1,
+        help=(
+            "DP 副本数（R8 多 batch 并行）：每副本持有全部权重、KV/激活按"
+            "副本划分，物理 DPU 总数 = num_dpus × replicas；缺省 1 等价现状。"
+        ),
+    )
+    parser.add_argument(
+        "--kv-head-pin", action="store_true",
+        help=(
+            "执行侧 KV head 分片：KV 读取算子按 head 归属钉到持有该 head 的"
+            "DPU（缺省整段首 DPU 钉扎，B=1 执行放置不变）。"
+        ),
+    )
+    parser.add_argument(
+        "--per-slot-prefill", action="store_true",
+        help=(
+            "执行策略作为编译输入（R25-03）：额外导出 [1,S] 逐槽图并构建 "
+            "B 份槽位平移 prefill 计划，sidecar 记录策略声明；服务 "
+            "pipeline_overlap/weight_reuse 关的逐槽执行策略。缺省合批。"
+        ),
+    )
+    parser.add_argument(
         "--partition-plan", default=None,
         help=(
             "GeneSim 给定的切分方案（scripts/export_partition_plan.py 的产物）。"
             "给了它就由方案决定段数和 DPU 数，不再看 --num-stages/--num-dpus。"
         ),
     )
-    parser.add_argument("--num-dpus", type=int, default=NUM_DPUS)
+    parser.add_argument(
+        "--num-dpus", type=int, default=None,
+        help="逻辑 DPU 数；缺省取画像的设备数 × 每设备簇数（CEVA 64 核 = 64）。",
+    )
+    parser.add_argument(
+        "--num-tasklets", type=int, default=DEFAULT_NUM_TASKLETS,
+        help=(
+            "每台 DPU 的 tasklet 数；缺省 4 保持现行为。CEVA 语境的物理锚"
+            "（引擎权重共享数/QMAN 组）未确认，锚定前不要改缺省。"
+        ),
+    )
+    parser.add_argument(
+        "--profile", default=str(DEFAULT_PROFILE),
+        help="硬件画像 JSON；num-dpus/mram-bytes/sys-reserve-bytes 缺省从它推导。",
+    )
     parser.add_argument(
         "--num-request-slots", type=int, default=1,
         help=(
@@ -133,6 +215,14 @@ def parse_args() -> argparse.Namespace:
         help="产物目录，默认取 <genesim>/models",
     )
     parser.add_argument(
+        "--mram-bytes", type=int, default=None,
+        help="单台 DPU 的 MRAM 字节预算；缺省取画像的 cluster_memory_bytes。",
+    )
+    parser.add_argument(
+        "--sys-reserve-bytes", type=int, default=None,
+        help="系统预留字节数（内核、栈、workspace）；缺省取画像的 sys_reserve_bytes。",
+    )
+    parser.add_argument(
         "--measure-kernel-tiles", action="store_true",
         help=(
             "对每种本地分片形状真跑一次算子编译，把 pim mlir 里选定的输出分块写进 "
@@ -150,6 +240,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if (args.num_stages is None) == (args.partition_plan is None):
         parser.error("必须给 --num-stages 或 --partition-plan，且只能给一个")
+    if args.replicas <= 0:
+        parser.error("--replicas 必须为正")
     return args
 
 
@@ -190,12 +282,18 @@ def resolve_strategy(
                 f"提示: 方案标注的 model_id={plan.model_id!r} 与本次加载的模型目录"
                 f"（{model_dir}）看起来不一致，请确认没有张冠李戴。"
             )
+        if args.replicas > 1 and args.replicas != plan.replicas:
+            raise SystemExit(
+                f"--replicas={args.replicas} 与方案声明的 replicas="
+                f"{plan.replicas} 不一致；请重新生成方案或改用方案的副本数"
+            )
         strategy = strategy_from_partition_plan(plan, **shard_kwargs)
         num_dpus = plan.num_dpus
         print(f"切分方案来自 {args.partition_plan}（source={plan.source or '未标注'}）")
     else:
         strategy = llama_strategy(
-            args.num_dpus, num_stages=args.num_stages, **shard_kwargs
+            args.num_dpus, num_stages=args.num_stages, replicas=args.replicas,
+            **shard_kwargs,
         )
         num_dpus = args.num_dpus
     arch.check_strategy(hf_config, strategy)
@@ -237,6 +335,20 @@ def export_compiled(compiled, strategy, *, artifact: str, ir_path: Path,
         hw_budget=hw,
         emit_whole_graph=emit_whole_graph,
     )
+    # 开关开启时逐槽主机计划必须真实生成（生产链证据，不是只写声明）。
+    if args.per_slot_prefill:
+        slots = max(args.batch)
+        plans = result.compiled.per_slot_prefill if result.compiled else None
+        if slots > 1 and (plans is None or len(plans) != slots):
+            raise SystemExit(
+                f"--per-slot-prefill 开启但没有生成 {slots} 份逐槽主机计划"
+                f"（got {0 if plans is None else len(plans)}）：逐槽编译没有"
+                "贯穿到 compile_llama2，产物不完整。")
+        print(f"逐槽 prefill 主机计划: {0 if plans is None else len(plans)} 份"
+              f"（slots={slots}）")
+    out_ir = result.placed_ir
+    sidecar_path = result.sidecar
+    sidecar = json.loads(sidecar_path.read_text())
 
     # 按 stage 汇总，便于肉眼核对流水段和 DPU 的对应关系。一个 GEMM 可能切在多台
     # DPU 上（TP 宽度 > 1），每台参与的 DPU 都记一次，而不是只数代表 DPU。
@@ -247,6 +359,13 @@ def export_compiled(compiled, strategy, *, artifact: str, ir_path: Path,
     print("每台 DPU 承担的 GEMM 分片数:")
     for dpu_id in sorted(by_dpu):
         print(f"  dpu{dpu_id}: {by_dpu[dpu_id]}")
+
+    # 编译期容量表落进导出日志：逐档「容量占用」与墙位判定都以它为源。
+    capacity = sidecar.get("capacity") or {}
+    if capacity.get("table"):
+        print(f"\n{capacity['table']}")
+        if capacity.get("wall_batch") is not None:
+            print(f"容量墙位（编译期折算）：B={capacity['wall_batch']} 起 KV+激活超预算")
 
     print(f"\n产物:\n  {out_ir}\n  {sidecar_path}")
     print(

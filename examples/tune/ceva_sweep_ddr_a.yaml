@@ -1,0 +1,189 @@
+# ceva_sweep_ddr.yaml 的并行拆分（第 [0, 1, 2] 组点），合并分析读两个目录。
+version: 1
+run_name: ceva-sweep-ddr-a
+model:
+  model_dir: null
+  ir: null
+  prefill_seq_len: 128
+  max_seq: null
+  trace:
+    path: ../../../genesim/traces/ceva_bench_64r_in128_out256.json
+    num_requests: 64
+    synthetic: null
+profile:
+  path: ../../contracts/profiles/ceva_64core_1e.json
+optimization:
+  constant_fold: true
+  cse: true
+  dce: true
+  loop_tiling: true
+space:
+  strategy:
+    enabled: true
+    num_dpus:
+    - 64
+    num_stages:
+    - 4
+  op:
+    enabled: true
+    num_tasklets:
+    - 4
+  optimization:
+    enabled: false
+    field: cse
+    values:
+    - true
+  hardware:
+    enabled: false
+    fields: {}
+placement:
+  enabled: false
+  algorithm: simulated_annealing
+  evaluation_backend: pipeline
+  validation_backend: pipeline
+  objective_metric: total_time_s
+  objective_weights:
+    compute: 0.5
+    communication: 0.25
+    memory: 0.25
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  seed: 0
+  moves:
+    max_segment_ops: 8
+    max_layer_block_layers: 4
+    weights: {}
+  algorithm_params: {}
+search:
+  algorithm: enumerate
+  seed: 0
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  layer_weights:
+    strategy: 1
+    op: 0
+    hardware: 0
+  algorithm_params: {}
+cache:
+  mode: fast
+simulation:
+  use_cost_sidecar: false
+calibration:
+  validation_report: null
+sweep:
+  fields:
+    cycle_costs:
+    - LOAD: 12
+      STORE: 10
+      MAC: 0.0009765625
+      MUL: 1
+      REDUCE: 20
+      LUT: 6
+      QUANT: 4
+      GELU: 8
+      SILU: 6
+      RSQRT: 8
+      CONTEXT_MAC: 0.00390625
+      SCORE_MAC: 0.00390625
+      SCORE_TILE: 0
+      CONTEXT_TILE: 0
+      CONTEXT_SETUP: 0
+      SOFTMAX_SETUP: 0
+      GELU_SETUP: 0
+      SILU_SETUP: 0
+      RMSNORM_SETUP: 0
+      ROPE: 8
+      GATHER: 10
+      TRANSPOSE: 2
+      RESHAPE: 1
+      CONCAT: 2
+      SPLIT: 2
+      MASK: 2
+      LOADN: 37.414753066320955
+      STOREN: 0.3122843058080528
+      LOADN_PER_BYTE: 0.0022007042253521128
+      STOREN_PER_BYTE: 0.005106096652129864
+      LOOP_BEGIN: 1
+      LOOP_BEGIN_INDIRECT: 1
+      LOOP_BEGIN_INDIRECT_LONG: 1
+      LOOP_END: 1
+      SYNC: 3
+    - LOAD: 12
+      STORE: 10
+      MAC: 0.0009765625
+      MUL: 1
+      REDUCE: 20
+      LUT: 6
+      QUANT: 4
+      GELU: 8
+      SILU: 6
+      RSQRT: 8
+      CONTEXT_MAC: 0.00390625
+      SCORE_MAC: 0.00390625
+      SCORE_TILE: 0
+      CONTEXT_TILE: 0
+      CONTEXT_SETUP: 0
+      SOFTMAX_SETUP: 0
+      GELU_SETUP: 0
+      SILU_SETUP: 0
+      RMSNORM_SETUP: 0
+      ROPE: 8
+      GATHER: 10
+      TRANSPOSE: 2
+      RESHAPE: 1
+      CONCAT: 2
+      SPLIT: 2
+      MASK: 2
+      LOADN: 37.414753066320955
+      STOREN: 0.3122843058080528
+      LOADN_PER_BYTE: 0.0018310546875
+      STOREN_PER_BYTE: 0.004248431980092425
+      LOOP_BEGIN: 1
+      LOOP_BEGIN_INDIRECT: 1
+      LOOP_BEGIN_INDIRECT_LONG: 1
+      LOOP_END: 1
+      SYNC: 3
+    - LOAD: 12
+      STORE: 10
+      MAC: 0.0009765625
+      MUL: 1
+      REDUCE: 20
+      LUT: 6
+      QUANT: 4
+      GELU: 8
+      SILU: 6
+      RSQRT: 8
+      CONTEXT_MAC: 0.00390625
+      SCORE_MAC: 0.00390625
+      SCORE_TILE: 0
+      CONTEXT_TILE: 0
+      CONTEXT_SETUP: 0
+      SOFTMAX_SETUP: 0
+      GELU_SETUP: 0
+      SILU_SETUP: 0
+      RMSNORM_SETUP: 0
+      ROPE: 8
+      GATHER: 10
+      TRANSPOSE: 2
+      RESHAPE: 1
+      CONCAT: 2
+      SPLIT: 2
+      MASK: 2
+      LOADN: 37.414753066320955
+      STOREN: 0.3122843058080528
+      LOADN_PER_BYTE: 0.001953125
+      STOREN_PER_BYTE: 0.004531660778765254
+      LOOP_BEGIN: 1
+      LOOP_BEGIN_INDIRECT: 1
+      LOOP_BEGIN_INDIRECT_LONG: 1
+      LOOP_END: 1
+      SYNC: 3
+  core_policy: fixed_dpus
+  knee_improvement_threshold: 0.05
+  pareto:
+    resource: total_physical_memory_bytes
+    direction: minimize
+output:
+  dir: ../../test-results/ceva-bench/sweep-ddr-a

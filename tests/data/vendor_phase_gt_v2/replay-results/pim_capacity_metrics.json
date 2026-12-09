@@ -1,0 +1,1946 @@
+{
+  "model": "equal_partitioned_cluster_capacity_model_once_plus_concurrent_request_peak",
+  "tensors_per_cluster": 1,
+  "max_concurrent_requests": 4,
+  "trace_request_count": 4,
+  "limit_bytes_per_cluster": 8000000000,
+  "limit_gb_per_cluster": 7.450580596923828,
+  "limit_bytes_per_tensor_pu": 8000000000,
+  "limit_mb_per_tensor_pu": 7629.39453125,
+  "max_resident_bytes": 992083968,
+  "max_tensor_pu_resident_bytes": 992083968,
+  "max_utilization": 0.124010496,
+  "max_tensor_pu_utilization": 0.124010496,
+  "max_cluster_resident_bytes": 992083968,
+  "max_cluster_utilization": 0.124010496,
+  "overflow_tensor_pu_count": 0,
+  "overflow_vpu_ids": [],
+  "overflow_cluster_count": 0,
+  "overflow_cluster_ids": [],
+  "fits": true,
+  "tensor_pus": {
+    "1": {
+      "vpu_id": 1,
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 0,
+      "tensor_id": 0,
+      "model_bytes": 464650240,
+      "request_bytes": 527433728,
+      "resident_bytes": 992083968,
+      "resident_tensor_count": 585,
+      "limit_bytes": 8000000000,
+      "utilization": 0.124010496,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "2": {
+      "vpu_id": 2,
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 1,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "3": {
+      "vpu_id": 3,
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 2,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "4": {
+      "vpu_id": 4,
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 3,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "5": {
+      "vpu_id": 5,
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 4,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "6": {
+      "vpu_id": 6,
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 5,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "7": {
+      "vpu_id": 7,
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 6,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "8": {
+      "vpu_id": 8,
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 7,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "9": {
+      "vpu_id": 9,
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 0,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "10": {
+      "vpu_id": 10,
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 1,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "11": {
+      "vpu_id": 11,
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 2,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "12": {
+      "vpu_id": 12,
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 3,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "13": {
+      "vpu_id": 13,
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 4,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "14": {
+      "vpu_id": 14,
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 5,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "15": {
+      "vpu_id": 15,
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 6,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "16": {
+      "vpu_id": 16,
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 7,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "17": {
+      "vpu_id": 17,
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 0,
+      "tensor_id": 0,
+      "model_bytes": 202506240,
+      "request_bytes": 527433728,
+      "resident_bytes": 729939968,
+      "resident_tensor_count": 584,
+      "limit_bytes": 8000000000,
+      "utilization": 0.091242496,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "18": {
+      "vpu_id": 18,
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 1,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "19": {
+      "vpu_id": 19,
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 2,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "20": {
+      "vpu_id": 20,
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 3,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "21": {
+      "vpu_id": 21,
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 4,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "22": {
+      "vpu_id": 22,
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 5,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "23": {
+      "vpu_id": 23,
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 6,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "24": {
+      "vpu_id": 24,
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 7,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "25": {
+      "vpu_id": 25,
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 0,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "26": {
+      "vpu_id": 26,
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 1,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "27": {
+      "vpu_id": 27,
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 2,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "28": {
+      "vpu_id": 28,
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 3,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "29": {
+      "vpu_id": 29,
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 4,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "30": {
+      "vpu_id": 30,
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 5,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "31": {
+      "vpu_id": 31,
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 6,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "32": {
+      "vpu_id": 32,
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 7,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "33": {
+      "vpu_id": 33,
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 0,
+      "tensor_id": 0,
+      "model_bytes": 202506240,
+      "request_bytes": 527433728,
+      "resident_bytes": 729939968,
+      "resident_tensor_count": 584,
+      "limit_bytes": 8000000000,
+      "utilization": 0.091242496,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "34": {
+      "vpu_id": 34,
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 1,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "35": {
+      "vpu_id": 35,
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 2,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "36": {
+      "vpu_id": 36,
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 3,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "37": {
+      "vpu_id": 37,
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 4,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "38": {
+      "vpu_id": 38,
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 5,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "39": {
+      "vpu_id": 39,
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 6,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "40": {
+      "vpu_id": 40,
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 7,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "41": {
+      "vpu_id": 41,
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 0,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "42": {
+      "vpu_id": 42,
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 1,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "43": {
+      "vpu_id": 43,
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 2,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "44": {
+      "vpu_id": 44,
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 3,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "45": {
+      "vpu_id": 45,
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 4,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "46": {
+      "vpu_id": 46,
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 5,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "47": {
+      "vpu_id": 47,
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 6,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "48": {
+      "vpu_id": 48,
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 7,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "49": {
+      "vpu_id": 49,
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 0,
+      "tensor_id": 0,
+      "model_bytes": 202514432,
+      "request_bytes": 527433728,
+      "resident_bytes": 729948160,
+      "resident_tensor_count": 585,
+      "limit_bytes": 8000000000,
+      "utilization": 0.09124352,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "50": {
+      "vpu_id": 50,
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 1,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "51": {
+      "vpu_id": 51,
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 2,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "52": {
+      "vpu_id": 52,
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 3,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "53": {
+      "vpu_id": 53,
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 4,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "54": {
+      "vpu_id": 54,
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 5,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "55": {
+      "vpu_id": 55,
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 6,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "56": {
+      "vpu_id": 56,
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 7,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "57": {
+      "vpu_id": 57,
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 0,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "58": {
+      "vpu_id": 58,
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 1,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "59": {
+      "vpu_id": 59,
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 2,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "60": {
+      "vpu_id": 60,
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 3,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "61": {
+      "vpu_id": 61,
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 4,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "62": {
+      "vpu_id": 62,
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 5,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "63": {
+      "vpu_id": 63,
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 6,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "64": {
+      "vpu_id": 64,
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 7,
+      "tensor_id": 0,
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "resident_tensor_count": 56,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    }
+  },
+  "clusters": {
+    "0:0:0": {
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 0,
+      "tensor_vpu_ids": [
+        1
+      ],
+      "model_bytes": 464650240,
+      "request_bytes": 527433728,
+      "resident_bytes": 992083968,
+      "limit_bytes": 8000000000,
+      "utilization": 0.124010496,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:0:1": {
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 1,
+      "tensor_vpu_ids": [
+        2
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:0:2": {
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 2,
+      "tensor_vpu_ids": [
+        3
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:0:3": {
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 3,
+      "tensor_vpu_ids": [
+        4
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:0:4": {
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 4,
+      "tensor_vpu_ids": [
+        5
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:0:5": {
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 5,
+      "tensor_vpu_ids": [
+        6
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:0:6": {
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 6,
+      "tensor_vpu_ids": [
+        7
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:0:7": {
+      "node_id": 0,
+      "pim_device_id": 0,
+      "cluster_id": 7,
+      "tensor_vpu_ids": [
+        8
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:1:0": {
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 0,
+      "tensor_vpu_ids": [
+        9
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:1:1": {
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 1,
+      "tensor_vpu_ids": [
+        10
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:1:2": {
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 2,
+      "tensor_vpu_ids": [
+        11
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:1:3": {
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 3,
+      "tensor_vpu_ids": [
+        12
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:1:4": {
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 4,
+      "tensor_vpu_ids": [
+        13
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:1:5": {
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 5,
+      "tensor_vpu_ids": [
+        14
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:1:6": {
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 6,
+      "tensor_vpu_ids": [
+        15
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:1:7": {
+      "node_id": 0,
+      "pim_device_id": 1,
+      "cluster_id": 7,
+      "tensor_vpu_ids": [
+        16
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:2:0": {
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 0,
+      "tensor_vpu_ids": [
+        17
+      ],
+      "model_bytes": 202506240,
+      "request_bytes": 527433728,
+      "resident_bytes": 729939968,
+      "limit_bytes": 8000000000,
+      "utilization": 0.091242496,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:2:1": {
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 1,
+      "tensor_vpu_ids": [
+        18
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:2:2": {
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 2,
+      "tensor_vpu_ids": [
+        19
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:2:3": {
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 3,
+      "tensor_vpu_ids": [
+        20
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:2:4": {
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 4,
+      "tensor_vpu_ids": [
+        21
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:2:5": {
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 5,
+      "tensor_vpu_ids": [
+        22
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:2:6": {
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 6,
+      "tensor_vpu_ids": [
+        23
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:2:7": {
+      "node_id": 0,
+      "pim_device_id": 2,
+      "cluster_id": 7,
+      "tensor_vpu_ids": [
+        24
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:3:0": {
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 0,
+      "tensor_vpu_ids": [
+        25
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:3:1": {
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 1,
+      "tensor_vpu_ids": [
+        26
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:3:2": {
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 2,
+      "tensor_vpu_ids": [
+        27
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:3:3": {
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 3,
+      "tensor_vpu_ids": [
+        28
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:3:4": {
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 4,
+      "tensor_vpu_ids": [
+        29
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:3:5": {
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 5,
+      "tensor_vpu_ids": [
+        30
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:3:6": {
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 6,
+      "tensor_vpu_ids": [
+        31
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:3:7": {
+      "node_id": 0,
+      "pim_device_id": 3,
+      "cluster_id": 7,
+      "tensor_vpu_ids": [
+        32
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:4:0": {
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 0,
+      "tensor_vpu_ids": [
+        33
+      ],
+      "model_bytes": 202506240,
+      "request_bytes": 527433728,
+      "resident_bytes": 729939968,
+      "limit_bytes": 8000000000,
+      "utilization": 0.091242496,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:4:1": {
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 1,
+      "tensor_vpu_ids": [
+        34
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:4:2": {
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 2,
+      "tensor_vpu_ids": [
+        35
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:4:3": {
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 3,
+      "tensor_vpu_ids": [
+        36
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:4:4": {
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 4,
+      "tensor_vpu_ids": [
+        37
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:4:5": {
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 5,
+      "tensor_vpu_ids": [
+        38
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:4:6": {
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 6,
+      "tensor_vpu_ids": [
+        39
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:4:7": {
+      "node_id": 0,
+      "pim_device_id": 4,
+      "cluster_id": 7,
+      "tensor_vpu_ids": [
+        40
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:5:0": {
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 0,
+      "tensor_vpu_ids": [
+        41
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:5:1": {
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 1,
+      "tensor_vpu_ids": [
+        42
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:5:2": {
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 2,
+      "tensor_vpu_ids": [
+        43
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:5:3": {
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 3,
+      "tensor_vpu_ids": [
+        44
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:5:4": {
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 4,
+      "tensor_vpu_ids": [
+        45
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:5:5": {
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 5,
+      "tensor_vpu_ids": [
+        46
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:5:6": {
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 6,
+      "tensor_vpu_ids": [
+        47
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:5:7": {
+      "node_id": 0,
+      "pim_device_id": 5,
+      "cluster_id": 7,
+      "tensor_vpu_ids": [
+        48
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:6:0": {
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 0,
+      "tensor_vpu_ids": [
+        49
+      ],
+      "model_bytes": 202514432,
+      "request_bytes": 527433728,
+      "resident_bytes": 729948160,
+      "limit_bytes": 8000000000,
+      "utilization": 0.09124352,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:6:1": {
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 1,
+      "tensor_vpu_ids": [
+        50
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:6:2": {
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 2,
+      "tensor_vpu_ids": [
+        51
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:6:3": {
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 3,
+      "tensor_vpu_ids": [
+        52
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:6:4": {
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 4,
+      "tensor_vpu_ids": [
+        53
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:6:5": {
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 5,
+      "tensor_vpu_ids": [
+        54
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:6:6": {
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 6,
+      "tensor_vpu_ids": [
+        55
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:6:7": {
+      "node_id": 0,
+      "pim_device_id": 6,
+      "cluster_id": 7,
+      "tensor_vpu_ids": [
+        56
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:7:0": {
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 0,
+      "tensor_vpu_ids": [
+        57
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:7:1": {
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 1,
+      "tensor_vpu_ids": [
+        58
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:7:2": {
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 2,
+      "tensor_vpu_ids": [
+        59
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:7:3": {
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 3,
+      "tensor_vpu_ids": [
+        60
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:7:4": {
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 4,
+      "tensor_vpu_ids": [
+        61
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:7:5": {
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 5,
+      "tensor_vpu_ids": [
+        62
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:7:6": {
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 6,
+      "tensor_vpu_ids": [
+        63
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    },
+    "0:7:7": {
+      "node_id": 0,
+      "pim_device_id": 7,
+      "cluster_id": 7,
+      "tensor_vpu_ids": [
+        64
+      ],
+      "model_bytes": 202375168,
+      "request_bytes": 0,
+      "resident_bytes": 202375168,
+      "limit_bytes": 8000000000,
+      "utilization": 0.025296896,
+      "overflow_bytes": 0,
+      "fits": true
+    }
+  },
+  "capacity_source_key": "ceva.local_memory_bytes"
+}

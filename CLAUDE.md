@@ -65,7 +65,7 @@ AI 辅助开发最容易堆出大量重复、投机、永不执行的代码。�
 
 - 单测放 `tests/test_<module>.py`，用 pytest，跑：`python -m pytest tests/ -x -q`。
 - 编译期模块（问题 1/2/8）的判据是方案里的手推结果：附录 A 的 placement 推演、三区 offset 无重叠、容量 ≤ 8GB、torch.export 无 graph break。
-- 运行时模块（问题 3/6/7）的判据是**与单卡 PyTorch 逐元素对齐**：多请求 token 级逐字一致看 `tests/test_parallel_requests.py` / `tests/test_multi_request_decode.py`，整体 logits 对比范本 `tests/test_executor_llama2_7b.py`（容差 max<0.2 / mean<0.02）；逐节点比对逻辑放具体测试文件内的辅助函数（见 `tests/README.md` 末节），不建独立对拍文件。
+- 运行时模块（问题 3/6/7）的判据是**与单卡 PyTorch 逐元素对齐**：多请求 token 级逐字一致看 `tests/test_parallel_requests.py` / `tests/test_multi_request_decode.py`，整体 logits 对比范本 `tests/test_executor_llama2_7b.py`（容差 max<0.2 / mean<0.02）；逐节点比对逻辑放具体测试文件内的辅助函数（见 `tests/README.md` 末节），不建独立对拍文件；多 batch 判据见 `tests/test_executor_batch.py`。
 - `hal_numpy` 必须有「写 DPU_i 不影响 DPU_j」的独立地址空间测试。
 - 不确定就跑测试，别靠读代码断言正确性。
 

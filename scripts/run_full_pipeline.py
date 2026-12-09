@@ -65,6 +65,7 @@ import struct
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -101,6 +102,739 @@ def _refine_ir_level() -> str:
 
 class StepFailed(RuntimeError):
     """某一段没达到判据。"""
+
+
+def parse_batch_list(text: str) -> tuple[int, ...]:
+    """把逗号分隔的 batch/groups 档位解析成正整数元组（去重升序）。"""
+    values: list[int] = []
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part.isdigit() or int(part) <= 0:
+            raise ValueError(f"档位必须是正整数，收到 {text!r}")
+        value = int(part)
+        if value not in values:
+            values.append(value)
+    if not values:
+        raise ValueError(f"档位列表不能为空：{text!r}")
+    return tuple(sorted(values))
+
+
+def write_closed_batch_trace(source: dict, *, num_requests: int,
+                             out_path: Path) -> Path:
+    """把基准 trace 的首请求复制成等长 closed batch trace（JSON）。
+
+    closed batch 要求全部请求等长：取首请求的形状复制 `num_requests` 份、
+    到达时刻对齐。各 batch 档共用同一条，保证档间同指纹可比。
+    """
+    if num_requests <= 0:
+        raise ValueError(f"closed batch 请求数必须为正：{num_requests}")
+    template = source["requests"][0]
+    requests = [dict(template, request_id=f"syn_closed_{i:06d}")
+                for i in range(num_requests)]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps({
+        "description": (f"closed batch: 首请求 {template['request_id']} "
+                        f"复制 {num_requests} 份"),
+        "requests": requests,
+    }, ensure_ascii=False))
+    return out_path
+
+
+def closed_trace_max_seq(source: dict) -> int:
+    """closed trace 的容量口径序列长度：首请求 seq_len + output_length。
+
+    KV 布局与容量表的 max_seq 必须与仿真 trace 同源，否则容量墙位对不上
+    真实序列长度（round05 问题 5 的根因）。
+    """
+    template = source["requests"][0]
+    seq_len = int(template["seq_len"])
+    output_length = int(template.get("output_length", 1))
+    if seq_len <= 0 or output_length <= 0:
+        raise StepFailed(
+            f"closed trace 首请求长度不合法：seq_len={seq_len}、"
+            f"output_length={output_length}，无法推导容量口径 max_seq。")
+    return seq_len + output_length
+
+
+def decode_tile_m_by_batch(placement: Path) -> dict[int, int]:
+    """逐 B 档取 decode 相位产物的 tile_m（同档多算子取最大）；旧格式返回空。"""
+    if not Path(placement).is_file():
+        return {}
+    ops = json.loads(Path(placement).read_text()).get("operators", {})
+    by_batch: dict[int, int] = {}
+    for entry in ops.values():
+        for key, phase in (entry.get("pimir_by_phase") or {}).items():
+            if not (key.startswith("decode_b") and phase.get("tile_m")):
+                continue
+            batch = int(key[len("decode_b"):])
+            by_batch[batch] = max(by_batch.get(batch, 0), int(phase["tile_m"]))
+    return by_batch
+
+
+@dataclass
+class SweepRun:
+    """一个 (batch, groups) 档的仿真产物。"""
+
+    batch_size: int
+    groups: int
+    summary: Dict[str, Any]                    # summary.json
+    batch_metrics: Optional[Dict[str, Any]]    # batch_metrics.json；B=1 老口径可为 None
+    capacity_note: str = ""                    # 容量表摘录（可读文本，可选）
+    pipeline_overlap: bool = False             # 该档是否开启 R8 流水重叠调度
+    replicas: int = 1                          # 该档的 DP 副本数（真实副本产物 >1）
+    fingerprint: str = ""                      # 产物内容指纹（batch_metrics+summary 摘要前 8 位）
+    link_wait_total_s: float | None = None     # 全局链路等待（communication_metrics 的 total_queue_wait_time_s）
+    kv_head_pin: bool = False                  # 该档是否开启执行侧 KV head 钉扎
+    cores: int = 0                             # 该档物理核数（num_dpus × replicas）
+    weight_reuse: bool = True                  # 该档是否保持 M 合并（R21-04 对照开关；False=逐槽产物）
+    forward_steps: int = 0                     # 首请求 forward 步数（口径门禁：合批应 == output_length）
+    output_length: int = 0                     # 首请求输出长度（与 forward_steps 同源）
+
+
+def tier_capacity_status(results_dir: Path) -> tuple[bool, int, int]:
+    """读单档 pim_capacity_metrics.json 的 fits 与溢出计数（R17-08）。
+
+    用 `.get(…, 0)` 链读不存在的字段会把「数据缺失」折叠成「零溢出」，
+    验证 silently 通过——字段缺失直接抛。返回
+    (fits, overflow_tensor_pu_count, overflow_cluster_count)。
+    """
+    path = Path(results_dir) / "pim_capacity_metrics.json"
+    if not path.is_file():
+        raise StepFailed(f"容量核验缺档：{path}")
+    data = json.loads(path.read_text())
+    missing = [key for key in (
+        "fits", "overflow_tensor_pu_count", "overflow_cluster_count")
+        if key not in data]
+    if missing:
+        raise StepFailed(
+            f"{path} 缺容量字段 {missing}：零溢出结论无效，拒绝默认成功")
+    return (bool(data["fits"]), int(data["overflow_tensor_pu_count"]),
+            int(data["overflow_cluster_count"]))
+
+
+def assert_tier_capacity_no_overflow(results_dir: Path) -> None:
+    """容量零溢出核验：非零溢出或 fits=false 即报警（硬失败）。"""
+    fits, tensor_pu, cluster = tier_capacity_status(results_dir)
+    if not fits or tensor_pu or cluster:
+        raise StepFailed(
+            f"{Path(results_dir).name} 容量溢出：fits={fits}、"
+            f"tensor_pu 溢出 {tensor_pu} 台、cluster 溢出 {cluster} 个")
+
+
+def _artifact_fingerprint(results_dir: Path) -> str:
+    """档级产物的内容指纹：batch_metrics 与 summary 两个文件字节的 sha256 前 8 位。
+
+    报告行据此自证消费的是哪一代盘上产物；产物目录被后续运行覆盖后指纹
+    随之变化，「报告引用已消亡世代」才能被过期核验发现。缺文件返回空。
+    """
+    digest = hashlib.sha256()
+    for name in ("batch_metrics.json", "summary.json"):
+        path = Path(results_dir) / name
+        if not path.is_file():
+            return ""
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:8]
+
+
+def _sweep_thr(run: SweepRun) -> float:
+    return float(run.summary.get("throughput_output_tokens_per_s", 0.0))
+
+
+def _sweep_wbpt(metrics: dict) -> float:
+    """逐组权重字节按生成 token 加总折算成档级 weight_bytes/token。"""
+    weight = sum(float(g.get("weight_bytes", 0.0)) for g in metrics.get("groups", []))
+    tokens = sum(int(g.get("generated_tokens", 0)) for g in metrics.get("groups", []))
+    return weight / tokens if tokens else 0.0
+
+
+def _sweep_decode_wbpt(metrics: dict) -> float | None:
+    """档级 decode 相位 weight_bytes/token；老口径产物无相位桶时为 None。"""
+    weight = sum(float(g.get("weight_bytes_decode", 0.0))
+                 for g in metrics.get("groups", []))
+    tokens = sum(int(g.get("decode_tokens", 0))
+                 for g in metrics.get("groups", []))
+    return weight / tokens if tokens else None
+
+
+BATCH_METRICS_RESULT_SCHEMA = 3
+
+
+def _caliber_findings(runs: list[SweepRun]) -> list[str]:
+    """口径门禁（R21-03）：按产物内容判执行语义，不符即降级标注旧口径。
+
+    三类判据（用户裁决）：`result_schema`（batch_metrics 的口径版本）、
+    `forward_steps` 的 prefill 步数语义（合批一步 → B>1 时
+    forward_steps == output_length；B=1 两口径同值，不构成判据）、归因
+    字段集合（链路争用三字段）。判据不符不拒绝生成、显式降级：报告头
+    警示 + 推荐未定（重扫前推荐身份无效）。
+    """
+    findings: list[str] = []
+    for run in runs:
+        metrics = run.batch_metrics
+        if metrics is None:
+            findings.append(
+                f"B={run.batch_size},G={run.groups}: 无 batch_metrics（老口径产物）")
+            continue
+        schema = metrics.get("result_schema")
+        if schema is not None and int(schema) != BATCH_METRICS_RESULT_SCHEMA:
+            findings.append(
+                f"B={run.batch_size},G={run.groups}: result_schema={schema}"
+                f"（当前为 {BATCH_METRICS_RESULT_SCHEMA}）")
+        groups = metrics.get("groups") or []
+        if groups and not all(
+                all(key in group for key in (
+                    "link_wait_s", "intra_link_contention_s",
+                    "inter_link_contention_s"))
+                for group in groups):
+            findings.append(
+                f"B={run.batch_size},G={run.groups}: 归因字段集合缺链路争用列")
+        # 逐槽执行策略（流水开/复用关）是当期合法语义：forward_steps 本就
+        # 是 slots+output-1，不构成旧口径证据（round25 修正：否则 wr/ov 档
+        # 被误降级）。
+        deliberate_per_slot = (
+            run.pipeline_overlap or not run.weight_reuse)
+        if (run.batch_size > 1 and not deliberate_per_slot
+                and run.forward_steps and run.output_length
+                and run.forward_steps != run.output_length):
+            findings.append(
+                f"B={run.batch_size},G={run.groups}: forward_steps="
+                f"{run.forward_steps}≠output_length={run.output_length}"
+                "（prefill 逐槽旧口径）")
+    return findings
+
+
+def aggregate_batch_report(
+    runs: list[SweepRun],
+    *,
+    tile_m_by_batch: dict[int, int] | None = None,
+    capacity_wall_at: int | None = None,
+    capacity_wall_source: str = "",
+    capacity_wall_hits: list[tuple[int, int]] | None = None,
+    coverage: str = "",
+    sweep_root: str = "",
+) -> str:
+    """把逐档仿真产物聚成扫参报告：逐档表、时间构成守恒、瓶颈与推荐。
+
+    产出由调用方落盘：专项扫参写 `report-<scope>.md`，canonical 的
+    `report.md` 固定为全量扫参索引（round09 问题 4）。瓶颈与推荐是报告侧的
+    解读：吞吐最优档取实测值，容量墙的触墙组合由扫参循环直接传入
+    （`capacity_wall_hits`），B 墙位（`capacity_wall_at`）只收编译期折算或
+    全 G 档触墙的运行时归纳，DP 估算只按 B 墙；界列与 wbpt 比值同口径
+    （相对基准档），tile_m 逐档取 decode_b{B} 产物。`coverage`/`sweep_root`
+    是机器可读的扫参范围与产物根（round09 问题 2），报告头嵌出供索引与
+    过期核验消费。
+    """
+    tile_m_by_batch = tile_m_by_batch or {}
+
+    # 基准档：B=1 优先；不含 B=1 的扫参（如 G 曲线）取最小 B 并注明。
+    base_run = next((r for r in runs if r.batch_size == 1), None)
+    base_note = ""
+    if base_run is None:
+        with_metrics = [r for r in runs if r.batch_metrics is not None]
+        base_run = min(with_metrics, key=lambda r: r.batch_size) \
+            if with_metrics else None
+        if base_run is not None:
+            base_note = f"（基准档取最小 B={base_run.batch_size}，扫参未含 B=1）"
+    base_wbpt = None
+    base_decode_wbpt = None
+    if base_run is not None and base_run.batch_metrics is not None:
+        base_wbpt = _sweep_wbpt(base_run.batch_metrics) or None
+        base_decode_wbpt = _sweep_decode_wbpt(base_run.batch_metrics)
+
+    lines = ["# batch 扫参汇总报告", ""]
+    lines.append("同指纹口径：同 trace 种子、同编译产物、同硬件画像，档间差异只来自 batch/组数。")
+    # 口径门禁（R21-03）：判据不符的产物显式降级——索引的「口径」列读
+    # 头部「旧口径警示」行，旧口径产物不再被标成新口径；推荐段同步未定。
+    caliber_findings = _caliber_findings(runs)
+    if caliber_findings:
+        lines.append(
+            "> ⚠ 旧口径警示：下列档产物为旧执行语义（合批 prefill/链路归因/"
+            "result_schema 之前），推荐未定（待重扫，登记条目见实施文档"
+            "第八节 R9/R10）。")
+        for finding in caliber_findings[:8]:
+            lines.append(f">   - {finding}")
+        if len(caliber_findings) > 8:
+            lines.append(f">   - ……共 {len(caliber_findings)} 项")
+    if coverage:
+        lines.append(f"> 扫参范围：{coverage}")
+    if sweep_root:
+        lines.append(f"> 产物根：{sweep_root}")
+    lines.append("")
+
+    # 逐档主表：绝对字节列与相对比值列并列；界 1/min(B,tile_m(B)) 是比值，
+    # 只与「相对基准」列同口径对照，不与绝对字节数直比。气泡占比直读
+    # summary 的 pipeline 指标；DMA 占比与 zone 构成来自 batch_metrics。
+    # TTFT 给两列：P95 含排队（全部请求的分布）与首组不含排队（首组无
+    # 排队，跨 B 可比）；时间拆分按相位分桶（与权重字节分桶同构）。
+    # 「复用」列（R21-04）：关 = 逐槽产物对照档（wr 后缀产物目录）。
+    lines.append("## 逐档结果")
+    lines.append("| B | G | 重叠 | 复用 | total_time_s | 输出 tokens/s | TTFT P95 含排队 | TTFT 首组 | TPOT P50/P95 | prefill 时间 s | decode 时间 s | decode 占比 | weight_bytes/token | decode wbpt | 相对基准 | 界 1/min(B,tile_m) | 组间重叠 | 气泡占比 | DMA 占比 | zone 搬运 W/A/K | 容量占用 | 产物指纹 |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for run in runs:
+        s = run.summary
+        wbpt = "缺失"
+        decode_wbpt = "—"
+        ratio = "—"
+        overlap = "—"
+        bubble = "—"
+        dma_ratio = "—"
+        zone_cell = "—"
+        prefill_time = "—"
+        decode_time = "—"
+        decode_share = "—"
+        first_ttft = "—"
+        if run.batch_metrics is not None:
+            value = _sweep_wbpt(run.batch_metrics)
+            wbpt = f"{value:.0f}"
+            decode_value = _sweep_decode_wbpt(run.batch_metrics)
+            if decode_value is not None:
+                decode_wbpt = f"{decode_value:.0f}"
+            # 比值口径优先 decode 相位（验收判据的口径），老产物退回混合。
+            ratio_base = (base_decode_wbpt if decode_value is not None
+                          and base_decode_wbpt else base_wbpt)
+            ratio_value = decode_value if decode_value is not None else value
+            if ratio_base and ratio_value:
+                ratio = f"{ratio_value / ratio_base:.3f}"
+            groups = run.batch_metrics.get("groups", [])
+            overlaps = [float(g.get("inter_group_overlap_s", 0.0))
+                        for g in groups]
+            if overlaps:
+                overlap = f"{sum(overlaps) / len(overlaps):.2f}"
+            # 计算/DMA 时间拆分与 zone 字节构成（R7 归因），缺字段标「—」。
+            # DMA 占比分母是「计算+搬运」服务预算（逐算子累加，与逐组
+            # 守恒断言同口径）；busy 并集是时间轴测度，多 PU 并行时远小于
+            # 服务预算，作分母会出 200%+ 的占比。
+            memory_time = sum(float(g.get("memory_time_s", 0.0))
+                              for g in groups)
+            service_time = sum(
+                float(g.get("memory_time_s", 0.0))
+                + float(g.get("compute_time_s", 0.0))
+                for g in groups)
+            if service_time > 0.0:
+                dma_ratio = f"{100.0 * memory_time / service_time:.1f}%"
+            # 相位时间拆分：prefill/decode 服务时延分桶 + decode 占比；
+            # TTFT 不含排队取首组（首组无排队延迟）。
+            prefill_sum = sum(float(g.get("prefill_time_s", 0.0))
+                              for g in groups)
+            decode_sum = sum(float(g.get("decode_time_s", 0.0))
+                             for g in groups)
+            if prefill_sum or decode_sum:
+                prefill_time = f"{prefill_sum:.2f}"
+                decode_time = f"{decode_sum:.2f}"
+                if prefill_sum + decode_sum > 0.0:
+                    decode_share = (
+                        f"{100.0 * decode_sum / (prefill_sum + decode_sum):.1f}%")
+            first_group = groups[0] if groups else {}
+            if first_group.get("ttft_s") is not None:
+                first_ttft = f"{float(first_group['ttft_s']):.3f}"
+            zone_totals: dict[str, float] = {}
+            has_zone = False
+            for group in groups:
+                zones = group.get("zone_bytes")
+                if isinstance(zones, dict) and zones:
+                    has_zone = True
+                    for zone, size in zones.items():
+                        zone_totals[zone] = (
+                            zone_totals.get(zone, 0.0) + float(size))
+            if has_zone:
+                zone_sum = sum(zone_totals.values())
+                zone_cell = "/".join(
+                    (f"{100.0 * zone_totals.get(z, 0.0) / zone_sum:.1f}%"
+                     if zone_sum > 0 else "—")
+                    for z in ("weight", "activation", "kv"))
+        bubble_value = s.get("pipeline_bubble_ratio")
+        if bubble_value is not None:
+            bubble = f"{100.0 * float(bubble_value):.1f}%"
+        tile_m = tile_m_by_batch.get(run.batch_size)
+        bound = "—" if tile_m is None else f"{1.0 / min(run.batch_size, tile_m):.3f}"
+        lines.append(
+            f"| {run.batch_size} | {run.groups} | {'开' if run.pipeline_overlap else '关'} "
+            f"| {'开' if run.weight_reuse else '关'} "
+            f"| {float(s.get('total_time_s', 0.0)):.2f} "
+            f"| {_sweep_thr(run):.2f} "
+            f"| {float(s.get('p95_ttft_s', 0.0)):.3f} "
+            f"| {first_ttft} "
+            f"| {float(s.get('p50_mean_tpot_s', 0.0)):.3f}/{float(s.get('p95_mean_tpot_s', 0.0)):.3f} "
+            f"| {prefill_time} | {decode_time} | {decode_share} "
+            f"| {wbpt} | {decode_wbpt} | {ratio} | {bound} | {overlap} "
+            f"| {bubble} | {dma_ratio} | {zone_cell} "
+            f"| {run.capacity_note or '—'} "
+            f"| {run.fingerprint or '—'} |")
+    if not runs:
+        lines.append("（无成功档）")
+    if base_note:
+        lines.append(f"{base_note}；decode wbpt 为 decode 相位权重字节/decode token"
+                     "（混合口径含逐槽 prefill 权重）")
+    lines.append("")
+
+    # 时间构成与守恒：wall = 纯忙时 + 组内争用 + 组间争用 + sync 余项。
+    # 组内/组间争用按目标资源维度累计（PU 与链路同口径；等待期间目标
+    # 资源被同组占用即组内、被其它组占用即组间——R21-01 目标资源口径）；
+    # 四项在时间轴上互斥。链路份额单列（R17-02）：链路等待不再沉入
+    # sync，组内/组间链路争用分列呈现，PU 份额 = 总额减链路份额。
+    lines.append("## 时间构成归因（逐组，秒）")
+    lines.append(
+        "| B | 组 | wall | PU busy | 纯忙时 | 组内争用(PU) | 组内链路争用 | "
+        "组间争用(PU) | 组间链路争用 | 同步间隔 | 组间重叠 | 守恒 |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for run in runs:
+        if run.batch_metrics is None:
+            lines.append(
+                f"| {run.batch_size} | — | 缺失 batch_metrics（老口径档） "
+                "| | | | | | | | | — |")
+            continue
+        for group in run.batch_metrics.get("groups", []):
+            wall = float(group.get("wall_time_s", 0.0))
+            if not any(k in group for k in (
+                    "busy_pure_s", "intra_group_contention_s")):
+                lines.append(
+                    f"| {run.batch_size} | {group.get('request_index')} "
+                    f"| {wall:.3f} | 旧口径产物（无四项守恒字段） "
+                    "| | | | | | | | | — |")
+                continue
+            parts = [float(group.get(k, 0.0)) for k in
+                     ("busy_pure_s", "intra_group_contention_s",
+                      "inter_group_contention_s", "sync_gap_s")]
+            residual = wall - sum(parts)
+            ok = abs(residual) <= max(1e-6, 1e-3 * wall)
+            group_overlap = group.get("inter_group_overlap_s")
+            overlap_cell = (f"{float(group_overlap):.3f}"
+                            if group_overlap is not None else "—")
+            if "link_wait_s" in group:
+                intra_link = f"{float(group.get('intra_link_contention_s', 0.0)):.3f}"
+                inter_link = f"{float(group.get('inter_link_contention_s', 0.0)):.3f}"
+                intra_pu = f"{max(0.0, parts[1] - float(group.get('intra_link_contention_s', 0.0))):.3f}"
+                inter_pu = f"{max(0.0, parts[2] - float(group.get('inter_link_contention_s', 0.0))):.3f}"
+            else:
+                intra_pu, intra_link = f"{parts[1]:.3f}", "—"
+                inter_pu, inter_link = f"{parts[2]:.3f}", "—"
+            lines.append(
+                f"| {run.batch_size} | {group.get('request_index')} | {wall:.3f} "
+                f"| {float(group.get('pu_busy_union_s', 0.0)):.3f} "
+                f"| {parts[0]:.3f} | {intra_pu} | {intra_link} | {inter_pu} "
+                f"| {inter_link} | {parts[3]:.3f} "
+                f"| {overlap_cell} "
+                f"| {'通过' if ok else f'不守恒（残差 {residual:.3f}）'} |")
+    lines.append("")
+
+    # 机制性饱和判定（R17-07）：tile_m 达产物封顶值且不再随 B 增长，即
+    # 「由内核上限证明的机制饱和」。末档没有更高档可对照：tile_m==封顶
+    # 且 <B 即封顶证明（封顶值由更低档达到同一值给出）；压线档
+    # （tile_m==B==封顶）需更高档同值确认摊薄界已停在本档。
+    ordered = sorted({b for b in tile_m_by_batch if b in
+                      {r.batch_size for r in runs}})
+    valid_tiles = {
+        b: t for b, t in tile_m_by_batch.items()
+        if 0 < t <= b and b in {r.batch_size for r in runs}}
+    tile_cap = max(valid_tiles.values(), default=0)
+    saturated: list[int] = []
+    for index, batch in enumerate(ordered):
+        tile_m = tile_m_by_batch.get(batch) or 0
+        if tile_m != tile_cap:
+            continue
+        next_tiles = [
+            tile_m_by_batch.get(later) or 0
+            for later in ordered[index + 1:]]
+        if tile_m < batch or (next_tiles and max(next_tiles) <= tile_m):
+            saturated.append(batch)
+
+    # 瓶颈标注：触墙组合直接列出（扫参循环捕获的失败档），B 墙位只收
+    # 编译期折算或全 G 档触墙的归纳——成功档不再被反推成命中档。
+    lines.append("## 瓶颈归因")
+    tile_m_max = max(tile_m_by_batch.values(), default=0)
+    if tile_m_max > 0:
+        lines.append(
+            f"- 权重摊薄上限：逐档产物 tile_m 最大 {tile_m_max}"
+            f"（内核 BLOCK_M 与 WRAM 预算共同决定），1/tile_m_max = "
+            f"{1.0 / tile_m_max:.4f}；B 超过 {tile_m_max} 后每多一份 "
+            f"ceil(B/{tile_m_max}) 重放，decode wbpt 不再下降")
+    if capacity_wall_hits:
+        combos = "、".join(f"(B={b}, G={g})" for b, g in capacity_wall_hits)
+        lines.append(f"- 容量墙（运行时捕获）：触墙组合 {combos}；"
+                     "KV 容量按组内槽数与并发组数计")
+    if capacity_wall_at is not None:
+        source = f"（{capacity_wall_source}）" if capacity_wall_source else ""
+        lines.append(f"- 容量墙：B≥{capacity_wall_at} 触发{source}；"
+                     "DP 估算只按 B 墙口径")
+    # 链路争用（R17-02）：全局链路等待与逐组链路争用进瓶颈归因——修复前
+    # 该等待被记成 sync 余项，瓶颈段对链路维度不可见。
+    link_runs = [r for r in runs
+                 if (r.link_wait_total_s or 0.0) > 0.0
+                 or any((g.get("link_wait_s") or 0.0) > 0.0
+                        for g in ((r.batch_metrics or {}).get("groups") or []))]
+    if link_runs:
+        total_link_wait = sum(r.link_wait_total_s or 0.0 for r in link_runs)
+        max_inter = max(
+            (float(g.get("inter_link_contention_s") or 0.0)
+             for r in link_runs
+             for g in ((r.batch_metrics or {}).get("groups") or [])),
+            default=0.0)
+        max_intra = max(
+            (float(g.get("intra_link_contention_s") or 0.0)
+             for r in link_runs
+             for g in ((r.batch_metrics or {}).get("groups") or [])),
+            default=0.0)
+        lines.append(
+            f"- 链路争用：全局链路等待合计 {total_link_wait:.1f}s"
+            f"（逐组台账 Σlink_wait_s 同口径）；组间链路争用最大 "
+            f"{max_inter:.1f}s、组内最大 {max_intra:.1f}s"
+            "（传输就绪→派发的排队等待，与 PU 争用分开归因）")
+    if saturated:
+        tiles = {b: tile_m_by_batch.get(b) for b in saturated}
+        lines.append(
+            f"- 权重字节机制饱和（内核上限证明）：B∈{saturated} 的 tile_m "
+            f"已达产物封顶 {tile_cap} 且不再随 B 增长（逐档 tile_m={tiles}），"
+            "继续加 B 只线性放大重放份数，不再摊薄")
+    # 观察窗内吞吐持平 ≠ 机制饱和：没有内核上限证明时如实区分措辞。
+    if runs and not saturated:
+        by_batch = {}
+        for run in runs:
+            by_batch.setdefault(run.batch_size, []).append(run)
+        flat: list[int] = []
+        ordered_thr = sorted(
+            (b, max(_sweep_thr(r) for r in rs)) for b, rs in by_batch.items())
+        for index, (batch, thr) in enumerate(ordered_thr):
+            later = ordered_thr[index + 1:]
+            if later and all(
+                    abs(later_thr / thr - 1.0) <= 0.01
+                    for _, later_thr in later):
+                flat.append(batch)
+        if flat:
+            lines.append(
+                f"- 观察窗内吞吐持平（观察口径）：B∈{flat} 更高档未扫或 "
+                "tile_m 仍在增长，没有内核上限证明，持平只是观察窗内现象、"
+                "不构成摊薄封顶结论")
+    if capacity_wall_at is None and not saturated:
+        lines.append("- 未见明确瓶颈（无容量墙输入、权重字节未机制饱和）")
+    lines.append("")
+
+    # 推荐：吞吐最优档与时延最优档（无外部 SLO，按 Pareto 口径给出）。
+    # 时延最优按「首组 TTFT（不含排队）」比较：closed trace 全部请求同刻
+    # 到达时，P95 含排队混入的是后续组的串行排队时间，跨 B 不可比。
+    # 全墙终态（runs 为空）是合法输入：没有成功档可比，只保留墙位行。
+    lines.append("## 推荐")
+    if not runs:
+        lines.append("- 无成功档：跳过吞吐/时延推荐")
+    elif caliber_findings:
+        # 口径门禁（R21-03）：旧执行语义产物的推荐身份无效——吞吐/时延
+        # 最优值产生于旧口径计价，重扫前不构成验收依据，只保留墙位事实。
+        lines.append("- 推荐未定（旧口径）：逐档产物未过口径门禁"
+                     "（见报告头旧口径警示），重扫前最优配置不作为验收依据；"
+                     "容量墙位置行不受影响")
+    else:
+        best = max(runs, key=_sweep_thr)
+
+        def _first_ttft(run: SweepRun) -> float | None:
+            if run.batch_metrics is None:
+                return None
+            groups = run.batch_metrics.get("groups") or []
+            if not groups or groups[0].get("ttft_s") is None:
+                return None
+            return float(groups[0]["ttft_s"])
+
+        with_first = [(r, _first_ttft(r)) for r in runs]
+        comparable = [(r, t) for r, t in with_first if t is not None]
+        if comparable:
+            fastest_latency, latency_value = min(
+                comparable, key=lambda item: item[1])
+            latency_note = f"首组 TTFT（不含排队）{latency_value:.3f}s"
+        else:
+            fastest_latency = min(
+                runs, key=lambda r: float(r.summary.get("p95_ttft_s", 0.0)))
+            latency_note = (f"P95 TTFT {float(fastest_latency.summary.get('p95_ttft_s', 0.0)):.3f}s"
+                            "（含排队，老口径产物无首组 TTFT）")
+        lines.append(f"- 吞吐最优档：B={best.batch_size}, G={best.groups}"
+                     f"（{_sweep_thr(best):.2f} 输出 tokens/s，"
+                     f"重叠={'开' if best.pipeline_overlap else '关'}，"
+                     f"复用={'开' if best.weight_reuse else '关'}，"
+                     f"副本={best.replicas}，"
+                     f"KV head 钉扎={'开' if best.kv_head_pin else '关'}，"
+                     f"核数={best.cores if best.cores else '—'}，"
+                     f"产物指纹={best.fingerprint or '未核验'}，"
+                     "配置与产物见报告头「产物根」的同名目录，可直接执行）")
+        lines.append(f"- 时延最优档：B={fastest_latency.batch_size}, G={fastest_latency.groups}"
+                     f"（{latency_note}，"
+                     f"重叠={'开' if fastest_latency.pipeline_overlap else '关'}，"
+                     f"复用={'开' if fastest_latency.weight_reuse else '关'}，"
+                     f"副本={fastest_latency.replicas}，"
+                     f"产物指纹={fastest_latency.fingerprint or '未核验'}）；"
+                     "甲方 SLO 未定，按吞吐-时延 Pareto 取点")
+    if capacity_wall_at is not None:
+        source = f"（{capacity_wall_source}）" if capacity_wall_source else ""
+        lines.append(f"- 容量墙位置：B={capacity_wall_at}{source}；"
+                     "超出扫参档位时为编译期容量折算的外推值")
+    # G 驱动的墙只约束并发推荐：B 还没到 B 墙就触墙的组合是并发组数压满
+    # 容量，不升格成 B 墙、不进 DP 折算。
+    g_walls = [
+        (b, g) for b, g in (capacity_wall_hits or [])
+        if capacity_wall_at is None or b < capacity_wall_at]
+    if g_walls:
+        combos = "、".join(f"B={b} 在 G={g}" for b, g in g_walls)
+        lines.append(f"- 并发组数受容量约束：{combos} 触墙；"
+                     "G 档上限以触墙组合为界，不折算 B 墙")
+
+    # DP 空间并行两态呈现：真实副本产物（--replicas 开启，逐档带 dp_replicas）
+    # 按实测归因；仅解析产物时维持估算口径并如实标注开关未开启。
+    dp_runs = [run for run in runs if run.replicas > 1]
+    lines.append("")
+    if dp_runs:
+        lines.append("## DP 空间并行（实测：真实副本放置 + 按副本路由）")
+        for run in sorted(dp_runs, key=lambda r: (r.batch_size, r.groups)):
+            total_time = float(run.summary.get("total_time_s", 0.0))
+            groups = (run.batch_metrics or {}).get("groups", [])
+            by_replica: dict[int, dict[str, float]] = {}
+            for group in groups:
+                slot = by_replica.setdefault(int(group.get("replica", 0)), {
+                    "tokens": 0.0, "weight": 0.0, "kv": 0.0})
+                slot["tokens"] += float(group.get("generated_tokens", 0.0))
+                slot["weight"] += float(group.get("weight_bytes", 0.0))
+                slot["kv"] += float(
+                    (group.get("zone_bytes") or {}).get("kv", 0.0))
+            per_replica = " / ".join(
+                f"{(stats['tokens'] / total_time if total_time else 0.0):.2f}"
+                for _, stats in sorted(by_replica.items()))
+            kv_note = " / ".join(
+                f"{stats['kv']:.3e}B" for _, stats in sorted(by_replica.items()))
+            # 静态副本量与动态搬运分开（R17-04）：静态 = sidecar 声明的每副
+            # 本纯权重/内核 tile（两份物理 DPU 各持一份权重）；动态 =
+            # group.weight_bytes 的逐相位累计搬运，两者相差数量级、不得混写。
+            static = (run.batch_metrics or {}).get("dp_replicas_static") or {}
+            static_note = "；".join(
+                f"静态{label} {float(value):.3e}B"
+                for label, value in (
+                    ("每副本纯权重复制", static.get("weight_bytes_per_replica")),
+                    ("每副本内核 tile", static.get("kernel_tile_bytes_per_replica")))
+                if value is not None)
+            if static_note:
+                static_note += f"（{run.replicas} 份物理 DPU 各持一份）"
+            else:
+                static_note = "静态副本字节：产物缺 dp_replicas_static"
+            dynamic = sum(stats["weight"] for stats in by_replica.values())
+            lines.append(
+                f"- B={run.batch_size}, G={run.groups}, 副本数 "
+                f"{run.replicas}：逐副本吞吐 {per_replica} tokens/s，"
+                f"{static_note}；动态权重搬运（全生命周期逐相位累计，"
+                f"非权重复制量）合计 {dynamic:.3e}B，"
+                f"KV 按副本划分（逐副本 KV 搬运 {kv_note}）")
+    else:
+        lines.append("## DP 空间并行（解析估算，未校准；--replicas 未开启）")
+        if not runs:
+            lines.append("- 无成功档，无吞吐锚点，DP 估算略")
+        elif capacity_wall_at is not None:
+            for g in (2, 4):
+                feasible = g * best.batch_size <= capacity_wall_at
+                estimate = f"{g * _sweep_thr(best):.2f} tokens/s" if feasible \
+                    else f"触容量墙（需 B≤{capacity_wall_at // g}）"
+                lines.append(f"- {g} 副本：权重复制 ×{g}，吞吐上限 {estimate}")
+        else:
+            lines.append("- 缺容量墙输入，DP 估算略")
+
+    # 抢占解析项：来自 batch_metrics 的 analytical 估算（带宽未配置时值为空）。
+    # 分子是一次换出的整组 KV（槽数 × 单槽峰值），不随并发组数放大。
+    lines.append("")
+    lines.append("## 抢占代价（解析估算，不进事件引擎）")
+    preempts = [r for r in runs
+                if r.batch_metrics and r.batch_metrics.get("preemption_estimate")]
+    if preempts:
+        # 按 (B, 副本) 去重：换出分子是一次换出的整组 KV，与 G 档和重叠态
+        # 都无关（解析估算不进事件引擎），去重键必须与行文案渲染的维度集
+        # 一致——键含重叠态而成对报告文案不含时，两态渲染出逐字相同的两行
+        # （round09 问题 4 的成对残留，round11 问题 1）。
+        seen_preempt: set[tuple[int, int]] = set()
+        for run in preempts:
+            key = (run.batch_size, run.replicas)
+            if key in seen_preempt:
+                continue
+            seen_preempt.add(key)
+            est = run.batch_metrics["preemption_estimate"]
+            # 一次抢占 = 换出 + 换入 + 切换常数，分项与总值分别给出
+            # （R17-05：换入按 HOST→PIM 带独立带宽，缺失项不并入总值）。
+            parts = []
+            for name, key in (("换出", "swap_out_s"), ("换入", "swap_in_s"),
+                              ("切换", "switch_cost_s")):
+                item = est.get(key)
+                parts.append(
+                    f"{name} {float(item):.3f}s" if item is not None
+                    else f"{name} 缺带宽")
+            estimate = est.get("estimate_s")
+            value = (f"总 {float(estimate):.3f}s（{' + '.join(parts)}）"
+                     if estimate is not None
+                     else f"{' + '.join(parts)}，总代价缺方向带宽未给出")
+            slots = est.get("swap_slots")
+            swap_note = (f"一次换出/换入各 {slots} 槽 KV "
+                         f"{float(est.get('kv_migration_bytes_per_swap', 0.0)):.3e}B"
+                         if slots else "口径：一次换出+换入整组 KV")
+            replica_note = (f"（副本 ×{run.replicas}）" if run.replicas > 1 else "")
+            lines.append(f"- B={run.batch_size}{replica_note}: {value}"
+                         f"（{swap_note}，mode={est.get('mode', 'analytical')}，"
+                         "calibrated=false）")
+    else:
+        lines.append("- 本轮产物未含抢占解析项")
+
+    # R8 流水重叠两态对比：--pipeline-overlap 的成对扫参产出同一 (B,G) 的
+    # 开/关两行（开=逐槽 micro-batch 流水策略，关=合批 prefill 策略），这里
+    # 并列吞吐与气泡占比；收益只表述为吞吐改善/步间重叠生效（表述纪律）。
+    lines.append("")
+    lines.append("## 流水重叠对比（开/关）")
+    pairs: dict[tuple[int, int], dict[bool, SweepRun]] = {}
+    for run in runs:
+        pairs.setdefault((run.batch_size, run.groups), {})[run.pipeline_overlap] = run
+    paired = {key: both for key, both in pairs.items() if len(both) == 2}
+    if paired:
+        lines.append("| B | G | 吞吐（关 → 开） | 吞吐提升 | 气泡占比（关 → 开） |")
+        lines.append("|---|---|---|---|---|")
+        for (batch, groups), both in sorted(paired.items()):
+            off_run, on_run = both[False], both[True]
+            off_bubble = off_run.summary.get("pipeline_bubble_ratio")
+            on_bubble = on_run.summary.get("pipeline_bubble_ratio")
+            bubble_cell = (
+                f"{100.0 * float(off_bubble):.1f}% → {100.0 * float(on_bubble):.1f}%"
+                if off_bubble is not None and on_bubble is not None else "—")
+            gain = _sweep_thr(on_run) / _sweep_thr(off_run) if _sweep_thr(off_run) else float("inf")
+            lines.append(
+                f"| {batch} | {groups} "
+                f"| {_sweep_thr(off_run):.2f} → {_sweep_thr(on_run):.2f} "
+                f"| {100.0 * (gain - 1.0):+.1f}% "
+                f"| {bubble_cell} |")
+    else:
+        lines.append("- 仅单态（未开启 --pipeline-overlap 成对扫参），无开/关对比")
+
+    # R21-04 权重复用固定 B 对照：--weight-reuse 的成对扫参产出同一
+    # (B,G) 的复用开（合批产物）/关（逐槽产物）两行，这里并列 decode 相位
+    # 权重字节/token——同一 B/trace/资源下差值即权重复用收益本身，与
+    # batch 维度的组大小收益严格分离。
+    lines.append("")
+    lines.append("## 权重复用对比（开/关，固定 B）")
+    reuse_pairs: dict[tuple[int, int], dict[bool, SweepRun]] = {}
+    for run in runs:
+        if run.pipeline_overlap:
+            continue  # 流水开档不是复用对照对象，两开关各自成对。
+        reuse_pairs.setdefault(
+            (run.batch_size, run.groups), {})[run.weight_reuse] = run
+    reuse_paired = {key: both for key, both in reuse_pairs.items()
+                    if len(both) == 2}
+    if reuse_paired:
+        lines.append("| B | G | weight_bytes/token（关 → 开） | decode wbpt（关 → 开） | 吞吐（关 → 开） |")
+        lines.append("|---|---|---|---|---|")
+        for (batch, groups), both in sorted(reuse_paired.items()):
+            off_run, on_run = both[False], both[True]
+
+            def _wbpt_cell(run: SweepRun) -> str:
+                value = _sweep_wbpt(run.batch_metrics or {})
+                return f"{value:.0f}" if value else "缺失"
+
+            def _decode_wbpt_cell(run: SweepRun) -> str:
+                value = _sweep_decode_wbpt(run.batch_metrics or {})
+                return f"{value:.0f}" if value else "—"
+
+            lines.append(
+                f"| {batch} | {groups} "
+                f"| {_wbpt_cell(off_run)} → {_wbpt_cell(on_run)} "
+                f"| {_decode_wbpt_cell(off_run)} → {_decode_wbpt_cell(on_run)} "
+                f"| {_sweep_thr(off_run):.2f} → {_sweep_thr(on_run):.2f} |")
+    else:
+        lines.append("- 仅单态（未开启 --weight-reuse 成对对照），无开/关对比")
+    return "\n".join(lines)
 
 
 def _run(cmd: list[str], *, cwd: Path, log_path: Path, env: Optional[dict] = None) -> None:
@@ -355,6 +1089,24 @@ def _placed_ir_of(sidecar_path: Path | str) -> Path | None:
         name.replace("_placement.json", "_placed.ir"))
 
 
+def sim_config_for_cores(physical_dpus: int, base_config: Path) -> Path:
+    """按物理核数选 CEVA 场景配置；没有对应配置时直接抛。
+
+    单副本（64 核）用画像同档 conf；DP 副本 ×2（128 核，R8 多 batch 并行）
+    取同目录同档位的 128 核兄弟 conf（ceva_64core_4e → ceva_128core_4e）。
+    """
+    if physical_dpus == 64:
+        return base_config
+    config = base_config.with_name(
+        base_config.name.replace("64core", "128core"))
+    if physical_dpus != 128 or config.name == base_config.name:
+        raise StepFailed(
+            f"物理 DPU 数 {physical_dpus} 没有对应的 CEVA 场景配置"
+            f"（画像同档 conf {base_config.name}）；DP 副本形态当前只覆盖"
+            " 64/128 核。")
+    return config
+
+
 def step_zero_pu_mapping(
     genesim: Path, ir_path: Path, num_stages: int, num_dpus: int, log_dir: Path,
     artifact: str, out_dir: Path | None = None,
@@ -363,6 +1115,8 @@ def step_zero_pu_mapping(
 
     这一段方向与其余三段相反：不是"编译器算完告诉 GeneSim"，而是"GeneSim 定下
     PU 映射、约束编译器"。产物是 PartitionPlan，由编译器侧转成 ShardStrategy。
+    `num_dpus` 是每副本 DPU 数；DP 副本 >1 时方案的 dpu_to_cluster 覆盖全部
+    物理 DPU（num_dpus × replicas）。
     """
     print("\n[0] GeneSim 固定 PU 映射 → PartitionPlan")
     tp_width = num_dpus // num_stages
@@ -372,16 +1126,17 @@ def step_zero_pu_mapping(
     _run(
         ["python", "scripts/export_fixed_pu_mapping.py",
          "--num-stages", str(num_stages), "--num-dpus", str(num_dpus),
-         "--ir", str(ir_path), "--out", str(plan_path)],
+         "--config", str(sim_config),
+         "--ir", str(ir_path), "--out", str(plan_path), *mapping_args],
         cwd=genesim, log_path=log_dir / "0_pu_mapping.log",
     )
 
     plan = json.loads(plan_path.read_text())
     mapping = plan.get("dpu_to_cluster")
-    if not mapping or len(mapping) != num_dpus:
+    if not mapping or len(mapping) != physical:
         raise StepFailed(
-            f"方案里的 dpu_to_cluster 应有 {num_dpus} 项，实际 "
-            f"{len(mapping) if mapping else 0} 项"
+            f"方案里的 dpu_to_cluster 应有 {physical} 项（{num_dpus} DPU × "
+            f"{replicas} 副本），实际 {len(mapping) if mapping else 0} 项"
         )
     if plan.get("num_stages") != num_stages or plan.get("num_dpus") != num_dpus:
         raise StepFailed(
@@ -393,6 +1148,9 @@ def step_zero_pu_mapping(
         shared = len(set(members)) == 1
         print(f"    stage{stage}: {members} "
               f"({'同 Cluster 快链路' if shared else '跨 Cluster'})")
+    if replicas > 1:
+        print(f"    DP 副本 ×{replicas}：副本 g 的物理 DPU = "
+              f"[{num_dpus}*g, {num_dpus}*(g+1))")
     print(f"    方案: {plan_path.name}（source={plan.get('source', '未标注')}）")
     return plan_path
 
@@ -1724,6 +2482,11 @@ def step_bcd_export(
           f"本地形状 {len(pimir_files)} 种 pim mlir")
     print(f"    算子编译器选出的分块: {tiles}（GeneSim 默认常量是 32）")
 
+    # 编译期容量表回显到主流程日志（产物本体在 sidecar 的 capacity 键里）。
+    capacity = sidecar.get("capacity") or {}
+    if capacity.get("table"):
+        print(f"\n{capacity['table']}")
+
     # 走方案路径时，Cluster 映射必须随 sidecar 回传，否则 GeneSim 会退回取模换算。
     if plan_path is not None:
         carried = sidecar.get("dpu_to_cluster")
@@ -2169,6 +2932,71 @@ def _genesim_sim_command(genesim: Path, config_path: Path) -> list[str]:
     print(f"    （缺 {missing}，改用当前 python 直接跑 src/main.py；"
           "结果与 run.sh 一致，见 _genesim_sim_command 的说明）")
     return [sys.executable, "src/main.py", "--config", str(config_path)]
+
+
+def _sha256_file(path: Path) -> str:
+    """文件的 sha256（冻结落位的复验口径，与 genesim 侧一致）。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def relocate_manifest_to_tier(results_dir: Path) -> None:
+    """把冻结清单的路径重定位到本档目录并复验哈希（R21-06）。
+
+    genesim 在自己的 `results/` 下冻结输入，copytree 到逐档目录后 manifest
+    仍指向共享路径、`pim_mlir` 只记 `.opcompiler_cache` 原路径——搬移结果
+    目录或清理共享 `results/` 后不可独立复现。重定位：inputs 改指本档
+    `inputs/` 副本（copytree 已带）；pim_mlir 逐份冻结成本档 `pim_mlir/`
+    内容寻址副本；全部复验哈希，缺档或失配直接失败。
+    """
+    manifest_path = results_dir / "run_manifest.json"
+    if not manifest_path.is_file():
+        return  # 无清单的产物（桩仿真）无从重定位。
+    manifest = json.loads(manifest_path.read_text())
+    for label, entry in sorted((manifest.get("inputs") or {}).items()):
+        frozen = results_dir / "inputs" / Path(str(entry["path"])).name
+        if not frozen.is_file():
+            raise StepFailed(
+                f"冻结落位失败：inputs.{label} 的本档副本缺失"
+                f"（{frozen}），copytree 与冻结清单不同步")
+        if _sha256_file(frozen) != entry.get("sha256"):
+            raise StepFailed(
+                f"冻结落位失败：inputs.{label} 的本档副本哈希与清单失配"
+                f"（{frozen}）")
+        entry["path"] = str(frozen)
+    config_entry = manifest.get("config_file")
+    if isinstance(config_entry, dict) and config_entry.get("path"):
+        frozen = results_dir / "inputs" / Path(
+            str(config_entry["path"])).name
+        if not frozen.is_file() or _sha256_file(frozen) != config_entry.get(
+                "sha256"):
+            raise StepFailed(
+                f"冻结落位失败：config_file 的本档副本缺失或哈希失配"
+                f"（{frozen}）")
+        config_entry["path"] = str(frozen)
+    mlir_entries = manifest.get("pim_mlir") or []
+    if mlir_entries:
+        mlir_dir = results_dir / "pim_mlir"
+        mlir_dir.mkdir(parents=True, exist_ok=True)
+        for entry in mlir_entries:
+            source = Path(str(entry["path"]))
+            digest = str(entry.get("sha256"))
+            if not source.is_file():
+                raise StepFailed(
+                    f"冻结落位失败：pim_mlir 的 {source} 已不在盘上，"
+                    "无法冻结进本档")
+            frozen = mlir_dir / f"{source.stem}-{digest[:16]}{source.suffix}"
+            if not frozen.is_file():
+                shutil.copy2(source, frozen)
+            if _sha256_file(frozen) != digest:
+                raise StepFailed(
+                    f"冻结落位失败：pim_mlir 副本哈希与清单失配（{frozen}）")
+            entry["path"] = str(frozen)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False,
+                                        indent=2))
 
 
 def step_e_simulate(
@@ -2844,8 +3672,41 @@ def run_ceva(args: argparse.Namespace, log_dir: Path) -> Path:
     边界被防线指名拒绝（M0-①），不会静默落成另一种语义。
     """
     workspace = ceva_workspace()
+    if getattr(args, "skip_simulation", False):
+        # 该开关只在 genesim 分支生效；CEVA 分支曾静默忽略，容易让人误以为没有仿真。
+        raise StepFailed("CEVA 后端不支持 --skip-simulation；要只到蓝图请用 --dry-run")
     bundle = workspace / "bundles" / args.run_name
     verdict_path = workspace / "runs" / args.run_name / "results" / "verdict.txt"
+    num_ceva = getattr(args, "num_ceva", 1)
+    strategy = getattr(args, "strategy", "single")
+    dry_run = getattr(args, "dry_run", False)
+    if num_ceva >= 2:
+        print(f"\n[级联 1/3] 图编译器按策略导出 {strategy} bundle（{num_ceva} 核）")
+        _run([sys.executable, "scripts/export_gml.py",
+              "--ceva-reference", str(ceva_reference_dir()), "--use-opcompiler",
+              "--out-dir", str(bundle), "--num-ceva", str(num_ceva),
+              "--strategy", strategy],
+             cwd=_REPO_ROOT, log_path=log_dir / "ceva_cascade_export.log")
+        print("\n[级联 2/3] 清单校验")
+        manifest = bundle / "core0" / "bundle.json" if strategy == "tp2" \
+            else bundle / "bundle.json"
+        _run([sys.executable, "scripts/verify_gml_artifact.py", str(manifest.parent),
+              "--ceva-manifest", str(manifest)],
+             cwd=_REPO_ROOT, log_path=log_dir / "ceva_cascade_manifest.log")
+        print(f"\n[级联 3/3] {num_ceva} CEVA、策略 {strategy}：run_cascade.sh 编排全流程")
+        cmd = ["bash", "run_cascade.sh", "-n", args.run_name,
+               "--cores", str(num_ceva), "--strategy", strategy,
+               "--steps", str(args.decode_steps),
+               "--token-check", args.token_check]
+        if dry_run:
+            cmd.append("--dry-run")
+        if getattr(args, "fresh", False):
+            cmd.append("--fresh")
+        _run(cmd, cwd=workspace, log_path=log_dir / "ceva_cascade.log")
+        if not dry_run:                      # 干跑到蓝图为止，没有判定报告
+            for line in ceva_verdict(verdict_path):
+                print(f"    {line.strip()}")
+        return verdict_path
     print("\n[1] 图编译器导出 65 张 CEVA 子图（厂商反量化权重作 checkpoint，bin 全部我方生成）")
     export_cmd = [sys.executable, "scripts/export_gml.py",
                   "--ceva-reference", str(ceva_reference_dir()),
@@ -2864,6 +3725,449 @@ def run_ceva(args: argparse.Namespace, log_dir: Path) -> Path:
     return verdict_path
 
 
+def sweep_capacity_note(capacity: dict | None, batch_size: int) -> str:
+    """从编译期容量折算出该档占用摘要：最紧 DPU 的可用预算占比。
+
+    图按最大档编译一次（capacity.slots 记编译档）：非编译档是
+    `fixed + var × B/slots` 的线性折算，不是该档真实的 plan_dpu 结果，
+    显式标「折算」防止被读成逐档实测。
+    """
+    if not capacity:
+        return "—"
+    budget = float(capacity["budget_bytes"])
+    compiled_slots = int(capacity.get("slots") or 1)
+    folded = compiled_slots != batch_size
+    note, worst = "—", -1.0
+    for dpu_id, stats in capacity.get("dpus", {}).items():
+        scaled = (stats["fixed_bytes"]
+                  + stats["var_bytes_at_slots"] * batch_size / stats["slots"])
+        ratio = scaled / budget
+        if ratio > worst:
+            note, worst = f"dpu{dpu_id} {ratio:.0%}", ratio
+    tag = "编译期折算" if folded else "编译期"
+    return f"{note}（{tag}）"
+
+
+def synthesize_closed_trace(
+    genesim: Path, log_dir: Path, batches: tuple[int, ...],
+    max_requests: int | None,
+    groups_list: tuple[int, ...] = (1,),
+    *, source_trace: Path | None = None,
+) -> tuple[str | None, int | None, int]:
+    """合成扫参共用的 closed trace，返回 (trace 路径, 容量口径 max_seq, 请求数)。
+
+    放在导出之前跑：容量表的序列长度必须与 trace 同源（round05 问题 5），
+    导出子进程要拿同一个 max_seq 建 KV 布局。全部档 B=1 时不合成 trace；
+    但 B=1 且扫多组（R21-05）时容量口径仍从仿真实际消费的原始 trace 首请求
+    推导（seq_len+output_length），不让导出侧回落 MAX_SEQ=64——经典
+    B=1、G=1 单档路径不进扫参分支，维持不推导。
+    """
+    from math import lcm
+
+    span = lcm(*batches)
+    num_requests = (max(span, (max_requests // span) * span)
+                    if max_requests else 4 * span)
+    trace_file = (Path(source_trace) if source_trace is not None
+                  else genesim / "traces" / "llama2_7b.trace")
+    if max(batches) <= 1:
+        if max(groups_list) <= 1:
+            return None, None, num_requests
+        from tune._genesim import trace_api
+
+        trace_cls, _ = trace_api()
+        source = trace_cls.load_binary(trace_file)
+        derived = closed_trace_max_seq(source.to_dict())
+        print(f"\n[E] B=1 多组扫参：容量口径 max_seq={derived}"
+              "（原始 trace 首请求 seq_len+output_length，不合成 closed trace）")
+        return None, derived, num_requests
+    from tune._genesim import trace_api
+
+    trace_cls, _ = trace_api()
+    source = trace_cls.load_binary(trace_file)
+    source_dict = source.to_dict()
+    closed = write_closed_batch_trace(
+        source_dict, num_requests=num_requests,
+        out_path=log_dir / "llama2_7b_closed.trace.json")
+    print(f"\n[E] closed batch trace：首请求复制 {num_requests} 份（{closed.name}）")
+    return str(closed), closed_trace_max_seq(source_dict), num_requests
+
+
+def sweep_scope_dimensions(batches: tuple[int, ...],
+                           groups_list: tuple[int, ...], *, overlap: bool,
+                           replicas: int, requests: int,
+                           kv_head_pin: bool = False,
+                           max_seq: int | None = None,
+                           weight_reuse_off: bool = False) -> dict:
+    """一次扫参的口径身份（单一真源）：全部影响 sidecar/放置/容量口径的输入。
+
+    coverage 行与专项报告自动名都从这份维度集生成（round10 问题 3）：新的
+    放置类开关上线时只改这里，报告身份自动认识它。max_seq 只在显式覆盖时
+    进身份（缺省从 trace 推导，口径由 sidecar capacity.max_seq 承载）；
+    weight_reuse 只在关闭（逐槽产物对照，R21-04）时进身份——缺省开与
+    现行 sweep 的 coverage 行逐字节一致。
+    """
+    dims: dict = {
+        "batches": tuple(batches),
+        "groups": tuple(groups_list),
+        "overlap": bool(overlap),
+        "replicas": int(replicas),
+        "kv_head_pin": bool(kv_head_pin),
+        "requests": int(requests),
+    }
+    if max_seq is not None:
+        dims["max_seq"] = int(max_seq)
+    if weight_reuse_off:
+        dims["weight_reuse"] = False
+    return dims
+
+
+def coverage_line(dims: dict) -> str:
+    """口径维度集的机器可读行（报告头「扫参范围」，索引与核验据此消费）。"""
+    parts = [
+        f"batches={','.join(str(b) for b in dims['batches'])}",
+        f"groups={','.join(str(g) for g in dims['groups'])}",
+        f"overlap={'on' if dims['overlap'] else 'off'}",
+        f"replicas={dims['replicas']}",
+        f"kv_head_pin={'on' if dims['kv_head_pin'] else 'off'}",
+        f"requests={dims['requests']}",
+    ]
+    if "max_seq" in dims:
+        parts.append(f"max_seq={dims['max_seq']}")
+    if dims.get("weight_reuse") is False:
+        parts.append("weight_reuse=off")
+    return " ".join(parts)
+
+
+def sweep_scope_name(dims: dict) -> str:
+    """专项报告自动名：与口径行同一维度集——档位拼名，非缺省开关带后缀。"""
+    name = (f"b{'-'.join(str(b) for b in dims['batches'])}"
+            f"g{'-'.join(str(g) for g in dims['groups'])}")
+    if dims["overlap"]:
+        name += "ov"
+    if dims["replicas"] > 1:
+        name += f"dp{dims['replicas']}"
+    if dims["kv_head_pin"]:
+        name += "khp"
+    if "max_seq" in dims:
+        name += f"ms{dims['max_seq']}"
+    if dims.get("weight_reuse") is False:
+        name += "wr"
+    return name
+
+
+def _report_metadata(text: str) -> tuple[str, str]:
+    """读报告头嵌的（扫参范围，产物根）；缺行返回空串。"""
+    def label_value(label: str) -> str:
+        return next((line.split("：", 1)[1].strip() for line in text.splitlines()
+                     if line.startswith(f"> {label}：")), "")
+    return label_value("扫参范围"), label_value("产物根")
+
+
+def _covers_full_grid(coverage: str) -> bool:
+    """扫参范围是否覆盖 --sweep 默认档（B 1..32 × G 1,2,4）。"""
+    def tiers(key: str) -> set[int]:
+        found = re.search(rf"\b{key}=([\d,]*)", coverage)
+        return ({int(x) for x in found.group(1).split(",") if x}
+                if found else set())
+    return (tiers("batches") >= set(DEFAULT_SWEEP_BATCHES)
+            and tiers("groups") >= set(DEFAULT_SWEEP_GROUPS))
+
+
+def _write_report_index(out_dir: Path) -> Path:
+    """report.md 固定为全量扫参语义：指向全量报告或列出各专项指针。
+
+    专项聚合只写专项文件名，canonical 名不再被末次专项覆盖成「专项对」
+    （round09 问题 4）；无全量产物时如实写明未产出。口径世代从各报告头部
+    自带的「旧口径警示」行读取（round16 问题 2）：手工加在索引头部的警示
+    会随重建静默丢弃，改由生成器逐行标注，重建后 R2/R3 重出即自然退役。
+    """
+    entries = []
+    for path in sorted(out_dir.glob("report-*.md")):
+        text = path.read_text()
+        coverage, root = _report_metadata(text)
+        entries.append((path.name, coverage, root, "旧口径警示" in text))
+    lines = ["# batch 扫参报告索引", ""]
+    full = [name for name, coverage, _, _ in entries if _covers_full_grid(coverage)]
+    if full:
+        labeled = [f"{n}（旧口径/推荐未定，待重扫）" if any(
+            e[0] == n and e[3] for e in entries) else n for n in full]
+        lines.append(f"全量扫参（--sweep 默认档 B {','.join(str(b) for b in DEFAULT_SWEEP_BATCHES)}"
+                     f" × G {','.join(str(g) for g in DEFAULT_SWEEP_GROUPS)}）报告："
+                     f"{'、'.join(labeled)}")
+    else:
+        lines.append("全量扫参（--sweep 默认档）报告：未产出；以下为专项报告及其覆盖范围。")
+    if any(stale for _, _, _, stale in entries):
+        lines += ["", "> ⚠ 口径混合：标「旧口径」的报告数字产生于旧执行语义"
+                  "（集合通信旧口径/逐槽 prefill/无链路归因，重扫前推荐视为"
+                  "未定），重跑登记见实施文档第八节 R9/R10。"]
+    lines += ["", "| 报告 | 扫参范围 | 产物根 | 口径 |", "|---|---|---|---|"]
+    for name, coverage, root, stale in entries:
+        caliber = ("旧口径/推荐未定（待重扫 R9/R10）" if stale
+                   else "新口径")
+        lines.append(f"| {name} | {coverage or '—'} | {root or '—'} | {caliber} |")
+    index = out_dir / "report.md"
+    index.write_text("\n".join(lines) + "\n")
+    return index
+
+
+def mark_stale_report_rows(out_dir: Path) -> None:
+    """核对各专项报告逐档行的产物指纹与盘上目录，不一致的行标注过期。
+
+    产物目录被后续运行覆盖后旧报告既不失效也不标注，是报告引用已消亡
+    世代的根因（round09 问题 2）；每轮扫参落盘后让盘上全部报告自检一遍。
+    """
+    for report_path in sorted(out_dir.glob("report-*.md")):
+        lines = report_path.read_text().splitlines()
+        _, root_text = _report_metadata("\n".join(lines))
+        if not root_text:
+            continue
+        root_path = Path(root_text)
+        sweep_root = root_path if root_path.is_absolute() else _REPO_ROOT / root_path
+        changed = False
+        in_table = False
+        for i, line in enumerate(lines):
+            if line.startswith("## "):
+                in_table = line.startswith("## 逐档结果")
+                continue
+            if not in_table or not line.startswith("|"):
+                continue
+            if "本行过期" in line or "未核验" in line:
+                continue
+            cells = line.split("|")
+            if len(cells) < 6:
+                continue
+            batch, groups, overlap, reuse = (
+                cells[1].strip(), cells[2].strip(), cells[3].strip(),
+                cells[4].strip() if len(cells) > 4 else "开")
+            # 只认数据行（B/G 为数字），表头与分隔线天然跳过。
+            if not (batch.isdigit() and groups.isdigit()):
+                continue
+            fingerprint = cells[-2].strip()
+            if not re.fullmatch(r"[0-9a-f]{8}", fingerprint):
+                lines[i] = line[:-1] + " ⚠ 无产物指纹，未核验 |"
+                changed = True
+                continue
+            # 复用列是后加的：旧报告（无该列）按重叠列后即时间列识别，
+            # reuse 缺省「开」不影响 stem——wr 后缀只属于显式关档。
+            suffix = ("ov" if overlap == "开" else "") + (
+                "wr" if reuse == "关" else "")
+            stem = f"b{batch}g{groups}{suffix}"
+            # 候选目录按 stem 前缀匹配（dp/khp/ms 口径后缀都在其后），
+            # 指纹相等最终判别——报告身份与产物目录后缀同维度集。
+            candidates = [d for d in sweep_root.glob(stem + "*") if d.is_dir()]
+            if not any(_artifact_fingerprint(d) == fingerprint
+                       for d in candidates):
+                lines[i] = line[:-1] + "（产物已被覆盖，本行过期） |"
+                changed = True
+        if changed:
+            report_path.write_text("\n".join(lines) + "\n")
+
+
+def run_batch_sweep(
+    genesim: Path, log_dir: Path, placement: Path,
+    batches: tuple[int, ...], groups_list: tuple[int, ...],
+    args: argparse.Namespace,
+    *, trace_path: str | None, num_requests: int, max_seq: int | None,
+    sim_config: Path,
+    report_name: str | None = None,
+    ir_path: Path | None = None,
+    sim_results: Path | None = None,
+    trace_dir: Path | None = None,
+) -> Path:
+    """按 (B, G) 笛卡尔积逐档仿真，聚合报告写 test-results/batch-sweep/。
+
+    closed trace 与容量口径 max_seq 在导出前已由 `synthesize_closed_trace`
+    备好（同一份 trace 喂导出与仿真，容量墙与序列长度同源）；组数 G 映射
+    `max_inflight_requests` 的组数口径。触容量墙的档记墙位后继续其余档，
+    其余失败直接抛。容量墙位由运行时捕获与编译期容量折算互为印证。
+    专项聚合写 `report-<name>.md`（`--report-name` 或按档位自动命名），
+    `report.md` 固定为索引；落盘后自检盘上报告的产物指纹。返回专项报告路径。
+    `sim_config` 是 `resolve_scenario` 给出的绝对场景 conf，各档配置从它派生。
+    """
+    base_config = sim_config
+    if not base_config.is_file():
+        raise StepFailed(f"没有 CEVA 场景配置 {sim_config}")
+    # DP 副本开关写进每档仿真配置：genesim 按副本放置把不同组路由到不同
+    # DPU 组（sidecar 的 dp_replicas 载荷与它互检）。
+    dp_replicas_arg = (args.replicas if args.replicas > 1 else None)
+
+    # 编译期容量表：sidecar 产物带逐 DPU 折算与墙位（问题 2 的接线落点）。
+    placement_data = (json.loads(Path(placement).read_text())
+                      if Path(placement).is_file() else {})
+    capacity = placement_data.get("capacity") or None
+    # 容量口径核对：sidecar 记录的 max_seq 必须与本轮 trace 推导值一致，
+    # 不一致说明容量表对着另一条序列长度折算，墙位不可信，直接抛。
+    if capacity is not None and max_seq is not None:
+        recorded = capacity.get("max_seq")
+        if recorded is None:
+            raise StepFailed(
+                "sidecar capacity 载荷没有记录 max_seq，容量墙位无法与"
+                "仿真 trace 的序列长度核对；请用当前导出脚本重新导出。")
+        if int(recorded) != int(max_seq):
+            raise StepFailed(
+                f"容量表 max_seq={recorded} 与仿真 trace 推导值 {max_seq} "
+                "不一致：KV 布局与 trace 不是同一序列长度口径，墙位不可信。"
+                "重跑本轮扫参让导出与 trace 同源。")
+
+    runs: list[SweepRun] = []
+    capacity_walls: list[tuple[int, int]] = []
+    # --pipeline-overlap 成对扫参：同一 (B,G) 档关/开各跑一次（标签带 ov 后缀），
+    # 报告的「流水重叠对比」段消费两态产物（R8 曲线对比交付面）。
+    overlap_states = ((False, ""), (True, "ov")) if args.pipeline_overlap \
+        else ((False, ""),)
+    # --weight-reuse 成对对照（R21-04）：同一 B/trace/资源下复用开（缺省，
+    # 合批产物）与关（逐槽产物）各跑一次（标签带 wr 后缀），报告的
+    # 「权重复用对比」段消费两态产物。
+    reuse_states = ((True, ""), (False, "wr")) if getattr(
+        args, "weight_reuse", False) else ((True, ""),)
+    # 放置/容量口径后缀（dp/khp/ms）与报告身份同一维度集：同 (B,G) 档不同
+    # 口径的产物目录互不覆盖（round09 问题 2 的 dp 同类路径，round10 问题 3）。
+    tier_suffix = (f"dp{dp_replicas_arg}" if dp_replicas_arg is not None else "")
+    if getattr(args, "kv_head_pin", False):
+        tier_suffix += "khp"
+    if getattr(args, "max_seq", None) is not None:
+        tier_suffix += f"ms{args.max_seq}"
+    for batch_size in batches:
+        for groups in groups_list:
+            for overlap_on, suffix in overlap_states:
+                for reuse_on, reuse_suffix in reuse_states:
+                    label = (f"b{batch_size}g{groups}{suffix}"
+                             f"{reuse_suffix}{tier_suffix}")
+                    config = ceva_sim_config(
+                        base_config, log_dir / "ceva-config", placement,
+                        batch_size=batch_size, groups=groups,
+                        num_requests=num_requests, trace_path=trace_path,
+                        pipeline_overlap=(True if overlap_on else None),
+                        dp_replicas=dp_replicas_arg,
+                        weight_reuse=(False if not reuse_on else None),
+                        ir_path=ir_path, results_dir=sim_results,
+                        pim_traces_dir=trace_dir)
+                    try:
+                        results_dir = log_dir / "sweep" / label
+                        summary = step_e_simulate(
+                            genesim, config, log_dir, label=label,
+                            results_dir=results_dir,
+                            sim_results=sim_results, trace_dir=trace_dir)
+                    except StepFailed as exc:
+                        # 按 genesim 容量溢出的稳定标记判类，不做消息语言嗅探：
+                        # 真实报错是英文，中文「容量」字样反而来自产物契约失败。
+                        if "PIM_CAPACITY_EXCEEDED" in str(exc):
+                            print(f"    B={batch_size}, G={groups} 触容量墙：{exc}")
+                            capacity_walls.append((batch_size, groups))
+                            continue
+                        raise
+                    metrics_path = results_dir / "batch_metrics.json"
+                    metrics = (json.loads(metrics_path.read_text())
+                               if metrics_path.is_file() else None)
+                    # 副本身份以产物为准（genesim 只在路由开启时写 dp_replicas），
+                    # 产物缺键（如桩仿真）时回落本轮 --replicas。
+                    tier_replicas = (
+                        int(metrics["dp_replicas"])
+                        if metrics and metrics.get("dp_replicas")
+                        else int(getattr(args, "replicas", 1)))
+                    comm_path = results_dir / "communication_metrics.json"
+                    link_wait_total = None
+                    if comm_path.is_file():
+                        link_wait_total = float(json.loads(
+                            comm_path.read_text()).get(
+                                "total_queue_wait_time_s", 0.0) or 0.0)
+                    # 口径门禁输入（R21-03）：首请求的 forward 步数与输出长度
+                    # ——合批语义下 forward_steps == output_length，逐槽旧口径
+                    # 会多出 B-1 步，门禁据此降级标注。
+                    forward_steps = output_length = 0
+                    requests_path = results_dir / "request_metrics.json"
+                    if requests_path.is_file():
+                        first = json.loads(requests_path.read_text())[0]
+                        forward_steps = int(first.get("forward_steps", 0))
+                        output_length = int(first.get("output_length", 0))
+                    runs.append(SweepRun(
+                        batch_size, groups, summary, metrics,
+                        sweep_capacity_note(capacity, batch_size),
+                        pipeline_overlap=overlap_on,
+                        replicas=tier_replicas,
+                        fingerprint=_artifact_fingerprint(results_dir),
+                        link_wait_total_s=link_wait_total,
+                        kv_head_pin=bool(getattr(args, "kv_head_pin", False)),
+                        cores=args.num_dpus * tier_replicas,
+                        weight_reuse=reuse_on,
+                        forward_steps=forward_steps,
+                        output_length=output_length))
+
+    # 运行时 B 墙归纳：只有该 B 的全部 G 档都触墙（组并发不再区分）才升格
+    # 为 B 墙；部分 G 触墙是并发组数压满容量，保留 (B,G) 组合不进 B 墙。
+    # 编译期折算只看 B，两者取小、以运行时实测优先标注。
+    b_only_walls = sorted({
+        batch for batch, _ in capacity_walls
+        if all((batch, g) in capacity_walls for g in groups_list)
+    })
+    wall_at, wall_source = None, ""
+    if b_only_walls:
+        wall_at, wall_source = min(b_only_walls), "运行时捕获"
+    compile_wall = capacity.get("wall_batch") if capacity else None
+    if compile_wall is not None and (wall_at is None or compile_wall < wall_at):
+        wall_at, wall_source = compile_wall, "编译期容量表判定"
+
+    # 报告头嵌机器可读的扫参范围与产物根：索引据此归档、过期核验据此定位
+    # 产物目录（round09 问题 2/4）。口径维度集是单一真源（round10 问题 3），
+    # coverage 行与自动命名都从它生成。
+    dims = sweep_scope_dimensions(
+        batches, groups_list, overlap=args.pipeline_overlap,
+        replicas=int(getattr(args, "replicas", 1)), requests=num_requests,
+        kv_head_pin=bool(getattr(args, "kv_head_pin", False)),
+        max_seq=getattr(args, "max_seq", None),
+        weight_reuse_off=bool(getattr(args, "weight_reuse", False)))
+    coverage = coverage_line(dims)
+    sweep_root_dir = log_dir / "sweep"
+    root_ref = (str(sweep_root_dir.relative_to(_REPO_ROOT))
+                if sweep_root_dir.is_relative_to(_REPO_ROOT)
+                else str(sweep_root_dir))
+    report = aggregate_batch_report(
+        runs, tile_m_by_batch=decode_tile_m_by_batch(placement),
+        capacity_wall_at=wall_at, capacity_wall_source=wall_source,
+        capacity_wall_hits=sorted(set(capacity_walls)),
+        coverage=coverage, sweep_root=root_ref)
+    out_dir = _REPO_ROOT / "test-results" / "batch-sweep"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = report_name or sweep_scope_name(dims)
+    scope_path = out_dir / f"report-{name}.md"
+    scope_path.write_text(report + "\n")
+    _write_report_index(out_dir)
+    mark_stale_report_rows(out_dir)
+    print(f"\n扫参报告: {scope_path}")
+    print(f"报告索引: {out_dir / 'report.md'}")
+    return scope_path
+
+
+DEFAULT_SWEEP_BATCHES = (1, 2, 4, 8, 16, 32)
+DEFAULT_SWEEP_GROUPS = (1, 2, 4)
+
+
+def expand_sweep_defaults(batches: tuple[int, ...],
+                          groups_list: tuple[int, ...]) -> tuple[
+        tuple[int, ...], tuple[int, ...]]:
+    """--sweep 的默认档位：B 档延伸到 tile_m 上限（内核 BLOCK_M=16）与
+    容量墙以上（1,2,4,8,16,32），G 档 1,2,4——饱和点与墙位都落在扫过的
+    档位内（round05 问题 6）。与显式 --batch/--groups 取并集。"""
+    return (tuple(sorted(set(batches) | set(DEFAULT_SWEEP_BATCHES))),
+            tuple(sorted(set(groups_list) | set(DEFAULT_SWEEP_GROUPS))))
+
+
+def resolve_sim_batches(sim_batches_text: str | None,
+                        batches: tuple[int, ...]) -> tuple[int, ...]:
+    """--sim-batches 子集解析：缺省全集；给出时必须 ⊆ --batch 档。
+
+    全档命令按 G 拆分仍超长时（B=1 单档在 128 请求下达小时级），用子集把
+    命令拆短；导出仍按全 --batch 档，sidecar 世代不变，只有仿真范围收窄。
+    """
+    if sim_batches_text is None:
+        return batches
+    sim_batches = parse_batch_list(sim_batches_text)
+    unknown = sorted(set(sim_batches) - set(batches))
+    if unknown:
+        raise ValueError(f"--sim-batches {unknown} 不在 --batch 档内")
+    return sim_batches
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2876,6 +4180,14 @@ def parse_args() -> argparse.Namespace:
                         help="CEVA：strict 要求 token 与厂商基线一致；warn 不一致只告警（默认）")
     parser.add_argument("--decode-steps", type=int, default=10,
                         help="CEVA 后端的 decode 步数，至少 1（厂商基线为 10）")
+    parser.add_argument("--num-ceva", type=int, default=1,
+                        help="CEVA 级联核数，默认 1（单核路径不变）")
+    parser.add_argument("--strategy", choices=("single", "pp2", "tp2"),
+                        default="single", help="CEVA 级联切分策略")
+    parser.add_argument("--fresh", action="store_true",
+                        help="级联仿真忽略断点状态重跑（保留已编译 GML）")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="CEVA 级联干跑：到蓝图与布局为止，不启动仿真")
     parser.add_argument("--num-stages", type=int, default=4,
                         help="流水段数：1=纯张量并行，num_dpus=纯流水")
     parser.add_argument("--num-dpus", type=int, default=8)
@@ -2907,6 +4219,30 @@ def parse_args() -> argparse.Namespace:
             "用于对照：验证走方案与直接给段数产出的 sidecar 语义相同。"
         ),
     )
+    parser.add_argument(
+        "--jobs", type=int, default=32,
+        help=(
+            "算子编译子任务的并行线程数（默认 32）。只并行子进程型编译，"
+            "各任务写各自的内容寻址缓存文件，互不影响；经 OPCOMPILER_JOBS "
+            "传给导出与精化子进程。"
+        ),
+    )
+    parser.add_argument("--cost-source", choices=("pimmlir", "phase"),
+                        default="pimmlir",
+                        help="genesim 后端的代价来源：pimmlir=算子级推算（原链路）；"
+                             "phase=厂商 GS 编译 phase 级实测（需 vendor phase sidecar）")
+    parser.add_argument("--phase-run-name", default=None,
+                        help="phase 链路的厂商编译运行名（bundle 与运行目录按它命名）")
+    parser.add_argument("--vendor-compile", action="store_true",
+                        help="phase 链路在厂商工作区跑 GC+L2A 采集（不进设备仿真；"
+                             "默认编 decode+prompt 双档）")
+    parser.add_argument("--profile-json", default=None, action="append",
+                        help="直接给定厂商 raw_profilers profile JSON（跳过厂商"
+                             "编译）；可重复给出多个 stage（如 decode+prefill），"
+                             "main.log 按文件名线程 ID 自动配对")
+    parser.add_argument("--phase-bundle", default=None,
+                        help="与 --profile-json 成对的同源 gml bundle 目录（冻结基准重放，"
+                             "跳过 P1：M1 只与产出它的那份 gml 互核）")
     return parser.parse_args()
 
 
@@ -2940,15 +4276,48 @@ def _collect_pimir_members(bundle: "ProductBundle", placement: Path) -> None:
 
 
 def main() -> int:
+    global _ACTIVE_PROFILE
     args = parse_args()
+    _normalize_input_paths(args)
+    profile_path = Path(args.profile)
+    if not profile_path.is_file():
+        print(f"错误: 画像不存在：{profile_path}", file=sys.stderr)
+        return 2
+    _ACTIVE_PROFILE = profile_path
+    if args.num_dpus is None:
+        from contracts.hardware_profile import load_profile
+        args.num_dpus = load_profile(profile_path).total_clusters
+    if args.jobs < 1:
+        print("错误: --jobs 至少为 1", file=sys.stderr)
+        return 2
+    # 并行度经环境变量下发给导出/精化子进程（opcompiler_bridge.parallel 读它）。
+    os.environ["OPCOMPILER_JOBS"] = str(args.jobs)
+    # 模式组合集中校验（round07 问题3）：phase 态的 A/B 对照两侧代价源
+    # 不一致（ab conf 不叠 vendor sidecar），比值不能再解释为本地/全局
+    # 形状对照——不支持就显式拒绝，不给不可解释的数字。
+    if (getattr(args, "cost_source", "pimmlir") == "phase"
+            and getattr(args, "ab_compare", False)):
+        print("错误: --cost-source phase 暂不支持 --ab-compare：ab conf 不叠加"
+              " vendor phase sidecar，两侧代价源不一致的比值不可解释。",
+              file=sys.stderr)
+        return 2
     if args.backend == "ceva":
         if not args.run_name:
             print("错误: --backend ceva 需要 --run-name", file=sys.stderr)
+            return 2
+        if getattr(args, "cost_source", "pimmlir") == "phase":
+            print("错误: --cost-source phase 只在 genesim 后端生效；"
+                  "CEVA 后端走厂商 GC 与仿真，没有 genesim 代价通道。",
+                  file=sys.stderr)
             return 2
         if args.decode_steps < 1:
             print("错误: CEVA 全流程至少需要 1 步 decode", file=sys.stderr)
             return 2
         log_dir = Path(args.log_dir) if args.log_dir else _REPO_ROOT / "test-results" / f"ceva-{args.run_name}"
+        # 入口处归一为绝对路径：下游 ceva_sim_config/trace 写入按各自基准拼
+        # 相对路径（genesim 仓根、genesim/conf），相对 log_dir 会让配置与
+        # trace 双双找不到。
+        log_dir = log_dir.resolve()
         log_dir.mkdir(parents=True, exist_ok=True)
         try:
             verdict_path = run_ceva(args, log_dir)
@@ -2968,6 +4337,48 @@ def main() -> int:
         print(f"错误: num_stages={args.num_stages} 不能整除 num_dpus={args.num_dpus}",
               file=sys.stderr)
         return 2
+    if args.replicas <= 0:
+        print("错误: --replicas 必须为正", file=sys.stderr)
+        return 2
+    try:
+        batches = parse_batch_list(args.batch)
+        groups_list = parse_batch_list(args.groups)
+    except ValueError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+    if args.sweep:
+        batches, groups_list = expand_sweep_defaults(batches, groups_list)
+    try:
+        # 仿真子集在默认档扩展之后解析：子集针对最终的导出档列表。
+        sim_batches = resolve_sim_batches(
+            getattr(args, "sim_batches", None), batches)
+    except ValueError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+    sweep_mode = batches != (1,) or groups_list != (1,)
+    if args.max_seq is not None and args.max_seq <= 0:
+        print("错误: --max-seq 必须为正", file=sys.stderr)
+        return 2
+    # phase 态的扫参同 ab 对照（round07 问题3）：逐档 conf 不叠 vendor
+    # sidecar，两侧代价源不一致，显式拒绝而不是给出不可解释的数字。
+    if sweep_mode and getattr(args, "cost_source", "pimmlir") == "phase":
+        print("错误: --cost-source phase 暂不支持 batch 扫参（--batch/--groups/"
+              "--sweep）：逐档 conf 不叠加 vendor phase sidecar，两侧代价源"
+              "不一致的数字不可解释。",
+              file=sys.stderr)
+        return 2
+    # 场景一次解析：画像 → 同档仿真 conf，无名 conf 的画像在这里失败。
+    # DP 副本按物理核数换场景 conf：G=2 × 64 DPU 走画像同档的 128 核 conf。
+    genesim_root_dir = genesim_root()
+    try:
+        base_config = resolve_scenario(genesim_root_dir, profile_path)
+        sim_config = sim_config_for_cores(
+            args.num_dpus * args.replicas, base_config)
+    except StepFailed as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+    if sim_config != base_config:
+        print(f"DP 副本 ×{args.replicas}：CEVA 场景切换为 {sim_config.name}")
 
     log_dir = Path(args.log_dir) if args.log_dir else _REPO_ROOT / "test-results" / "full-pipeline"
     genesim = genesim_root()
@@ -3016,6 +4427,26 @@ def main() -> int:
                 genesim, ir_path, args.num_stages, args.num_dpus, run_dir,
                 arch.artifact, out_dir=bundle.dir,
             )
+        # closed trace 与容量口径 max_seq 在导出之前备好：容量表必须按仿真
+        # 同一条 trace 的序列长度建 KV 布局，容量墙才与真实序列同源。
+        # 轨迹先复制进工作目录：./run_all.sh 可能重生成共享 traces/。
+        staged_trace = (None if args.skip_simulation else
+                        stage_trace_input(genesim, sim_config, work_dir / "traces"))
+        trace_path: str | None = None
+        max_seq: int | None = args.max_seq
+        num_requests = 0
+        if sweep_mode:
+            trace_path, derived_max_seq, num_requests = (
+                synthesize_closed_trace(
+                    genesim, log_dir, batches, args.max_requests,
+                    groups_list=groups_list, source_trace=staged_trace))
+            if derived_max_seq is not None and max_seq is None:
+                max_seq = derived_max_seq
+            if max_seq is not None:
+                print(f"    容量口径 max_seq={max_seq}（trace seq_len+output_length）")
+        # 执行策略作为统一编译输入（R25-03）：本轮流水的执行策略含逐槽态
+        # （--pipeline-overlap 的开态 / --weight-reuse 的关态）时，导出
+        # 带逐槽编译，与各档仿真配置选择同一策略。
         placement = step_bcd_export(
             model_dir, arch,
             plan_path=plan_path,
@@ -3102,7 +4533,11 @@ def main() -> int:
             plan_path = bundle_dir / Path(plan_path).name
 
         if args.skip_simulation:
-            print("\n跳过仿真（--skip-simulation）。到 sidecar 为止的链路已验证。")
+            if phase_steps is not None:
+                print(f"\n跳过仿真（--skip-simulation）。phase 链路已验证到 "
+                      f"sidecar：{phase_steps[0]}")
+            else:
+                print("\n跳过仿真（--skip-simulation）。到放置/精化为止的链路已验证。")
             print("\n全流程验证通过（未含仿真）。")
             return 0
 

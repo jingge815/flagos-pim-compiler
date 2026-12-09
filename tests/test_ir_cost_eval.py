@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 import pytest
 
@@ -95,30 +96,44 @@ def test_fusion_saves_the_silu_traversal():
 
 @pytest.mark.skipif(not _passes_available(), reason="当前 triton 没有 PIM pass")
 def test_fused_activation_costs_one_lookup():
-    """折进主算子的激活只发一条查表指令，与单独的 silu 同口径。
+    """折进主算子的激活与单独的 silu 做同样多的查表工作量。
 
-    按搬运上限把查表指令切块会让融合侧的计算周期随规模上涨，而未融合侧
-    始终一条，两边就不再可比。
+    查表指令现在按元素数套固定次数循环，指令条数不再等于工作量；比较的是
+    算上循环次数的有效查表次数，融合与未融合必须一致。
     """
     from opcompiler_bridge.oplevel_kernel import lut_kernel, matmul_kernel
 
     _use_genesim()
     from genesim_bridge.flagtree_driver import lower_oplevel_to_pimir
-    from pim.pim_isa import OPCODE_LUT, decode_instruction
+    from pim.pim_isa import (
+        OPCODE_LOOP_BEGIN, OPCODE_LOOP_BEGIN_INDIRECT, OPCODE_LOOP_END,
+        OPCODE_LUT, decode_instruction,
+    )
     from pim.pimir_trace import compile_phase_chain, parse_phase_chain
 
     def lookups(body: str) -> int:
         text = lower_oplevel_to_pimir(_module_text(body))
         instrs = compile_phase_chain(parse_phase_chain(text))
-        return sum(
-            1 for raw in instrs
-            if decode_instruction(raw)["opcode"] == OPCODE_LUT
-        )
+        total = 0
+        stack = [1]
+        for raw in instrs:
+            decoded = decode_instruction(raw)
+            opcode = decoded["opcode"]
+            if opcode == OPCODE_LOOP_BEGIN:
+                stack.append(stack[-1] * (decoded["imm"] or 1))
+            elif opcode == OPCODE_LOOP_BEGIN_INDIRECT:
+                # 运行时才绑定次数；这份对比里两边都没有间接循环。
+                stack.append(stack[-1])
+            elif opcode == OPCODE_LOOP_END:
+                stack.pop()
+            elif opcode == OPCODE_LUT:
+                total += stack[-1]
+        return total
 
     point = ShapePoint(tq=64, tp=0)
     fused = lookups(matmul_kernel("linear", point.tq, 512, 512, activation="silu"))
     separate = lookups(lut_kernel("lut", (point.tq, 512), "silu"))
-    assert fused == separate == 1
+    assert fused == separate == point.tq * 512
 
 
 @pytest.mark.skipif(not _passes_available(), reason="当前 triton 没有 PIM pass")
@@ -188,6 +203,26 @@ def _tiny_ir(path, *, fused: bool) -> None:
 
 
 @pytest.mark.skipif(not _passes_available(), reason="当前 triton 没有 PIM pass")
+def test_sidecar_carries_source_ir_content_identity(tmp_path):
+    """round17 问题1：扩展 sidecar 必须携带源模型的内容身份。
+
+    source_ir 只是路径，结果包迁移后即失效；跨产物同源核验（对照报告的
+    oplevel 绑定）按 source_ir_sha256 进行。
+    """
+    import hashlib
+    from genesim_bridge.cost_extractor import export_costs_to_genesim
+
+    ir_path = tmp_path / "model.ir"
+    _tiny_ir(ir_path, fused=False)
+    sidecar = export_costs_to_genesim(
+        ir_path, tmp_path / "out.ir", tmp_path / "out.json",
+        seq_len=4, cross_validate=False, ir_level="oplevel",
+    )
+    assert sidecar["source_ir"] == str(ir_path)
+    assert sidecar["source_ir_sha256"] == hashlib.sha256(
+        ir_path.read_bytes()).hexdigest()
+
+
 def test_absorbed_activation_is_not_billed_twice(tmp_path):
     """gate 投影后接 silu 时，silu 的搬运不再单独计入汇总。
 
@@ -1137,3 +1172,43 @@ def test_current_token_costs_ignore_kv_history_and_attention_tracks_it(tmp_path)
             for tp in (0, 128, 726)
         ]
         assert values[0] < values[1] < values[2], (op_type, values)
+def _refine_setup(tmp_path, sidecar_level):
+    """已有编号一致的精化 IR，外加一份指定档位的 sidecar。"""
+    from scripts.run_full_pipeline_ceva import _PIMIR_IR_NAME
+
+    genesim = tmp_path / "genesim"
+    (genesim / "models").mkdir(parents=True)
+    ir = genesim / "models" / "llama2_7b.ir"
+    payload = json.dumps({"operators": [{"op_id": 0, "op_type": "GEMM"}]})
+    ir.write_text(payload)
+    (genesim / "models" / _PIMIR_IR_NAME).write_text(payload)
+    if sidecar_level is not None:
+        (genesim / "models" / f"llama2_7b_{sidecar_level}_extensions.json").write_text(
+            json.dumps({"ir_level": sidecar_level}))
+    return genesim, ir
+
+
+def _refine_calls(tmp_path, monkeypatch, sidecar_level, level):
+    from scripts.run_full_pipeline_ceva import (
+        _PIMIR_IR_NAME, step_a2_refine_pimir_ir)
+
+    genesim, ir = _refine_setup(tmp_path, sidecar_level)
+    calls = []
+
+    def fake_run(cmd, cwd, log_path):
+        calls.append(cmd)
+        (genesim / "models" / _PIMIR_IR_NAME).write_text(ir.read_text())
+
+    monkeypatch.setattr("scripts.run_full_pipeline_ceva._run", fake_run)
+    monkeypatch.setattr(
+        "scripts.run_full_pipeline_ceva._refine_ir_level", lambda: level)
+    step_a2_refine_pimir_ir(genesim, ir, tmp_path)
+    return calls
+
+
+def test_refine_skips_when_same_level_sidecar_exists(tmp_path, monkeypatch):
+    """旧判据（编号一致+档位相符即跳过）已被 round07 问题4 判定不足：
+    无身份清单的既有产物必须重精化——这是评审「陈旧 pimir 被静默复用」
+    反例的主入口面；合法跳过（清单逐项一致）由 test_refine_identity.py
+    的四组场景用例覆盖。"""
+    assert len(_refine_calls(tmp_path, monkeypatch, "oplevel", "oplevel")) == 1

@@ -199,6 +199,10 @@ def _prod_and_test_text() -> list[tuple[str, str]]:
         for path in (_ROOT / d).rglob("*.py"):
             if path.name == "test_naming_guards.py":
                 continue
+            # 原环境编排线的整仓副本（拆双入口并入）：内部沿用原环境命名，
+            # 退役符号门禁只守护本副本主链，不审计该副本。
+            if path.name == "run_full_pipeline_ceva.py":
+                continue
             out.append((str(path.relative_to(_ROOT)),
                         path.read_text(encoding="utf-8")))
     return out

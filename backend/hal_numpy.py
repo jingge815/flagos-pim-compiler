@@ -118,6 +118,24 @@ class MRAMAllocator:
             )
 
 
+class _WindowedDpuSet:
+    """按 DP 副本窗口平移寻址的 DpuSet 视图（R21-02b）。
+
+    计划命令携带副本 0 的基数 DPU 编号；路由到副本 g 执行时，通信库
+    （DmaEngine）经此视图把 src/dst 平移到 g 的物理块。"""
+
+    def __init__(self, base: DpuSet, offset: int) -> None:
+        self._base = base
+        self._offset = offset
+
+    def dpu(self, dpu_id: int) -> DpuSet:
+        return self._base.dpu(dpu_id + self._offset)
+
+    def subset(self, dpu_ids: tuple[int, ...]) -> DpuSet:
+        return self._base.subset(
+            tuple(dpu_id + self._offset for dpu_id in dpu_ids))
+
+
 class NumpyBackend:
     """提供异步命令执行、每 (上下文, DPU) 有序流和共享 MRAM 的 HAL。
 
@@ -167,6 +185,9 @@ class NumpyBackend:
         # 数据写进各自不相交的目标区域——区间审计看不见，数值上却是真腐蚀。
         # host op 在伪硬件上本就当 DMA 引擎语义处理，串行化不改行为。
         self._host_lock = Lock()
+        # DP 副本窗口的基数平移量：0 = 无窗口，行为与无该机制时一致。
+        # 原环境经绑定入口设置窗口；本副本该入口已删，窗口留给 dp 线接线。
+        self._dpu_window = 0
 
     def events_table(self, ctx: ExecutionContext | None = None) -> dict[int, Event]:
         """返回本次执行使用的事件表：无上下文时用全局表，否则用请求上下文。"""
@@ -174,7 +195,12 @@ class NumpyBackend:
 
     @property
     def dpu_set(self) -> DpuSet:
-        """底层 SDK 集合：通信库（comm/lowering.py）经此与 HAL 共享同一伪硬件。"""
+        """底层 SDK 集合：通信库（comm/lowering.py）经此与 HAL 共享同一伪硬件。
+
+        DP 副本窗口生效期间返回按窗口平移的视图（重分布段的 src/dst
+        基数编号随命令落在副本 g 的物理块上）。"""
+        if self._dpu_window:
+            return _WindowedDpuSet(self._dpu_set, self._dpu_window)
         return self._dpu_set
 
     def register_kernel(self, name: str, fn: Callable[["NumpyBackend", int, Command], None]) -> None:
@@ -183,7 +209,7 @@ class NumpyBackend:
     def copy_to_dpu(self, dpu_id: int, offset: int, data: np.ndarray) -> None:
         blob = np.ascontiguousarray(data).view(np.uint8).reshape(-1)
         self._alloc.check(offset, blob.nbytes)
-        dpu_copy_to(self._dpu_set.dpu(dpu_id), offset, blob, blob.nbytes)
+        dpu_copy_to(self._dpu_set.dpu(dpu_id + self._dpu_window), offset, blob, blob.nbytes)
 
     def copy_from_dpu(
         self, dpu_id: int, offset: int, shape: tuple[int, ...], dtype: np.dtype
@@ -191,7 +217,7 @@ class NumpyBackend:
         size = int(np.prod(shape)) * np.dtype(dtype).itemsize
         self._alloc.check(offset, size)
         data = np.empty(shape, dtype=dtype)
-        dpu_copy_from(self._dpu_set.dpu(dpu_id), offset, data, size)
+        dpu_copy_from(self._dpu_set.dpu(dpu_id + self._dpu_window), offset, data, size)
         return data
 
     def write_local(self, dpu_id: int, offset: int, data: np.ndarray) -> None:
@@ -199,7 +225,7 @@ class NumpyBackend:
 
     def raw_mram_ptr(self, dpu_id: int) -> int:
         """返回指定 DPU 的 MRAM 起始地址，供已编译内核直接访问。"""
-        _, dpu = self._dpu_set.dpu(dpu_id)._member()
+        _, dpu = self._dpu_set.dpu(dpu_id + self._dpu_window)._member()
         return dpu.mram.ctypes.data
 
     def record_access(self, tasklet_id: int, loc: Literal["wram", "mram"],
