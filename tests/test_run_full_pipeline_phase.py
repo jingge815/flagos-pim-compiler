@@ -923,3 +923,182 @@ class TestMainRelativeInputs:
         assert args.profile_json[0] == str(
             rfp._REPO_ROOT / "tests/data/vendor_phase_gt_v2/raw_profilers"
             / "profile_relay2gml_graph_26-11-072249_4115628_129527279253312.json")
+
+
+# Qwen3-32B 的结构参数：只用来让入口按 config 判断切分是否合法，目录里没有权重。
+_QWEN3_32B_CONFIG = {
+    "model_type": "qwen3",
+    "architectures": ["Qwen3ForCausalLM"],
+    "hidden_size": 5120,
+    "num_hidden_layers": 64,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "intermediate_size": 25600,
+    "vocab_size": 151936,
+}
+
+
+class TestModelSwitch:
+    """`--model` 选模型：产物文件名与目录由模型名派生，默认模型的每一项都不变。"""
+
+    @pytest.fixture
+    def _recording_pipeline(self, monkeypatch, tmp_path):
+        """与 TestPhaseHelpers 同款的记录桩，另把各步骤收到的入参一并记下。"""
+        seen = {}
+        llama_dir, qwen_dir = tmp_path / "llama2-7b", tmp_path / "qwen3-32b"
+        monkeypatch.setattr(rfp, "_REPO_ROOT", tmp_path / "repo")
+        # 未经 main 直接读步骤函数时，_ACTIVE_STEM 是上一次留下的值：登记下来，
+        # main 改写之后用例结束时恢复成默认模型。
+        monkeypatch.setattr(rfp, "_ACTIVE_STEM", "llama2_7b")
+        monkeypatch.setenv("LLAMA2_7B_MODEL_DIR", str(llama_dir))
+        monkeypatch.setenv("QWEN3_32B_MODEL_DIR", str(qwen_dir))
+
+        def _record(name, value):
+            def step(*args, **kwargs):
+                seen.setdefault(name, []).append((args, kwargs))
+                return value
+            return step
+
+        monkeypatch.setattr(rfp, "step_a_model_ir",
+                            _record("a", tmp_path / "model.ir"))
+        monkeypatch.setattr(rfp, "step_zero_pu_mapping",
+                            _record("zero", tmp_path / "plan.json"))
+        monkeypatch.setattr(rfp, "step_bcd_export",
+                            _record("bcd", tmp_path / "pl.json"))
+        monkeypatch.setattr(rfp, "step_a2_refine_pimir_ir", _record("a2", None))
+        monkeypatch.setattr(rfp, "step_e_simulate",
+                            _record("e", {"total_time_s": 1.0}))
+        return seen, llama_dir, qwen_dir
+
+    def test_main_qwen3_derives_names_and_directories(
+            self, monkeypatch, tmp_path, capsys, _recording_pipeline):
+        seen, _, qwen_dir = _recording_pipeline
+        monkeypatch.setattr(sys, "argv",
+                            _argv("--model", "qwen3-32b", "--num-stages", "8"))
+        assert rfp.main() == 0
+        (_, model_dir, log_dir), kwargs = seen["a"][-1]
+        assert kwargs["out_path"] == log_dir / "work" / "models" / "qwen3_32b.ir"
+        assert model_dir == qwen_dir
+        test_results = (tmp_path / "repo" / "test-results").resolve()
+        assert log_dir == test_results / "full-pipeline-qwen3-32b"
+        assert seen["e"][-1][1]["results_dir"] == Path(
+            "/tmp/full_pipeline_pimir_qwen3_32b")
+        assert "qwen3-32b 全流程：tp8_pp8（64 台 DPU）" in capsys.readouterr().out
+
+    def test_main_default_model_keeps_llama2_names(
+            self, monkeypatch, tmp_path, capsys, _recording_pipeline):
+        seen, llama_dir, _ = _recording_pipeline
+        monkeypatch.setattr(sys, "argv", _argv())
+        assert rfp.main() == 0
+        (_, model_dir, log_dir), kwargs = seen["a"][-1]
+        assert kwargs["out_path"] == log_dir / "work" / "models" / "llama2_7b.ir"
+        assert model_dir == llama_dir
+        test_results = (tmp_path / "repo" / "test-results").resolve()
+        assert log_dir == test_results / "full-pipeline"
+        assert seen["e"][-1][1]["results_dir"] == Path("/tmp/full_pipeline_pimir")
+        assert "Llama2-7B 全流程：tp16_pp4（64 台 DPU）" in capsys.readouterr().out
+
+    def test_bcd_export_passes_model_only_for_non_default_model(
+            self, monkeypatch, tmp_path):
+        """下发给导出脚本的命令行：非默认模型才带 --model，默认模型逐项不变。"""
+        captured = []
+
+        def fake_run(cmd, *, cwd, log_path, env=None):
+            captured.append(list(cmd))
+
+        monkeypatch.setattr(rfp, "_run", fake_run)
+        monkeypatch.setattr(rfp, "check_sidecar_entries", lambda ops: (1, 0))
+        models_dir = tmp_path / "models"
+        models_dir.mkdir()
+        pimir = tmp_path / "op.pimir.mlir"
+        pimir.write_text("")
+        ir_path = tmp_path / "skeleton.ir"
+
+        def export(stem):
+            monkeypatch.setattr(rfp, "_ACTIVE_STEM", stem)
+            (models_dir / f"{stem}_tp8_pp8_placement.json").write_text(json.dumps({
+                "operators": {"op0": {"pimir_path": str(pimir)}},
+                "requires_pimir": True,
+            }))
+            return rfp.step_bcd_export(8, 64, tmp_path / f"logs-{stem}",
+                                       ir_path=ir_path, models_dir=models_dir)
+
+        qwen3_sidecar = export("qwen3_32b")
+        llama2_sidecar = export("llama2_7b")
+        llama2_cmd = [
+            "python", "scripts/export_pp_placement.py",
+            "--num-stages", "8", "--num-dpus", "64", "--measure-kernel-tiles",
+            "--profile", str(rfp.DEFAULT_PROFILE),
+            "--ir", str(ir_path), "--out-dir", str(models_dir),
+        ]
+        assert captured == [
+            llama2_cmd[:2] + ["--model", "qwen3-32b"] + llama2_cmd[2:],
+            llama2_cmd,
+        ]
+        assert qwen3_sidecar == models_dir / "qwen3_32b_tp8_pp8_placement.json"
+        assert llama2_sidecar == models_dir / "llama2_7b_tp8_pp8_placement.json"
+
+    def test_plan_and_refined_ir_names_follow_the_active_model(
+            self, monkeypatch, tmp_path):
+        """0 步的方案文件与 A2 步的精化 IR、成本扩展文件按当前模型名命名。"""
+        commands = []
+        ir_path = tmp_path / "skeleton.ir"
+        ir_path.write_text(json.dumps(
+            {"operators": [{"op_id": 0}, {"op_id": 1}]}))
+        sim_config = tmp_path / "ceva_64core_4e.yaml"
+        sim_config.write_text("scheduler: {}\n")
+
+        def fake_run(cmd, *, cwd, log_path, env=None):
+            commands.append(list(cmd))
+            if "--out" in cmd:
+                Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps({
+                    "dpu_to_cluster": [[0, i] for i in range(64)],
+                    "num_stages": int(cmd[cmd.index("--num-stages") + 1]),
+                    "num_dpus": 64}))
+            else:
+                Path(cmd[cmd.index("--out-ir") + 1]).write_text(ir_path.read_text())
+
+        monkeypatch.setattr(rfp, "_run", fake_run)
+        monkeypatch.setattr(rfp, "refine_identity_matches", lambda *args: False)
+        level = rfp._refine_ir_level()
+        names = []
+        for stem, stages in (("qwen3_32b", 8), ("llama2_7b", 4)):
+            monkeypatch.setattr(rfp, "_ACTIVE_STEM", stem)
+            models_dir = tmp_path / stem
+            models_dir.mkdir()
+            names.append(rfp.step_zero_pu_mapping(
+                tmp_path, ir_path, stages, 64, tmp_path / "logs",
+                sim_config=sim_config, out_dir=models_dir).name)
+            names.append(rfp.step_a2_refine_pimir_ir(
+                tmp_path, ir_path, tmp_path / "logs", models_dir=models_dir).name)
+            sidecar = commands[-1][commands[-1].index("--sidecar") + 1]
+            names.append(Path(sidecar).name)
+        assert names == [
+            "qwen3_32b_tp8_pp8_plan.json", "qwen3_32b_pimir.ir",
+            f"qwen3_32b_{level}_extensions.json",
+            "llama2_7b_tp16_pp4_plan.json", "llama2_7b_pimir.ir",
+            f"llama2_7b_{level}_extensions.json",
+        ]
+
+    def test_qwen3_with_default_num_stages_is_rejected_with_legal_values(
+            self, monkeypatch, tmp_path, capsys):
+        """`--num-stages` 缺省仍是 4，而 4 对 qwen3-32b 不合法。
+
+        入口不另加策略校验：拒绝来自放置导出子进程，合法取值随日志尾部
+        回到本流程，退出码非零。
+        """
+        model_dir = tmp_path / "qwen3-32b"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(json.dumps(_QWEN3_32B_CONFIG))
+        monkeypatch.setenv("QWEN3_32B_MODEL_DIR", str(model_dir))
+        monkeypatch.setattr(rfp, "_ACTIVE_STEM", "llama2_7b")
+        monkeypatch.setattr(rfp, "step_a_model_ir",
+                            lambda *args, **kwargs: tmp_path / "qwen3_32b.ir")
+        monkeypatch.setattr(sys, "argv", _argv(
+            "--model", "qwen3-32b", "--no-pu-mapping", "--skip-simulation",
+            "--log-dir", str(tmp_path / "logs")))
+        assert rfp.main() == 1
+        err = capsys.readouterr().err
+        for name in ("tp8_pp8", "tp4_pp16", "tp2_pp32", "tp1_pp64"):
+            assert name in err, f"提示里缺合法策略 {name}：\n{err}"

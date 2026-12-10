@@ -10,6 +10,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+def head_dim_of(config) -> int:
+    """每个注意力头的向量长度：config 写了 head_dim 就用它，没写才用 hidden 除以头数。"""
+    return int(getattr(config, "head_dim", 0) or config.hidden_size // config.num_attention_heads)
+
+
 @dataclass(frozen=True)
 class CompileSlots:
     """decode block 的编译期几何。"""
@@ -29,7 +34,7 @@ class CompileSlots:
         return cls(
             hidden=hidden,
             intermediate=int(config.intermediate_size),
-            head_dim=hidden // heads,
+            head_dim=head_dim_of(config),
             seq=int(max_seq),
             heads=heads,
         )

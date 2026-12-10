@@ -1344,3 +1344,94 @@ def test_ttir_gemm_measures_the_same_linear_kernel_as_pimir():
     m = ce._measure(op, ShapePoint(tq=1, tp=4), dims, "ttir")
     assert m.kernel_ids == ["linear_kernel@grid[1]"], m.kernel_ids
     assert m.flops == 2 * 1 * 64 * 128, m.flops
+
+
+# --- Qwen3 的逐头归一化：成本精化按算子自己的宽度发归一化 IR --------------------------
+
+# Qwen3-32B 的模型维度：q_norm 宽 64×128=8192、k_norm 宽 8×128=1024，都不等于 hidden_size。
+_QWEN3_32B_DIMS = {"hidden_size": 5120, "head_dim": 128, "num_heads": 64,
+                   "ffn_dim": 20480}
+
+# 改动前对 hidden 4096、Tq=128 发出的归一化 IR 全文：缺省宽度必须与它逐字节相同。
+_RMSNORM_HIDDEN_4096_IR = '''module attributes {pim.target = "pim:v1"} {
+  tt.func @rmsnorm(%x: tensor<128x4096xf16>, %g: tensor<4096xf16>, %e: tensor<1xf32>) {
+    %y = pim.normalize %x, %g eps %e {axis = 1 : i64, rmsNorm,
+        vpuParams = #pim.vpu_params<axis = -1, useScaling = false>}
+       : tensor<128x4096xf16>, tensor<4096xf16> eps tensor<1xf32> -> tensor<128x4096xf16>
+    tt.return
+  }
+}
+'''
+
+
+@pytest.mark.parametrize("width", [4096, 8192])
+def test_rmsnorm_recipe_follows_operator_width(width):
+    """RMSNORM 配方按算子自己的输入宽度发 IR：激活与缩放向量同宽，不再取 hidden_size。"""
+    recipe = build_recipes(_QWEN3_32B_DIMS)["RMSNORM"](ShapePoint(tq=1, tp=0), width=width)
+
+    text = recipe.pimir()
+    assert f"tensor<1x{width}xf16>" in text, text
+    assert f"tensor<{width}xf16>" in text, text
+    assert str(_QWEN3_32B_DIMS["hidden_size"]) not in text, text
+
+
+def test_rmsnorm_recipe_defaults_to_hidden_size():
+    """不给宽度时仍按 hidden_size 发 IR：Llama2 归一化的 IR 与改动前逐字节相同。"""
+    dims = {"hidden_size": 4096, "head_dim": 128, "num_heads": 32, "ffn_dim": 16384}
+    point = ShapePoint(tq=128, tp=0)
+
+    text = build_recipes(dims)["RMSNORM"](point).pimir()
+
+    assert text == _RMSNORM_HIDDEN_4096_IR
+    assert build_recipes(dims)["RMSNORM"](point, width=4096).pimir() == text
+    assert oplevel_ir(dims, "pim.normalize", point) == text
+
+
+@pytest.mark.skipif(not _pim_passes_available(),
+                    reason="当前 triton 没有 PIM pass")
+def test_oplevel_rmsnorm_cost_follows_the_operator_input_width():
+    """`_measure` 对 RMSNORM 用算子的输入宽度：宽 8192 的归一化不按 hidden 5120 计价。"""
+    from genesim_bridge.cost_extractor import _measure
+
+    op = {"op_type": "RMSNORM", "input_shapes": [["Tq", 8192]],
+          "output_shapes": [["Tq", 8192]]}
+
+    measured = _measure(op, ShapePoint(tq=1, tp=0), _QWEN3_32B_DIMS, "oplevel")
+
+    assert measured.kernel_ids == ["pim_normalize@grid[1]"], measured.kernel_ids
+    assert measured.flops == pytest.approx(5 * 8192, rel=0.02), measured.flops
+
+
+@pytest.mark.parametrize("refined_name", ["qwen3_32b_flagtree.ir", "qwen3_32b_pimir.ir"])
+def test_refined_qwen3_ir_preserves_structure(refined_name):
+    """Qwen3 的精化 IR 只回填成本、不改结构；判法与 llama2 那条 `test_refined_ir_preserves_structure` 相同。"""
+    ir_dir = genesim_models_dir(required=False)
+    if ir_dir is None:
+        pytest.skip("需要在 paths.json 配置 genesim_root")
+    base_path, ref_path = ir_dir / "qwen3_32b.ir", ir_dir / refined_name
+    missing = [path.name for path in (base_path, ref_path) if not path.is_file()]
+    if missing:
+        pytest.skip(f"共享目录缺 {missing}，先跑 ./run_all.sh --model qwen3-32b 生成产物")
+
+    base, ref = json.loads(base_path.read_text()), json.loads(ref_path.read_text())
+
+    assert ref["dependencies"] == base["dependencies"]
+    assert ref["subgraphs"] == base["subgraphs"]
+    # 仅比较两侧均存在的原始 JSON 字段。
+    for field in ("max_seq", "vocab_size"):
+        if field in base:
+            assert ref[field] == base[field]
+
+    assert len(ref["operators"]) == len(base["operators"])
+    for new_op, old_op in zip(ref["operators"], base["operators"]):
+        for field in ("op_id", "op_type", "device_hint", "input_shapes", "output_shapes"):
+            assert new_op[field] == old_op[field], f"op {old_op['op_id']} 的 {field} 被改动"
+
+    terms = lambda tq, tp: {"constant": 1, "Tq": tq, "Tp": tp,
+                            "Tp+Tq": tp + tq, "Tq(Tp+Tq)": tq * (tp + tq)}
+    for tq, tp in ((512, 0), (2048, 0), (1, 512), (1, 2048)):
+        table = terms(tq, tp)
+        for op in ref["operators"]:
+            for field in ("flops_coeffs", "data_bytes_coeffs"):
+                value = sum(c * table[k] for k, c in op[field].items())
+                assert value >= 0, f"op {op['op_id']} {field} 负值 @Tq={tq},Tp={tp}"

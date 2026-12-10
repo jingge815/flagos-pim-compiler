@@ -17,6 +17,7 @@ _CONFIG_FILE = REPO_ROOT / "paths.json"
 _ENV_VARS = {
     "pytorch_env_script": "PYTORCH_ENV_SCRIPT",
     "llama2_7b_model_dir": "LLAMA2_7B_MODEL_DIR",
+    "qwen3_32b_model_dir": "QWEN3_32B_MODEL_DIR",
     "flagtree_prefix": "FLAGTREE_PREFIX",
     "genesim_root": "GENESIM_ROOT",
     "gml_reference_dir": "GML_REFERENCE_DIR",
@@ -96,6 +97,29 @@ def llama2_7b_model_dir(*, required: bool = True) -> Path | None:
     if path is not None or not required:
         return path
     return _resolve("llama2_7b_model_dir")
+
+
+def qwen3_32b_model_dir(*, required: bool = True) -> Path | None:
+    """真实 Qwen3-32B 权重目录；外部依赖测试可传 ``required=False``。"""
+    path = _configured_path("qwen3_32b_model_dir")
+    if path is not None or not required:
+        return path
+    return _resolve("qwen3_32b_model_dir")
+
+
+# 显式入口可选的模型名到 paths.json 配置键的登记表。
+MODEL_NAMES = {
+    "llama2-7b": "llama2_7b_model_dir",
+    "qwen3-32b": "qwen3_32b_model_dir",
+}
+
+
+def model_dir_of(name: str) -> Path:
+    """按模型名取它的权重目录；未登记的名字直接报错。"""
+    if name not in MODEL_NAMES:
+        raise ValueError(
+            f"未登记的模型名 {name!r}，可选值：{sorted(MODEL_NAMES)}")
+    return _resolve(MODEL_NAMES[name])
 
 
 def gml_reference_dir(*, required: bool = True) -> Path | None:

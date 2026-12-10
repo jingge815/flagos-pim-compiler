@@ -675,7 +675,7 @@ def _resident_bytes(val) -> int:
 MAX_TILE_BLOCKS = 512
 
 
-def _tile_plan(node, budget: int, tp_width: int):
+def _tile_plan(node, budget: int, tp_width: int, dma_align: int = 0):
     """块数最少且单块工作集不超预算的三维切分。切不开返回 None。
 
     工作集按子块实际驻留的张量算：输入 `M*K`、权重 `N*K`、输出 `M*N`，
@@ -683,6 +683,7 @@ def _tile_plan(node, budget: int, tp_width: int):
     提升后的宽度计。M、N、K 三块长度各自取 2 的幂，整维也是候选。
     K 切成多段时各段输出要相加，所以输出按整段计。块数相同优先保留
     更长的 K，其次 N，与算子层的取舍一致。块数超过 `MAX_TILE_BLOCKS` 时不切。
+    `dma_align` 大于 0 时，三块缓冲的字节数还必须整除它。
     """
     layout = _gemm_layout(node)
     if layout is None:
@@ -732,6 +733,12 @@ def _tile_plan(node, budget: int, tp_width: int):
             if n < n_extent and n % n_floor:
                 continue
             for k in k_lengths:
+                # 三块缓冲按提升后的位宽都必须整除 DMA 对齐，A 路才选得出合法分块。
+                if dma_align and (
+                        (m * k * eb) % dma_align
+                        or (n * k * eb) % dma_align
+                        or (m * n * eb) % dma_align):
+                    continue
                 k_blocks = (k_extent + k - 1) // k
                 total = cost(m, n, k)
                 blocks = (((rows + m - 1) // m) * ((n_extent + n - 1) // n)
@@ -981,13 +988,14 @@ def _apply_plan(gm, node, plan) -> None:
 
 
 
-def tile_graph(gm: GraphModule, wram_bytes: int, tp_width: int = 1) -> int:
+def tile_graph(gm: GraphModule, wram_bytes: int, tp_width: int = 1,
+               dma_align: int = 0) -> int:
     """工作集超过 `wram_bytes` 的 linear 与 matmul 拆成预算内的子块。
 
     工作集是输入、权重与输出三块字节之和，与算子层 `fitsBudget` 同一口径。
     M、N、K 三个维一起取块长，选块数最少的那个。K 维切成多段时各段输出
     相加，M 与 N 两维用 `cat` 拼回。原样已在预算内，或没有任何切法能压进
-    预算，则不改。
+    预算，则不改。`dma_align` 是设备编译器的 DMA 对齐量，0 表示不约束。
     """
     split = 0
     for node in list(gm.graph.nodes):
@@ -1002,7 +1010,7 @@ def tile_graph(gm: GraphModule, wram_bytes: int, tp_width: int = 1) -> int:
         layout = _gemm_layout(node)
         if layout is None:
             continue
-        plan = _tile_plan(node, wram_bytes, tp_width)
+        plan = _tile_plan(node, wram_bytes, tp_width, dma_align)
         if plan is None:
             continue
         _apply_plan(gm, node, plan)
@@ -1026,10 +1034,11 @@ class OptReport:
 
 def optimize_graph(gm: GraphModule, *, wram_bytes: int = 65536,
                     tp_width: int = 1, tile: bool = True,
-                    merge_shape_ops: bool = False) -> OptReport:
+                    merge_shape_ops: bool = False, dma_align: int = 0) -> OptReport:
     """按固定顺序跑完五类优化，返回每步的改动数。
 
-    `wram_bytes` 只有分块用，默认取硬件配置的单台 WRAM 预算。
+    `wram_bytes` 与 `dma_align` 只有分块用，默认取硬件配置的单台 WRAM 预算，
+    对齐量 0 表示不约束。
     `merge_shape_ops` 只在没有流水并行时打开，见 `eliminate_common`。
     `tile` 只给 GML 路关：GML 路连融合一起跳过——切块会改掉缓冲名与字段，
     融合换出的闭包不可发射，两者都只服务执行路径。
@@ -1041,7 +1050,7 @@ def optimize_graph(gm: GraphModule, *, wram_bytes: int = 65536,
         # 被吃掉的计算会从产物里静默消失。融合由专用 Pass 负责。
         fused=fuse_elementwise(gm) if tile else 0,
         removed=eliminate_dead(gm),
-        tiled=tile_graph(gm, wram_bytes, tp_width) if tile else 0,
+        tiled=tile_graph(gm, wram_bytes, tp_width, dma_align) if tile else 0,
     )
     gm.recompile()
     return report

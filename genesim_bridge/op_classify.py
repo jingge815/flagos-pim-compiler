@@ -131,9 +131,13 @@ def _module(body: str) -> str:
     return f'module attributes {{pim.target = "{_PIM_TARGET}"}} {{\n{body}\n}}\n'
 
 
-def _normalize_ir(dims: Dict[str, int], point: ShapePoint) -> str:
-    """RMSNorm 锚点：[Tq, hidden] 的激活配 [hidden] 的缩放。"""
-    cols = dims["hidden_size"]
+def _normalize_ir(dims: Dict[str, int], point: ShapePoint,
+                  width: Optional[int] = None) -> str:
+    """RMSNorm 锚点：[Tq, width] 的激活配 [width] 的缩放。
+
+    Qwen3 的 q_norm、k_norm 宽度不是 hidden_size，由调用方按算子给出；缺省仍取 hidden_size。
+    """
+    cols = dims["hidden_size"] if width is None else width
     return _module(normalize_kernel("rmsnorm", point.tq, cols, cols))
 
 
@@ -383,13 +387,17 @@ def build_recipes(dims: Dict[str, int]) -> Dict[str, Callable[[ShapePoint], OpRe
             )
         return make
 
+    def rmsnorm(point: ShapePoint, width: Optional[int] = None) -> OpRecipe:
+        return OpRecipe(source_name="pim.normalize", mnemonic="pim.normalize",
+                        pimir=lambda: _normalize_ir(dims, point, width))
+
     return {
         "GEMM": gemm,
         "GEMM_SILU": gemm_silu,
         "GEMV_SCORE": gemv_score,
         "SOFTMAX": softmax,
         "GEMV_CONTEXT": gemv_context,
-        "RMSNORM": bpath("pim.normalize", _normalize_ir),
+        "RMSNORM": rmsnorm,
         "SILU": bpath("pim.lut", _lut_ir),
         "VECTOR_ADD": _binary("pim.eltwise add", "add"),
         "VECTOR_MUL": _binary("pim.eltwise mul", "mul"),

@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:  # 只为类型标注，避免 contracts 与 graph 之间的运行时循环导入。
     from contracts.partition_plan import PartitionPlan
 
-# Llama 权重的列切和行切规则。
-LLAMA_WEIGHT_RULES: tuple[tuple[str, Literal["col", "row"]], ...] = (
+# Llama 权重的列切和行切规则；Qwen3 的逐头归一化权重按名复制到段内每台 DPU。
+LLAMA_WEIGHT_RULES: tuple[tuple[str, Literal["col", "row", "replicate"]], ...] = (
     ("q_proj.weight", "col"),
     ("k_proj.weight", "col"),
     ("v_proj.weight", "col"),
@@ -18,6 +18,8 @@ LLAMA_WEIGHT_RULES: tuple[tuple[str, Literal["col", "row"]], ...] = (
     ("up_proj.weight", "col"),
     ("down_proj.weight", "row"),
     ("lm_head.weight", "col"),
+    ("q_norm.weight", "replicate"),
+    ("k_norm.weight", "replicate"),
 )
 
 
@@ -29,7 +31,7 @@ class ShardStrategy:
     num_dpus: int
     num_stages: int = 1
     replicas: int = 1
-    weight_rules: tuple[tuple[str, Literal["col", "row"]], ...] = ()
+    weight_rules: tuple[tuple[str, Literal["col", "row", "replicate"]], ...] = ()
     dpu_ids: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
@@ -83,7 +85,7 @@ class ShardStrategy:
             return "tensor"
         return "pipeline" if self.tp_width == 1 else "hybrid"
 
-    def match(self, weight_name: str) -> Literal["col", "row"] | None:
+    def match(self, weight_name: str) -> Literal["col", "row", "replicate"] | None:
         for pattern, mode in self.weight_rules:
             if pattern in weight_name:
                 return mode

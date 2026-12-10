@@ -79,3 +79,43 @@ ts	phase	decision	why	evidence	result
 2026-12-05T00:13:38	review	round 23 评审完成	评审-修复自动迭代	review-phase-op-eval-20261205-round23.md	严重 0｜高 0｜中 2｜低 2
 2026-12-05T00:38:11	fix	round 23 修复完成	评审-修复自动迭代	implement-phase-op-eval-20261125.md	status=OK
 2026-12-07T15:40:00	产物入库裁决	test-results 整体不入库	交付白名单加入后无一文件入库，评测路径每次重扫都变，入库只增历史噪声；证据改为仓外归档	docs/ceva-bench-evidence-policy-20261207.md; /data2/jgfeng_data2/ywci/evidence-archive/20261207	已实施
+2026-12-08T16:24:35	W0	任务 worktree 就绪	每仓一个任务级 worktree，子任务不建	flagos-pim-compiler:main@ce24616; genesim:fjg-dev@20f4334; FlagTree:develop@a53187033	ok
+2026-12-08T17:13:53	S0	prompt 锐化完成	更深而非更大	/home/jgfeng/.cache/devflow/runs/qwen3-32b/20261208-162435-2189208/sharpened.md	ok
+2026-12-08T18:12:39	S1	阶段失败安全暂停	FlowStop/LoopStop	/home/jgfeng/.cache/devflow/runs/qwen3-32b/20261208-162435-2189208	[S1] 需求文档 requirement-doc 调用失败：[worker.doc] 调用失败：API Error: Connection dropped (ECONNRESET). Check the proxy set in https_proxy and the gateway set in ANTHROPIC_BASE_URL, then try again.，见 /home/jgfen
+2026-12-08T18:13:05	watchdog	看门狗结束	心跳/存活性监控，无事故	watchdog-report-qwen3-32b.md	ok
+2026-12-08T20:29:26	W0	任务 worktree 就绪	每仓一个任务级 worktree，子任务不建	flagos-pim-compiler:main@ce24616; genesim:fjg-dev@20f4334; FlagTree:develop@a53187033	ok
+2026-12-08T22:01:38	S1	阶段失败安全暂停	FlowStop/LoopStop	/home/jgfeng/.cache/devflow/runs/qwen3-32b/20261208-202926-2551598	[S1] 需求文档 requirement-doc 调用失败：[worker.doc] 输出无法解析（退出码 143），见 /home/jgfeng/.cache/devflow/runs/qwen3-32b/20261208-202926-2551598/S1--requirement-doc.log
+2026-12-08T22:01:56	watchdog	看门狗结束	心跳/存活性监控，无事故	watchdog-report-qwen3-32b.md	ok
+2026-12-08T22:02:22	W0	任务 worktree 就绪	每仓一个任务级 worktree，子任务不建	flagos-pim-compiler:main@ce24616; genesim:fjg-dev@20f4334; FlagTree:develop@a53187033	ok
+2026-12-08T22:02:22	S2	设计模式：single	任务配置指定	panel.arena 条目 2	single
+2026-12-09T01:39:41	S2	阶段失败安全暂停	FlowStop/LoopStop	/home/jgfeng/.cache/devflow/runs/qwen3-32b/20261208-220222-2765876	S2 design-qwen3-32b-20261208.md 缺少必备小节：核心目标
+2026-12-09T01:39:52	watchdog	看门狗结束	心跳/存活性监控，无事故	watchdog-report-qwen3-32b.md	ok
+2026-12-09T02:49:16	S2	设计自评审第 1 轮完成	重读代码+对照核心目标+就地修复	design-qwen3-32b-20261208.md	ok
+2026-12-09T04:56:35	S2	设计自评审第 2 轮完成	重读代码+对照核心目标+就地修复	design-qwen3-32b-20261208.md	ok
+2026-12-09T05:32:10	S2	设计自评审第 3 轮完成	重读代码+对照核心目标+就地修复	design-qwen3-32b-20261208.md	ok
+2026-12-09T05:32:18	W0	任务 worktree 就绪	每仓一个任务级 worktree，子任务不建	flagos-pim-compiler:main@ce24616; genesim:fjg-dev@20f4334; FlagTree:develop@a53187033	ok
+2026-12-09T06:56:00	S3	T2 偏差：run_all.sh 对非默认模型改为精化之后解析场景配置	ir_path 要求精化 IR 已存在，首次运行在精化之前解析会直接失败；默认模型 llama2-7b 的时机不变	docs/implement-qwen3-32b-20261208.md 5.2 第 1 条与 Q1	待追认
+2026-12-09T06:56:00	S3	T1 取舍：qwen3-32b 不带 --num-stages 时在放置导出子进程被拒绝，入口不另加校验	设计 4.6 明写 run_full_pipeline.py 不另加校验，合法取值随日志尾部回到入口	docs/implement-qwen3-32b-20261208.md 5.2 第 2 条与 Q2	已实施
+2026-12-09T11:45:00	S3	T2 偏差：真模型 KV 区用例在 64 层的末层超出容差，不改阈值也不改用例，转 U5	实测不是代码缺陷也不是索引错误：HF 自带的 eager 与 sdpa 两种注意力在末层同样过不了这个容差；需求 R8 写明不成立时给出实测分布并转 U5、不得自行放宽阈值	docs/implement-qwen3-32b-20261208.md Q8	待拍板
+2026-12-09T11:45:00	S3	T2 偏差：llama2 7B 全量回归本轮按用户指示不重跑，已有的 47 通过 1 失败如实并列记录	用户指示记为未执行；失败项是一个间距 0.0625 的近打平位翻转，单独重跑通过，驱动生成的镜像路径轨迹与基线逐位相同	docs/implement-qwen3-32b-20261208.md Q9	待追认
+2026-12-09T13:36:47	S3	Q8 拍板（方案 C）：Qwen3-32B 真模型 KV 区用例改用专用容差 atol=0.24、rtol=2e-2，llama2 的容差不变	用户批准：64 层 fp16 累积舍入的实测分布，末层 V 区最大绝对偏差编排器对 HF 0.2544、PyTorch fp16 对 fp32 0.2342、HF eager 对 sdpa 0.3828；改后真模型用例 9 项全部通过	docs/implement-qwen3-32b-20261208.md Q8 与 5.2；tmp/qwen3-impl-logs/closing-qwen3_32b_tests.log	已拍板
+2026-12-09T13:47:58	W0	任务 worktree 就绪	每仓一个任务级 worktree，子任务不建	flagos-pim-compiler:main@ce24616; genesim:fjg-dev@20f4334; FlagTree:develop@a53187033	ok
+2026-12-09T14:09:25	review	round 1 评审完成	评审-修复自动迭代	review-qwen3-32b-20261209-round01.md	严重 0｜高 0｜中 3｜低 1
+2026-12-09T14:30:34	S4	阶段失败安全暂停	FlowStop/LoopStop	/home/jgfeng/.cache/devflow/runs/qwen3-32b/20261209-134758-432769	S4 评审修复迭代未通过（loop.py 退出码 1）；各轮报告见 /data2/jgfeng_data2/ywci/flagos-pim-compiler/docs，运行记录见 run 目录与 loop 汇总
+2026-12-09T14:30:58	watchdog	看门狗结束	心跳/存活性监控，无事故	watchdog-report-qwen3-32b.md	ok
+2026-12-09T16:30:04	W0	任务 worktree 就绪	每仓一个任务级 worktree，子任务不建	flagos-pim-compiler:main@ce24616; genesim:fjg-dev@20f4334; FlagTree:develop@a53187033	ok
+2026-12-09T16:41:20	review	round 2 评审完成	评审-修复自动迭代	review-qwen3-32b-20261209-round02.md	严重 0｜高 1｜中 3｜低 1
+2026-12-09T18:39:46	S4	阶段失败安全暂停	FlowStop/LoopStop	/home/jgfeng/.cache/devflow/runs/qwen3-32b/20261209-163004-586804	S4 评审修复迭代未通过（loop.py 退出码 1）；各轮报告见 /data2/jgfeng_data2/ywci/flagos-pim-compiler/docs，运行记录见 run 目录与 loop 汇总
+2026-12-09T18:40:04	watchdog	看门狗结束	心跳/存活性监控，无事故	watchdog-report-qwen3-32b.md	ok
+2026-12-09T22:44:01	W0	任务 worktree 就绪	每仓一个任务级 worktree，子任务不建	flagos-pim-compiler:main@ce24616; genesim:fjg-dev@20f4334; FlagTree:develop@a53187033	ok
+2026-12-09T22:59:20	review	round 3 评审完成	评审-修复自动迭代	review-qwen3-32b-20261209-round03.md	严重 0｜高 0｜中 2｜低 2
+2026-12-10T01:57:50	S4	round 2 评审修复的取舍补记：独立放置导出缺核映射时取“由导出器补出映射”，不取“提前拒绝”	设计 3.2 与 7.2 的命令链要求独立导出的产物被 run_all.sh 直接消费，提前拒绝要改设计 7.2 的命令；带方案而没用满核的入口在第 3 轮补齐	docs/implement-qwen3-32b-20261208.md I18、7.1 R2-1 与 R3-3	已实施
+2026-12-10T01:57:50	S4	round 3 问题 1：用 tests/conftest.py 的自动夹具恢复 sys.path，不把跨仓用例改成子进程，也不改既有用例	同一文件里既有的用例有同样写法且不得修改，只改新增用例时整文件串行运行仍失败；夹具只恢复排在本仓根目录之前的部分，追加在末尾是 tune/_genesim.py 的既有做法	docs/implement-qwen3-32b-20261208.md I23、7.2	已实施
+2026-12-10T01:57:50	S4	round 3 问题 3：CEVA 下带方案的导出也在装载权重之前核对用满全部核，导出函数里的核对保留为无条件	设计 4.10 写明 CEVA 整核一对一要求策略用满 64 台 DPU；调优器带着自带映射直接调用导出函数	docs/implement-qwen3-32b-20261208.md I24、7.1 R3-3、7.2	已实施
+2026-12-10T01:57:50	S4	T1 偏差：--skip-simulation 接线检查与 1 请求探路仿真用 --log-dir，两条独立放置导出用 --ir 与 --out-dir，都指到仓库外目录	缺省位置是 12-09 全流程运行的留证目录与共享的 models/，照缺省执行会覆盖留证	docs/implement-qwen3-32b-20261208.md 5.2 与 Q11	待追认
+2026-12-10T01:57:50	S4	收尾脚本的一条命令被换行拆开，llama2 的三个共享产物被覆盖后从备份恢复	留证执行器把跨行写成的命令串交给 bash -c；三个文件从 backup-r02-before 用 cp -p 恢复，收尾前后 20 个指纹相同	docs/implement-qwen3-32b-20261208.md I27；tmp/qwen3-impl-logs/r03/fingerprints-after-r03.txt	已恢复
+2026-12-10T01:57:50	S4	Q9 关闭：llama2 7B 全量回归在第 2、3 轮评审修复收尾各有一次干净结果，都是 48 通过、0 失败	tests/conftest.py 的夹具对全部用例生效，最终代码上需要一次干净的全量	docs/implement-qwen3-32b-20261208.md 4.3 与 Q9	已关闭
+2026-12-10T02:04:47	fix	round 3 修复完成	评审-修复自动迭代	implement-qwen3-32b-20261208.md	status=OK
+2026-12-10T03:09:52	S4	评审修复迭代通过	阻塞级清零后修完剩余问题	loop-config=loop-config.toml	ok；技术文档已生成
+2026-12-10T03:09:52	flow	全流程完成	一键 prompt→需求→设计→TDD→评审→技术文档	/home/jgfeng/.cache/devflow/runs/qwen3-32b/20261209-224401-1182749	ok
+2026-12-10T03:10:02	watchdog	看门狗结束	心跳/存活性监控，无事故	watchdog-report-qwen3-32b.md	ok

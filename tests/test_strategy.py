@@ -6,9 +6,16 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
+from torch.fx import Graph, GraphModule, Node
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from contracts.graph_meta import SPEC_META_KEY
+from contracts.partition_plan import PartitionPlan
+from contracts.pim_tensor_spec import Placement
+from graph.partition import partition_graph
+from graph.spec_prop import propagate_specs
 from graph.strategy import (
     LLAMA_WEIGHT_RULES,
     ShardStrategy,
@@ -20,6 +27,11 @@ from graph.strategy import (
 # Llama-2-7B 结构参数。
 LLAMA2_7B = dict(
     num_heads=32, num_kv_heads=32, intermediate_size=11008, vocab_size=32000, num_layers=32
+)
+
+# Qwen3-32B 结构参数：8 个 KV 头服务 64 个查询头。
+QWEN3_32B = dict(
+    num_heads=64, num_kv_heads=8, intermediate_size=25600, vocab_size=151936, num_layers=64
 )
 
 
@@ -235,3 +247,113 @@ def test_llama_strategy_with_replicas_names_and_formats() -> None:
     assert dipped.dpus_of_stage(0) == (0, 1)
     text = format_strategy(dipped, 32)
     assert "DP 副本 ×2（物理 16 DPU" in text
+
+
+# --- Qwen3：逐头归一化权重的 replicate 规则与 Qwen3-32B 的策略枚举 --------------------
+
+
+def test_per_head_norm_weights_are_registered_as_replicate() -> None:
+    """q_norm 与 k_norm 按名登记为 replicate，原有 8 条规则一字未改。"""
+    assert LLAMA_WEIGHT_RULES[:8] == (
+        ("q_proj.weight", "col"),
+        ("k_proj.weight", "col"),
+        ("v_proj.weight", "col"),
+        ("o_proj.weight", "row"),
+        ("gate_proj.weight", "col"),
+        ("up_proj.weight", "col"),
+        ("down_proj.weight", "row"),
+        ("lm_head.weight", "col"),
+    )
+    assert LLAMA_WEIGHT_RULES[8:] == (
+        ("q_norm.weight", "replicate"), ("k_norm.weight", "replicate"))
+
+    strategy = llama_strategy(8, num_stages=2, **LLAMA2_7B)
+    assert strategy.match("model.layers.0.self_attn.q_norm.weight") == "replicate"
+    assert strategy.match("model.layers.0.self_attn.k_norm.weight") == "replicate"
+    # 整层的归一化权重不登记，仍由切分传播的默认分支复制。
+    assert strategy.match("model.layers.0.input_layernorm.weight") is None
+
+
+def _per_head_norm_graph() -> tuple[GraphModule, dict[str, Node]]:
+    """两层各有一个 [head_dim] 权重，被逐元素乘法而不是 linear 消费。"""
+    graph = Graph()
+    mod = torch.nn.Module()
+    mod.model = torch.nn.Module()
+    weights: dict[str, Node] = {}
+    outputs = []
+    blocks = []
+    for layer, norm in ((0, "q_norm"), (1, "k_norm")):
+        block = torch.nn.Module()
+        block.self_attn = torch.nn.Module()
+        setattr(block.self_attn, norm, torch.nn.Module())
+        getattr(block.self_attn, norm).register_buffer("weight", torch.empty(4))
+        blocks.append(block)
+        x = graph.placeholder(f"x{layer}")
+        weight = graph.get_attr(f"model.layers.{layer}.self_attn.{norm}.weight")
+        out = graph.call_function(torch.ops.aten.mul.Tensor, (x, weight))
+        x.meta["val"] = torch.empty(1, 2, 4)
+        weight.meta["val"] = torch.empty(4)
+        out.meta["val"] = torch.empty(1, 2, 4)
+        weights[norm] = weight
+        outputs.append(out)
+    graph.output(tuple(outputs))
+    mod.model.layers = torch.nn.ModuleList(blocks)
+    return GraphModule(mod, graph), weights
+
+
+def test_per_head_norm_weight_is_copied_to_every_dpu_of_its_stage() -> None:
+    """q_norm 不被 linear 消费：登记 replicate 后仍复制到所在流水段的每台 DPU。"""
+    gm, weights = _per_head_norm_graph()
+    partition_graph(gm)
+
+    propagate_specs(gm, ShardStrategy(
+        name="tp2_pp2", num_dpus=4, num_stages=2,
+        weight_rules=(("q_norm.weight", "replicate"), ("k_norm.weight", "replicate"))))
+
+    for norm, dpus in (("q_norm", [0, 1]), ("k_norm", [2, 3])):
+        spec = weights[norm].meta[SPEC_META_KEY]
+        assert spec.placement == Placement("Replicate")
+        assert sorted(spec.shard_map) == dpus
+        assert spec.residency == "pinned"
+        assert all(det.local_shape == (4,) for det in spec.shard_map.values())
+
+
+def test_replicate_weight_consumed_by_linear_is_rejected() -> None:
+    """登记为 replicate 的权重被 linear 消费时报错，不能当成行切权重切开。"""
+    graph = Graph()
+    x = graph.placeholder("x")
+    w = graph.get_attr("w")
+    y = graph.call_function(torch.ops.aten.linear.default, (x, w))
+    graph.output(y)
+    mod = torch.nn.Module()
+    mod.register_buffer("w", torch.empty(4, 4))
+    gm = GraphModule(mod, graph)
+    x.meta["val"] = torch.empty(1, 4)
+    w.meta["val"] = mod.get_buffer("w")
+    y.meta["val"] = torch.empty(1, 4)
+    partition_graph(gm)
+
+    with pytest.raises(ValueError, match="登记为 replicate，不能被 linear 消费"):
+        propagate_specs(gm, ShardStrategy(
+            name="tp2", num_dpus=2, weight_rules=(("w", "replicate"),)))
+
+
+def test_partition_plan_accepts_replicate_and_rejects_unknown_modes() -> None:
+    """方案里的切分规则同样认 replicate，名单外的取值仍被拒绝。"""
+    plan = PartitionPlan(num_dpus=4, num_stages=2,
+                         weight_rules=(("q_norm.weight", "replicate"),
+                                       ("q_proj.weight", "col")))
+    assert PartitionPlan.from_payload(plan.to_payload()).weight_rules == plan.weight_rules
+
+    with pytest.raises(ValueError, match="切分方向 'diagonal' 不合法"):
+        PartitionPlan(num_dpus=4, num_stages=2, weight_rules=(("w", "diagonal"),))
+
+
+def test_llama_strategies_enumerates_four_points_for_qwen3_32b() -> None:
+    """Qwen3-32B / 64 DPU：8 个 KV 头限定张量并行最宽到 8，没有纯张量这一档。"""
+    strategies = llama_strategies(64, **QWEN3_32B)
+
+    assert [s.name for s in strategies] == ["tp8_pp8", "tp4_pp16", "tp2_pp32", "tp1_pp64"]
+    assert [(s.num_stages, s.tp_width) for s in strategies] == [(8, 8), (16, 4), (32, 2), (64, 1)]
+    with pytest.raises(ValueError, match="num_kv_heads=8 不能被 tp_width=16 整除"):
+        llama_strategy(64, num_stages=4, **QWEN3_32B)

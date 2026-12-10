@@ -9,6 +9,7 @@ import torch
 from torch.fx import GraphModule
 
 from comm.plan import build_comm_plan
+from contracts.compile_slots import head_dim_of
 from contracts.dtypes import WeightResidency
 from contracts.graph_meta import SPEC_META_KEY
 from contracts.op_contract import DpuShard, PIMHardwareConfig
@@ -91,6 +92,22 @@ def causal_mask_of(seq_len: int, dtype: torch.dtype = torch.float16) -> torch.Te
     mask = torch.zeros(1, 1, seq_len, seq_len, dtype=dtype)
     mask.masked_fill_(blocked, torch.finfo(dtype).min)
     return mask
+
+
+def load_causal_lm(model_dir, *, dtype=torch.float16):
+    """按 config.json 的 architectures 选模型类，按 dtype 装载权重并切到推理模式。
+
+    bf16 权重在这一步转成 fp16：numpy 没有 bf16，下游的内核与类型集合只收 fp16 与 fp32。
+    """
+    from transformers import AutoConfig, LlamaForCausalLM, Qwen3ForCausalLM
+
+    classes = {"LlamaForCausalLM": LlamaForCausalLM, "Qwen3ForCausalLM": Qwen3ForCausalLM}
+    architecture = (AutoConfig.from_pretrained(model_dir).architectures or [None])[0]
+    if architecture not in classes:
+        raise ValueError(
+            f"模型目录 {model_dir} 的 architectures 是 {architecture!r}，"
+            f"未登记的模型类，可选值：{sorted(classes)}")
+    return classes[architecture].from_pretrained(model_dir, dtype=dtype).eval()
 
 
 def export_annotated_graph(
@@ -294,13 +311,17 @@ def compile_llama2(
     # 切分传播看到的必须是优化后的图，否则分块拆出的子节点没有布局。
     # 没有流水并行时各层在同一组 DPU 上，各层重复的形状类算子可以合并。
     single_stage = strategy.num_stages == 1
+    # 分块还要遵守设备编译器的 DMA 对齐，切出的块才编得出 pim mlir。
     optimize_graph(prefill_gm, wram_bytes=hardware.wram_bytes_per_dpu,
-                   tp_width=strategy.tp_width, merge_shape_ops=single_stage)
+                   tp_width=strategy.tp_width, merge_shape_ops=single_stage,
+                   dma_align=hardware.dma_align)
     optimize_graph(decode_gm, wram_bytes=hardware.wram_bytes_per_dpu,
-                   tp_width=strategy.tp_width, merge_shape_ops=single_stage)
+                   tp_width=strategy.tp_width, merge_shape_ops=single_stage,
+                   dma_align=hardware.dma_align)
     if per_slot_gm is not None:
         optimize_graph(per_slot_gm, wram_bytes=hardware.wram_bytes_per_dpu,
-                       tp_width=strategy.tp_width, merge_shape_ops=single_stage)
+                       tp_width=strategy.tp_width, merge_shape_ops=single_stage,
+                       dma_align=hardware.dma_align)
 
     prefill_edges = propagate_specs(prefill_gm, strategy, weight_residency=weight_residency)
     decode_edges = propagate_specs(decode_gm, strategy, weight_residency=weight_residency)
@@ -315,7 +336,7 @@ def compile_llama2(
     if per_slot_gm is not None:
         fuse_linear_activation(per_slot_gm, per_slot_edges)
 
-    head_dim = cfg.hidden_size // cfg.num_attention_heads
+    head_dim = head_dim_of(cfg)
     kv_specs = kv_specs_from_strategy(
         prefill_gm,
         strategy,

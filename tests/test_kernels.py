@@ -276,12 +276,181 @@ def test_sdpa_uses_the_mask_operand_not_a_recomputed_one() -> None:
                         "head_dim": 8, "num_slots": 1,
                         "heads": [{"head": 0, "dpu": 0,
                         "k_off": 1 << 18, "v_off": 1 << 19, "row": 8 * 4,
-                        "slot_stride": 0}]}})
+                        "slot_stride": 0, "q_heads": [0]}]}})
 
     causal_out = run(causal)
     blocked_out = run(blocked)
     assert not np.allclose(causal_out, blocked_out), (
         "全遮挡掩码与因果掩码给出了同一个结果：图上的掩码没被用到")
+
+
+# 分数与 softmax 落在 fp16 上而参考是 fp32，实测最大偏差在 5e-4 以内。
+_SDPA_ATOL = 2e-3
+
+
+def _kv_entries(q_heads_by_kv: list[list[int]]) -> tuple[list[dict], dict[tuple[int, str], int]]:
+    """给每个 KV 头搭一条命令条目，返回 (条目, {(KV 头, "k" 或 "v"): 缓存基址})。"""
+    bases = {(kv_head, which): ((1 + 2 * kv_head + (which == "v")) << 16)
+             for kv_head in range(len(q_heads_by_kv)) for which in ("k", "v")}
+    entries = [
+        {"head": kv_head, "dpu": 0, "k_off": bases[(kv_head, "k")],
+         "v_off": bases[(kv_head, "v")], "row": 8 * 4, "slot_stride": 0,
+         "q_heads": q_heads}
+        for kv_head, q_heads in enumerate(q_heads_by_kv)
+    ]
+    return entries, bases
+
+
+def _sdpa_payload(entries: list[dict]) -> dict:
+    return {"sdpa": {"np_dtype": "float32", "layer": 0, "max_seq": 4,
+                     "head_dim": 8, "num_slots": 1, "heads": entries}}
+
+
+def _sdpa_backend() -> NumpyBackend:
+    backend = NumpyBackend(NumpyBackendConfig(num_dpus=1, mram_bytes_per_dpu=1 << 20))
+    register_all(backend)
+    return backend
+
+
+def _sdpa_step(backend: NumpyBackend, pos: int, q, k, v, payload: dict):
+    """在位置 pos 上跑一步 decode（tq=1）：先写当前 K/V 行，再对全部历史做注意力。"""
+    backend.reset_events()
+    backend.bind_inputs({}, pos=pos)
+    return _run(backend, str(torch.ops.aten.scaled_dot_product_attention.default),
+                ["tensor"] * 3, [q.shape, k.shape, v.shape], [q, k, v], q.shape,
+                dtype="float32", extra_payload=payload)
+
+
+def test_sdpa_kernel_follows_q_heads_for_grouped_query_attention() -> None:
+    """分组查询注意力：每个 KV 头服务的查询头由 payload 的 `q_heads` 给出。
+
+    2 个 KV 头各服务 2 个查询头，逐个位置跑 4 步 decode，历史行都由内核在
+    前几步自己写入。k、v 按图上的形态有 4 行（每个查询头一行），参考里查询头
+    只用所属 KV 头的那一行，即组内第一个查询头的 K/V。
+    """
+    head_dim, max_seq = 8, 4
+    entries, bases = _kv_entries([[0, 1], [2, 3]])
+    payload = _sdpa_payload(entries)
+    backend = _sdpa_backend()
+    rng = np.random.default_rng(6)
+    k_hist = np.zeros((2, max_seq, head_dim), dtype=np.float32)
+    v_hist = np.zeros((2, max_seq, head_dim), dtype=np.float32)
+    for pos in range(max_seq):
+        q = rng.standard_normal((1, 4, 1, head_dim)).astype(np.float32)
+        k = rng.standard_normal((1, 4, 1, head_dim)).astype(np.float32)
+        v = rng.standard_normal((1, 4, 1, head_dim)).astype(np.float32)
+        out = _sdpa_step(backend, pos, q, k, v, payload)
+        for kv_head in range(2):
+            k_hist[kv_head, pos] = k[0, 2 * kv_head, 0]
+            v_hist[kv_head, pos] = v[0, 2 * kv_head, 0]
+        ref = np.zeros((4, head_dim), dtype=np.float32)
+        for q_head in range(4):
+            keys, values = k_hist[q_head // 2, :pos + 1], v_hist[q_head // 2, :pos + 1]
+            scores = keys @ q[0, q_head, 0] / np.sqrt(head_dim)
+            weights = np.exp(scores - scores.max())
+            ref[q_head] = (weights / weights.sum()) @ values
+        assert np.allclose(out[0, :, 0], ref, atol=_SDPA_ATOL), (
+            f"位置 {pos}：4 个查询头的输出与参考不一致，最大偏差 "
+            f"{np.abs(out[0, :, 0] - ref).max()}")
+
+    # K/V 行写进了各 KV 头自己的缓存，取的是组内第一个查询头那一行。
+    for kv_head in range(2):
+        for which, hist in (("k", k_hist), ("v", v_hist)):
+            cached = backend.read_local(0, bases[(kv_head, which)],
+                                        (max_seq, head_dim), np.float32)
+            assert np.array_equal(cached, hist[kv_head]), (
+                f"KV 头 {kv_head} 的 {which} 缓存与组内第一个查询头的行不一致")
+
+
+def test_sdpa_kernel_requires_q_heads_in_each_kv_entry() -> None:
+    """`q_heads` 是命令契约的必填字段：条目缺它就直接抛，不按 KV 头下标去猜查询头。"""
+    q = np.zeros((1, 2, 1, 8), dtype=np.float32)
+    backend = _sdpa_backend()
+    with pytest.raises(KeyError):
+        _sdpa_step(backend, 0, q, q, q, _sdpa_payload([
+            {"head": 0, "dpu": 0, "k_off": 1 << 16, "v_off": 2 << 16, "row": 32,
+             "slot_stride": 0}]))
+
+
+def test_sdpa_kernel_matches_torch_when_each_kv_head_serves_one_query_head() -> None:
+    """一个 KV 头只服务一个查询头（`q_heads` 是单元素列表）时与 torch 的注意力一致。"""
+    head_dim, max_seq, num_heads = 8, 4, 2
+    entries, _ = _kv_entries([[0], [1]])
+    payload = _sdpa_payload(entries)
+    backend = _sdpa_backend()
+    rng = np.random.default_rng(7)
+    k_hist = np.zeros((num_heads, max_seq, head_dim), dtype=np.float32)
+    v_hist = np.zeros((num_heads, max_seq, head_dim), dtype=np.float32)
+    for pos in range(max_seq):
+        q = rng.standard_normal((1, num_heads, 1, head_dim)).astype(np.float32)
+        k = rng.standard_normal((1, num_heads, 1, head_dim)).astype(np.float32)
+        v = rng.standard_normal((1, num_heads, 1, head_dim)).astype(np.float32)
+        out = _sdpa_step(backend, pos, q, k, v, payload)
+        k_hist[:, pos], v_hist[:, pos] = k[0, :, 0], v[0, :, 0]
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            torch.from_numpy(q), torch.from_numpy(k_hist[:, :pos + 1]),
+            torch.from_numpy(v_hist[:, :pos + 1])).numpy()
+        assert np.allclose(out, ref, atol=_SDPA_ATOL), (
+            f"位置 {pos}：与 torch 的注意力不一致，最大偏差 {np.abs(out - ref).max()}")
+
+
+def test_sdpa_kv_info_lists_the_query_heads_of_each_kv_head() -> None:
+    """编译期把 KV 布局里“每个 KV 头服务哪些查询头”写进命令 payload。"""
+    from types import SimpleNamespace
+
+    from memory.kv_layout import KVRegionSpec, build_kv_layout
+    from runtime.kernels import sdpa_kv_info
+
+    specs = {}
+    for dpu_id, kv_heads in ((0, [0, 1]), (1, [2, 3])):
+        specs[dpu_id] = build_kv_layout(KVRegionSpec(
+            dpu_id=dpu_id, layers=[0], kv_heads=kv_heads,
+            q_heads_by_kv={head: [2 * head, 2 * head + 1] for head in kv_heads},
+            max_seq=4, head_dim=8, dtype_bytes=2, kv_base=1 << 16), align=64)
+    info = sdpa_kv_info(SimpleNamespace(name="sdpa0"), specs, {"sdpa0": 0},
+                        np.dtype(np.float16))
+    assert [(entry["head"], entry["dpu"], entry["q_heads"])
+            for entry in info["heads"]] == [
+        (0, 0, [0, 1]), (1, 0, [2, 3]), (2, 1, [4, 5]), (3, 1, [6, 7])]
+
+
+def test_concat_kernel_copies_a_single_segment_without_compiling(monkeypatch) -> None:
+    """对齐拼接时这台只持有一段：拼接是恒等拷贝，编译契约要求至少两段。
+
+    只有一段时不编译也不记路由，输出与输入逐元素相同；两段仍走原来的路。
+    """
+    from runtime import kernels
+
+    calls = []
+    real = kernels._compiled_view
+
+    def spy(*args, **kwargs):
+        calls.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(kernels, "_compiled_view", spy)
+    kernels.reset_route_counts()
+    backend = _backend()
+    register_all(backend)
+    cat = str(torch.ops.aten.cat.default)
+    x = np.arange(12, dtype=np.float16).reshape(3, 4)
+
+    out = _run(backend, cat, ["tensor", 1], [x.shape, None], [x], x.shape,
+               dtype="float16")
+    assert np.array_equal(out, x)
+    assert calls == [], f"单段拼接不该编译，实际编译了 {calls}"
+    concat_routes = {key: count for key, count in kernels.route_counts().items()
+                     if key[0] == "concat"}
+    assert concat_routes == {}, f"单段拼接不该记路由，实际 {concat_routes}"
+
+    y = np.arange(12, 24, dtype=np.float16).reshape(3, 4)
+    backend.reset_events()
+    out = _run(backend, cat, ["tensor", "tensor", 1], [x.shape, y.shape, None],
+               [x, y], (3, 8), dtype="float16")
+    assert np.array_equal(out, np.concatenate([x, y], axis=1))
+    assert calls == ["concat"], f"两段拼接应编译一次，实际 {calls}"
+    assert sum(count for key, count in kernels.route_counts().items()
+               if key[0] == "concat") == 1, kernels.route_counts()
 
 
 def test_view_ops_reach_the_compiler(monkeypatch) -> None:

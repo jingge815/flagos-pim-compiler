@@ -79,6 +79,9 @@ def _measure(
             )
         else:
             recipe = recipes["GEMM"](point, in_features, out_features)
+    elif op_type == "RMSNORM":
+        # Qwen3 的 q_norm、k_norm 宽度不是 hidden_size，按算子自己的输入宽度发 IR。
+        recipe = recipes[op_type](point, op_dict["input_shapes"][0][1])
     else:
         recipe = recipes[op_type](point)
 

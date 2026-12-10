@@ -1753,6 +1753,153 @@ def test_sidecar_records_compiler_strategy_and_profile_hash(
     assert sidecar["dpu_to_cluster"] == [[0, 0], [0, 1], [0, 2], [0, 3]]
 
 
+def _one_core_ceva_profile():
+    """1 核的 CEVA 画像：整核一对一的契约与 64 核画像相同，1 台 DPU 的小模型就能走完导出。"""
+    from contracts.hardware_profile import load_profile
+
+    return load_profile(
+        REPO_ROOT / "contracts" / "profiles" / "ceva_64core_4e.json").with_fields(
+            name="ceva_1core_test", num_pim_devices=1, clusters_per_device=1)
+
+
+def _tiny_llama_model() -> LlamaForCausalLM:
+    """与 annotated_tiny_llama 同一结构的一层小模型，fp16，供图编译入口装载。"""
+    torch.manual_seed(0)
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float16)
+    try:
+        model = LlamaForCausalLM(LlamaConfig(
+            vocab_size=32000, hidden_size=HIDDEN_SIZE,
+            intermediate_size=INTERMEDIATE_SIZE, num_hidden_layers=1,
+            num_attention_heads=NUM_HEADS, num_key_value_heads=NUM_HEADS,
+            max_position_embeddings=16, bos_token_id=1, eos_token_id=2,
+            pad_token_id=0,
+        )).eval()
+    finally:
+        torch.set_default_dtype(previous)
+    return model
+
+
+@pytest.mark.xdist_group("placement-export-cross-repo")
+def test_ceva_dpu_to_cluster_follows_the_genesim_one_to_one_plan() -> None:
+    """不带方案时的核映射与 GeneSim 整核方案同一规则；其他画像不要求映射；没用满核就拒绝。"""
+    import importlib.util
+
+    from contracts.hardware_profile import load_profile
+    from genesim_bridge.paths import genesim_root
+    from genesim_bridge.placement_export import ceva_dpu_to_cluster
+
+    ceva = load_profile(REPO_ROOT / "contracts" / "profiles" / "ceva_64core_4e.json")
+    strategy = llama_strategy(
+        64, num_stages=8, num_heads=8, num_kv_heads=8,
+        intermediate_size=INTERMEDIATE_SIZE, vocab_size=32000, num_layers=8)
+    assert strategy.name == "tp8_pp8"
+    assert ceva_dpu_to_cluster(ceva, strategy) == tuple(
+        divmod(dpu_id, 8) for dpu_id in range(64))
+
+    # 与 GeneSim 整核方案（export_fixed_pu_mapping.py）产出的映射逐项相同。
+    spec = importlib.util.spec_from_file_location(
+        "genesim_export_fixed_pu_mapping",
+        genesim_root() / "scripts" / "export_fixed_pu_mapping.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    plan_mapping, _ = module.build_mapping(
+        64, 8, (8, 8, 1), None, ceva.cluster_memory_bytes,
+        ceva.tensor_pu_memory_bytes, one_to_one=True)
+    assert [list(pair) for pair in ceva_dpu_to_cluster(ceva, strategy)] == [
+        list(pair) for pair in plan_mapping]
+
+    generic = load_profile(REPO_ROOT / "contracts" / "profiles" / "generic.json")
+    assert ceva_dpu_to_cluster(generic, strategy) is None
+    assert ceva_dpu_to_cluster(None, strategy) is None
+    partial = llama_strategy(
+        8, num_stages=1, num_heads=8, num_kv_heads=8,
+        intermediate_size=INTERMEDIATE_SIZE, vocab_size=32000, num_layers=8)
+    with pytest.raises(ValueError, match="用满全部核"):
+        ceva_dpu_to_cluster(ceva, partial)
+
+
+@pytest.mark.xdist_group("placement-export-cross-repo")
+def test_standalone_export_under_ceva_carries_a_consumable_mapping(tmp_path) -> None:
+    """CEVA 画像下不带方案的导出：产物带一对一核映射，精化与严格运行清单的校验都能通过。
+
+    设计 7.2 的独立放置导出与 `run_full_pipeline.py --no-pu-mapping` 都走这条路；
+    修复前产物没有 `dpu_to_cluster`，CEVA 精化在校验处直接拒绝。
+    """
+    from genesim_bridge.paths import genesim_root
+    from genesim_bridge.placement_export import export_placement_for_strategy
+    from genesim_bridge.refine_profile import verify_placement_contract
+
+    profile = _one_core_ceva_profile()
+    strategy = llama_strategy(
+        1, num_stages=1, num_heads=NUM_HEADS, num_kv_heads=NUM_HEADS,
+        intermediate_size=INTERMEDIATE_SIZE, vocab_size=32000, num_layers=1)
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    result = export_placement_for_strategy(
+        _tiny_llama_model(), ir_path, tmp_path / "standalone",
+        strategy=strategy, hw=profile.to_hw_budget(),
+        hardware=profile.to_pim_hardware_config(1, 4),
+        prefill_seq_len=16, max_seq=32, profile=profile,
+        measure_kernel_tiles=False)
+
+    sidecar = json.loads(result.sidecar.read_text())
+    assert sidecar["dpu_to_cluster"] == [[0, 0]]
+    assert json.loads(result.partition_plan.read_text())["dpu_to_cluster"] == [[0, 0]]
+    # CEVA 精化测量之前跑的就是这一道校验。
+    verify_placement_contract(profile, sidecar)
+    # 严格运行清单对映射的校验与精化相同。
+    root = str(genesim_root() / "src")
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from run_manifest import _verify_strict_compile_request
+
+    _verify_strict_compile_request(
+        sidecar, None, require_one_to_one=True, strict=True,
+        num_devices=1, clusters_per_device=1)
+
+    # 方案文件没带映射时同样补出：CEVA 产物是否带映射不取决于方案的新旧。
+    from contracts.partition_plan import PartitionPlan
+
+    legacy = PartitionPlan(num_dpus=1, num_stages=1, weight_rules=())
+    result = export_placement_for_strategy(
+        _tiny_llama_model(), ir_path, tmp_path / "legacy-plan",
+        strategy=strategy, plan=legacy, hw=profile.to_hw_budget(),
+        hardware=profile.to_pim_hardware_config(1, 4),
+        prefill_seq_len=16, max_seq=32, profile=profile,
+        measure_kernel_tiles=False)
+    assert json.loads(result.sidecar.read_text())["dpu_to_cluster"] == [[0, 0]]
+
+    # 调优器自带核映射：策略没用满画像的全部核时，导出函数同样拒绝，不因方案带了映射而跳过。
+    from contracts.hardware_profile import load_profile
+
+    ceva = load_profile(REPO_ROOT / "contracts" / "profiles" / "ceva_64core_4e.json")
+    with pytest.raises(ValueError, match="用满全部核"):
+        export_placement_for_strategy(
+            _tiny_llama_model(), ir_path, tmp_path / "tuner-partial",
+            strategy=strategy, plan=PartitionPlan(
+                num_dpus=1, num_stages=1, weight_rules=(),
+                dpu_to_cluster=((0, 0),)),
+            hw=ceva.to_hw_budget(), hardware=ceva.to_pim_hardware_config(1, 4),
+            prefill_seq_len=16, max_seq=32, profile=ceva,
+            measure_kernel_tiles=False)
+
+
+@pytest.mark.xdist_group("placement-export-cross-repo")
+def test_cross_repo_tests_leave_this_repo_importable() -> None:
+    """同进程调用 GeneSim 代码的用例跑过之后，本仓的 backend.dpu_sdk 仍要能导入。
+
+    GeneSim 也有一个 backend 包；它的 src 若留在 sys.path 的本仓根目录之前，这里就会
+    导入到另一个包，成败取决于用例顺序。与上面两条跨仓用例同组，三条在同一台 worker
+    上先后执行。
+    """
+    import importlib
+
+    backend = importlib.import_module("backend")
+    assert Path(backend.__file__).resolve().parent == REPO_ROOT / "backend"
+    importlib.import_module("backend.dpu_sdk")
+
+
 def test_placement_export_prepares_fusion_before_sidecar(annotated_tiny_llama, tmp_path) -> None:
     """放置导出入口应先运行图融合，sidecar 才能带上融合清单。"""
     from scripts.export_pp_placement import _fuse_for_placement
