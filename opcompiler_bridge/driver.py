@@ -148,7 +148,8 @@ def _tool_content_digest() -> str:
     # 降级 pass 编进两份产物：`triton-opt` 给离线编译用，`libtriton.so` 是
     # 进程内实际加载的那份。只盯其中一个，另一个被单独重编时缓存不会失效，
     # 运行时就会拿旧内核的产物去对拍。
-    for tool in (triton_opt_path(), _loaded_libtriton()):
+    for tool in (triton_opt_path(), _loaded_libtriton(),
+                 _mlir_translate(), _gcc()):
         if tool is not None and tool.is_file():
             digest.update(tool.read_bytes())
     return digest.hexdigest()
@@ -174,7 +175,8 @@ def _bundle_identity_fingerprint() -> str:
     for name in _FINGERPRINT_SOURCE_FILES:
         digest.update(
             _content_digest(Path(__file__).with_name(name)).encode())
-    for tool in (triton_opt_path(), _loaded_libtriton()):
+    for tool in (triton_opt_path(), _loaded_libtriton(),
+                 _mlir_translate(), _gcc()):
         if tool is not None and tool.is_file():
             digest.update(_content_digest(tool).encode())
     return digest.hexdigest()[:16]

@@ -34,11 +34,12 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.architectures import architecture_of
+from contracts.hardware_profile import HardwareProfile, load_profile
 from contracts.partition_plan import PartitionPlan
 from genesim_bridge.paths import genesim_models_dir, llama2_7b_model_dir
 from genesim_bridge.placement_export import (
     count_sidecar_classes,
-    export_placement_for_strategy,
+    export_placement_to_genesim,
 )
 from graph.strategy import (
     format_strategy,
@@ -46,15 +47,14 @@ from graph.strategy import (
     strategy_from_partition_plan,
 )
 from graph.fuse_pim import fuse_for_pim
-from memory.mem_planner import default_site_capacity
+from memory.mem_planner import HwBudget, default_site_capacity
 from runtime.compile import compile_llama2
 
-# 档位解析与 run_full_pipeline 共用一份实现：两个 CLI 的 --batch 口径单点定义。
-from scripts.run_full_pipeline import parse_batch_list
+from scripts.batch_args import parse_batch_list
 
 # 缺省画像：CEVA 64 核 4e，与 GeneSim 的 conf/ceva_64core_4e.yaml 成对。
 DEFAULT_PROFILE = Path(__file__).resolve().parent.parent / "contracts" / "profiles" / "ceva_64core_4e.json"
-DEFAULT_NUM_TASKLETS = 4
+NUM_TASKLETS = 4
 PREFILL_SEQ_LEN = 16
 MAX_SEQ = 64
 
@@ -153,9 +153,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--per-slot-prefill", action="store_true",
         help=(
-            "执行策略作为编译输入（R25-03）：额外导出 [1,S] 逐槽图并构建 "
-            "B 份槽位平移 prefill 计划，sidecar 记录策略声明；服务 "
-            "pipeline_overlap/weight_reuse 关的逐槽执行策略。缺省合批。"
+            "执行策略作为编译输入（R25-03）：复用同一个动态 prefill 计划，"
+            "sidecar 记录逐槽策略声明；服务 pipeline_overlap/weight_reuse "
+            "关的逐槽执行策略。缺省合批。"
         ),
     )
     parser.add_argument(
@@ -170,7 +170,7 @@ def parse_args() -> argparse.Namespace:
         help="逻辑 DPU 数；缺省取画像的设备数 × 每设备簇数（CEVA 64 核 = 64）。",
     )
     parser.add_argument(
-        "--num-tasklets", type=int, default=DEFAULT_NUM_TASKLETS,
+        "--num-tasklets", type=int, default=NUM_TASKLETS,
         help=(
             "每台 DPU 的 tasklet 数；缺省 4 保持现行为。CEVA 语境的物理锚"
             "（引擎权重共享数/QMAN 组）未确认，锚定前不要改缺省。"
@@ -264,6 +264,9 @@ def resolve_strategy(
     宽度由同一份规则判定。非法方案在这里明确失败，合法方案不会被静默替换。
     """
     shard_kwargs = arch.widths(hf_config)
+    # replicas 是 DP 副本维（缺省 1 等价无副本现状）；本文件 CLI 自带该参，
+    # 编排线内联调用时未暴露，按缺省 1 处理。
+    replicas = getattr(args, "replicas", 1)
     plan: PartitionPlan | None = None
     if args.partition_plan:
         # GeneSim 给定切分方案：段数和 DPU 数由方案决定，命令行不再参与。
@@ -282,9 +285,9 @@ def resolve_strategy(
                 f"提示: 方案标注的 model_id={plan.model_id!r} 与本次加载的模型目录"
                 f"（{model_dir}）看起来不一致，请确认没有张冠李戴。"
             )
-        if args.replicas > 1 and args.replicas != plan.replicas:
+        if replicas > 1 and replicas != plan.replicas:
             raise SystemExit(
-                f"--replicas={args.replicas} 与方案声明的 replicas="
+                f"--replicas={replicas} 与方案声明的 replicas="
                 f"{plan.replicas} 不一致；请重新生成方案或改用方案的副本数"
             )
         strategy = strategy_from_partition_plan(plan, **shard_kwargs)
@@ -292,7 +295,7 @@ def resolve_strategy(
         print(f"切分方案来自 {args.partition_plan}（source={plan.source or '未标注'}）")
     else:
         strategy = llama_strategy(
-            args.num_dpus, num_stages=args.num_stages, replicas=args.replicas,
+            args.num_dpus, num_stages=args.num_stages, replicas=replicas,
             **shard_kwargs,
         )
         num_dpus = args.num_dpus
@@ -335,20 +338,6 @@ def export_compiled(compiled, strategy, *, artifact: str, ir_path: Path,
         hw_budget=hw,
         emit_whole_graph=emit_whole_graph,
     )
-    # 开关开启时逐槽主机计划必须真实生成（生产链证据，不是只写声明）。
-    if args.per_slot_prefill:
-        slots = max(args.batch)
-        plans = result.compiled.per_slot_prefill if result.compiled else None
-        if slots > 1 and (plans is None or len(plans) != slots):
-            raise SystemExit(
-                f"--per-slot-prefill 开启但没有生成 {slots} 份逐槽主机计划"
-                f"（got {0 if plans is None else len(plans)}）：逐槽编译没有"
-                "贯穿到 compile_llama2，产物不完整。")
-        print(f"逐槽 prefill 主机计划: {0 if plans is None else len(plans)} 份"
-              f"（slots={slots}）")
-    out_ir = result.placed_ir
-    sidecar_path = result.sidecar
-    sidecar = json.loads(sidecar_path.read_text())
 
     # 按 stage 汇总，便于肉眼核对流水段和 DPU 的对应关系。一个 GEMM 可能切在多台
     # DPU 上（TP 宽度 > 1），每台参与的 DPU 都记一次，而不是只数代表 DPU。

@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from scripts.run_full_pipeline import SweepRun, aggregate_batch_report, parse_batch_list
+from scripts.run_full_pipeline_ceva import SweepRun, aggregate_batch_report, parse_batch_list
 
 # 扫参用例的临时场景 conf 文件名（主流程里由 resolve_scenario 从画像解析）。
 SWEEP_CONF = "ceva_64core_4e.yaml"
@@ -48,7 +48,7 @@ def _metrics(wall: float, busy: float, wait: float, sync: float,
     wait 参数按「组内争用」解释、sync 为余项，与 genesim 侧四项口径一致；
     链路三字段与 result_schema 按当前产物形状携带（口径门禁的判据集）。
     """
-    from scripts.run_full_pipeline import BATCH_METRICS_RESULT_SCHEMA
+    from scripts.run_full_pipeline_ceva import BATCH_METRICS_RESULT_SCHEMA
 
     return {
         "group_size": 0,
@@ -100,7 +100,7 @@ def test_batch_parser_single_source(monkeypatch) -> None:
     sys.modules[spec.name] = cli
     spec.loader.exec_module(cli)
 
-    from scripts import run_full_pipeline as fp
+    from scripts import run_full_pipeline_ceva as fp
 
     assert cli.parse_batch_list is fp.parse_batch_list
     # 两入口校验同口径：argparse 侧非法档位（非纯数字如 +4）按同一实现拒绝。
@@ -221,7 +221,7 @@ def test_tier_capacity_status_hard_fails_and_alarms(tmp_path) -> None:
     里不存在的键，缺字段构造性得 0、零溢出恒「通过」。修复后：缺档/缺字段
     硬失败；非零溢出样例触发报警（硬失败），零溢出样例才通过。
     """
-    from scripts.run_full_pipeline import (
+    from scripts.run_full_pipeline_ceva import (
         StepFailed, assert_tier_capacity_no_overflow, tier_capacity_status)
 
     # 真实形态样例（final2 b4g1 同构）：fits=true、零溢出 → 通过。
@@ -450,7 +450,7 @@ def test_closed_batch_trace_synthesis(tmp_path) -> None:
     """closed batch trace：首请求复制 n 份，等长、id 唯一、落 JSON。"""
     import json
 
-    from scripts.run_full_pipeline import write_closed_batch_trace
+    from scripts.run_full_pipeline_ceva import write_closed_batch_trace
 
     source = {
         "description": "src",
@@ -473,7 +473,7 @@ def test_ceva_sim_config_batch_groups(tmp_path) -> None:
     """扫参配置写入组大小/组数/请求数/trace 路径；缺省不写多余键。"""
     import yaml
 
-    from scripts.run_full_pipeline import ceva_sim_config
+    from scripts.run_full_pipeline_ceva import ceva_sim_config
 
     src = tmp_path / "src.yaml"
     src.write_text("scheduler:\n  max_inflight_requests: 1\ntrace:\n  num_requests: 10\n")
@@ -509,7 +509,7 @@ def test_relative_log_dir_smoke(monkeypatch, tmp_path) -> None:
     import yaml
 
     monkeypatch.chdir(tmp_path)
-    from scripts import run_full_pipeline as fp
+    from scripts import run_full_pipeline_ceva as fp
 
     # 模拟 main 的 genesim 分支：相对入口参数 → 归一 → 配置路径绝对。
     log_dir = Path("relsweep").resolve()
@@ -532,7 +532,7 @@ def test_relative_log_dir_smoke(monkeypatch, tmp_path) -> None:
 
 def test_sidecar_tile_m_reader(tmp_path) -> None:
     """逐 B 档读 decode 相位产物的 tile_m（界 1/min(B,tile_m(B)) 逐档取值）。"""
-    from scripts.run_full_pipeline import decode_tile_m_by_batch
+    from scripts.run_full_pipeline_ceva import decode_tile_m_by_batch
 
     sidecar = tmp_path / "placement.json"
     sidecar.write_text(json.dumps({"operators": {
@@ -570,7 +570,7 @@ def _fake_simulate_factory(fail_labels: dict[str, str]):
 
     def simulate(genesim, config, log_dir, *, label, results_dir=None,
                  max_requests=None, **kwargs):
-        from scripts.run_full_pipeline import StepFailed
+        from scripts.run_full_pipeline_ceva import StepFailed
 
         if label in fail_labels:
             raise StepFailed(fail_labels[label])
@@ -587,7 +587,7 @@ def _sweep_env(monkeypatch, tmp_path):
     """搭一个最小扫参环境：临时 genesim conf、假 trace 源、报告落 tmp。"""
     import yaml
 
-    from scripts import run_full_pipeline as fp
+    from scripts import run_full_pipeline_ceva as fp
 
     genesim = tmp_path / "genesim"
     (genesim / "conf").mkdir(parents=True)
@@ -602,7 +602,7 @@ def _sweep_env(monkeypatch, tmp_path):
 def test_sim_config_for_cores_switches_to_128core_sibling(tmp_path) -> None:
     """DP 副本按物理核数换场景 conf：64 核沿用画像同档，128 核取同目录
     同档位的兄弟文件；其余核数、或画像同档 conf 推不出兄弟文件时直接抛。"""
-    from scripts import run_full_pipeline as fp
+    from scripts import run_full_pipeline_ceva as fp
 
     conf = tmp_path / "conf"
     conf.mkdir()
@@ -800,7 +800,7 @@ def test_synthesize_closed_trace_feeds_max_seq(monkeypatch, tmp_path) -> None:
 
 def test_closed_trace_max_seq_derivation() -> None:
     """容量口径 max_seq = 首请求 seq_len + output_length；非法长度抛。"""
-    from scripts.run_full_pipeline import closed_trace_max_seq
+    from scripts.run_full_pipeline_ceva import closed_trace_max_seq
 
     source = {"requests": [{
         "request_id": "t0", "seq_len": 726, "output_length": 69}]}
@@ -812,7 +812,7 @@ def test_closed_trace_max_seq_derivation() -> None:
 
 def test_sweep_default_tiers_cover_tile_m_cap() -> None:
     """--sweep 默认档位 1..32：覆盖内核 tile_m 上限（16）与外推容量墙。"""
-    from scripts.run_full_pipeline import expand_sweep_defaults
+    from scripts.run_full_pipeline_ceva import expand_sweep_defaults
 
     batches, groups = expand_sweep_defaults((4,), (1,))
     assert batches == (1, 2, 4, 8, 16, 32)
@@ -847,7 +847,7 @@ def test_ceva_sim_config_writes_overlap_only_when_given(tmp_path) -> None:
     """显式给出时写 scheduler.pipeline_overlap；缺省不写（经典配置逐字节不变）。"""
     import yaml
 
-    from scripts.run_full_pipeline import ceva_sim_config
+    from scripts.run_full_pipeline_ceva import ceva_sim_config
 
     source = tmp_path / "base.yaml"
     source.write_text(yaml.safe_dump({
@@ -894,7 +894,7 @@ def test_ceva_sim_config_writes_dp_replicas_only_when_given(tmp_path) -> None:
     """显式给出时写 scheduler.dp_replicas；缺省不写（经典配置逐字节不变）。"""
     import yaml
 
-    from scripts.run_full_pipeline import ceva_sim_config
+    from scripts.run_full_pipeline_ceva import ceva_sim_config
 
     source = tmp_path / "base.yaml"
     source.write_text(yaml.safe_dump({
@@ -994,7 +994,7 @@ def test_report_dp_analytical_when_no_replica_runs() -> None:
 
 def test_bcd_export_passes_kv_head_pin_flag(monkeypatch, tmp_path) -> None:
     """--kv-head-pin 入口透传：显式给出时进导出命令，缺省不出现。"""
-    from scripts import run_full_pipeline as fp
+    from scripts import run_full_pipeline_ceva as fp
 
     captured: list[list[str]] = []
 
@@ -1119,7 +1119,7 @@ def test_report_index_marks_old_caliber_rows_from_report_headers(tmp_path) -> No
     改由生成器从各报告自带的警示行读取，旧口径条目行内标「待重扫」
     （round22 起登记条目为 R9/R10）。
     """
-    from scripts.run_full_pipeline import _write_report_index
+    from scripts.run_full_pipeline_ceva import _write_report_index
 
     (tmp_path / "report-b-curve.md").write_text(
         "# batch 扫参汇总报告\n\n"
@@ -1174,7 +1174,7 @@ def test_sweep_labels_replica_tiers_separately(monkeypatch, tmp_path) -> None:
 
 def test_mark_stale_report_rows_flags_overwritten_generation(tmp_path) -> None:
     """产物目录被覆盖后，旧报告对应行显式标注「本行过期」；一致行不动。"""
-    from scripts import run_full_pipeline as fp
+    from scripts import run_full_pipeline_ceva as fp
 
     out_dir = tmp_path / "batch-sweep"
     out_dir.mkdir()
@@ -1212,7 +1212,7 @@ def test_sweep_scope_dimensions_single_source() -> None:
     放置类开关（kv_head_pin）与容量口径覆盖（max_seq 显式给出）都进身份；
     同 (B,G) 点只差这些输入时，口径行与自动名互异——同口径行必同放置语义。
     """
-    from scripts import run_full_pipeline as fp
+    from scripts import run_full_pipeline_ceva as fp
 
     base = dict(batches=(4,), groups_list=(1,), overlap=False, replicas=1,
                 requests=8)
@@ -1294,7 +1294,7 @@ def test_resolve_sim_batches_subset() -> None:
     全档命令按 G 拆分仍超长时，用子集把命令拆短——导出仍按全 --batch 档，
     sidecar 世代不变（K6 口径），只有仿真范围收窄。
     """
-    from scripts import run_full_pipeline as fp
+    from scripts import run_full_pipeline_ceva as fp
 
     batches = (1, 2, 4, 8, 16, 32)
     assert fp.resolve_sim_batches(None, batches) == batches
@@ -1369,7 +1369,7 @@ def test_ceva_sim_config_writes_weight_reuse_only_when_off(tmp_path) -> None:
     """显式给出时写 scheduler.weight_reuse；缺省不写（经典配置逐字节不变）。"""
     import yaml
 
-    from scripts.run_full_pipeline import ceva_sim_config
+    from scripts.run_full_pipeline_ceva import ceva_sim_config
 
     source = tmp_path / "base.yaml"
     source.write_text(yaml.safe_dump({
@@ -1385,7 +1385,7 @@ def test_ceva_sim_config_writes_weight_reuse_only_when_off(tmp_path) -> None:
 
 def test_sweep_scope_dimensions_weight_reuse_identity() -> None:
     """weight_reuse 只在关闭时进口径身份：缺省 coverage 行与现行逐字节一致。"""
-    from scripts.run_full_pipeline import (
+    from scripts.run_full_pipeline_ceva import (
         coverage_line, sweep_scope_dimensions, sweep_scope_name)
 
     default = sweep_scope_dimensions((4,), (1,), overlap=False, replicas=1,
@@ -1477,7 +1477,7 @@ def _tier_with_manifest(tmp_path: Path, name: str) -> Path:
 
 def test_relocate_manifest_rewrites_paths_and_freezes_mlir(tmp_path) -> None:
     """冻结落位：inputs 指本档、pim_mlir 冻成本档内容寻址副本并复验。"""
-    from scripts.run_full_pipeline import relocate_manifest_to_tier
+    from scripts.run_full_pipeline_ceva import relocate_manifest_to_tier
 
     tier = _tier_with_manifest(tmp_path, "b4g1")
     shared = tier / "inputs" / Path(
@@ -1514,7 +1514,7 @@ def test_full_grid_report_rebuild_byte_identical(tmp_path) -> None:
     指本档、MLIR 为本档副本），共享 genesim/results 与算子缓存删除后，
     从各档产物重建的汇总报告与删除前逐字节一致。
     """
-    from scripts.run_full_pipeline import (
+    from scripts.run_full_pipeline_ceva import (
         _artifact_fingerprint, relocate_manifest_to_tier)
 
     tiers = {name: _tier_with_manifest(tmp_path, name)
@@ -1577,7 +1577,7 @@ def test_run_full_pipeline_has_no_unreachable_code() -> None:
 
 def test_bcd_export_passes_per_slot_prefill_flag(monkeypatch, tmp_path) -> None:
     """--per-slot-prefill 入口透传：显式给出时进导出命令，缺省不出现。"""
-    from scripts import run_full_pipeline as fp
+    from scripts import run_full_pipeline_ceva as fp
 
     captured: list[list[str]] = []
 
@@ -1605,7 +1605,7 @@ def test_main_export_includes_per_slot_for_overlap_and_reuse(
         monkeypatch, tmp_path) -> None:
     """执行策略贯穿生产链（R25-03）：--pipeline-overlap / --weight-reuse
     的导出带逐槽编译，缺省不带。"""
-    from scripts import run_full_pipeline as fp
+    from scripts import run_full_pipeline_ceva as fp
 
     captured: list[bool] = []
 
@@ -1651,7 +1651,7 @@ def test_caliber_gate_exempts_deliberate_per_slot_tiers() -> None:
     forward_steps 本就是 slots+output-1，是当期合法执行语义而非旧口径；
     合批档步数异常仍照常降级。
     """
-    from scripts import run_full_pipeline as fp
+    from scripts import run_full_pipeline_ceva as fp
 
     def _per_slot_run(**flags):
         metrics = _metrics(10.0, 8.0, 1.0, 1.0, 1000.0)

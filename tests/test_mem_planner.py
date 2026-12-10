@@ -320,8 +320,8 @@ def test_plan_reports_peak_single_allocation() -> None:
     kv_specs = _kv_specs()
     nodes1, nodes2 = list(gm1.graph.nodes), list(gm2.graph.nodes)
     plan = plan_dpu(0, nodes1, nodes2, kv_specs, hw)
-    # KV 单张量 = max_seq × head_dim × dtype = 8 × 4 × 4 = 128 B。
-    assert plan.peak_allocation_bytes >= 128
+    # KV 单物理块 = kv_slot_tokens × head_dim × dtype = 4 × 4 × 4 = 64 B。
+    assert plan.peak_allocation_bytes >= 64
     assert plan.peak_allocation_bytes < plan.total + 1
     with_kernel = plan_dpu(
         0, nodes1, nodes2, kv_specs, hw, kernel_mram_bytes=4096)

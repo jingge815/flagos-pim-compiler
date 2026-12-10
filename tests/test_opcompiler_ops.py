@@ -373,7 +373,7 @@ def test_matmul_split_across_tasklets_keeps_the_numbers() -> None:
     复制档下发 `pim.num-tasklets` 后降级把 M 行切成静态块，每个 tasklet 只写
     自己的行。块数必须真的增加，否则参数只写进了模块头、没落到代码。
     """
-    from opcompiler_bridge.driver import _run_passes, _triton_opt
+    from opcompiler_bridge.driver import _run_passes, triton_opt_path
 
     hardware = dataclasses.replace(
         _HARDWARE, num_dpus=8, mram_bytes_per_dpu=1 << 20)
@@ -393,7 +393,7 @@ def test_matmul_split_across_tasklets_keeps_the_numbers() -> None:
         )
         result = compile_op(request, force=True)
         emitc = _run_passes(
-            _triton_opt(), result.pimir, ["-pim-lower-to-emitc"], "emitc")
+            triton_opt_path(), result.pimir, ["-pim-lower-to-emitc"], "emitc")
         blocks.append(emitc.count("emitc.for"))
         got = _call(load_kernel(result), a, w, scales,
                     out_shape=(16, 8), out_dtype=np.int8)

@@ -310,7 +310,7 @@ def test_export_strategy_batch_passthrough(tmp_path, monkeypatch) -> None:
         hw=HwBudget(mram_bytes=1 << 32, align=64, sys_reserve_bytes=0),
         hardware=PIMHardwareConfig(num_dpus=2, num_tasklets=4,
                                    mram_bytes_per_dpu=1 << 32,
-                                   wram_bytes_per_dpu=65536, dma_align=8),
+                                   wram_bytes_per_dpu=65536, dma_align=64),
         prefill_seq_len=16, max_seq=16,
         measure_kernel_tiles=True, batch_sizes=(1, 4))
 
@@ -326,7 +326,7 @@ def test_export_strategy_batch_passthrough(tmp_path, monkeypatch) -> None:
     capacity = sidecar["capacity"]
     assert capacity["slots"] == 4
     assert capacity["max_seq"] == 16  # 序列长度口径随产物记录，可被扫参核对
-    assert "容量表" in capacity["table"] and "slots=4" in capacity["table"]
+    assert "容量表" in capacity["table"] and "slots=5" in capacity["table"]
     assert capacity["budget_bytes"] == 1 << 32
     assert capacity["wall_batch"] >= 4
     assert capacity["dpus"] and all(
@@ -339,7 +339,8 @@ def test_export_strategy_batch_passthrough(tmp_path, monkeypatch) -> None:
     assert kv_layout, "sidecar 顶层缺 kv_layout 载荷"
     assert set(kv_layout) == {"0", "1"}
     for dpu_id, spec in kv_layout.items():
-        assert spec["num_slots"] == 4
+        # 4 个请求槽各占 1 块，块池再留 1 个 null 块；容量表也按这 5 块打印。
+        assert spec["pool_slots"] == 5
         assert spec["layers"] == [0]
         assert len(spec["kv_heads"]) == 2
         assert spec["kv_allocated_bytes"] > 0
@@ -381,7 +382,7 @@ def test_export_replicas_sidecar_payload_and_kv_layout_offset(
         hw=HwBudget(mram_bytes=1 << 32, align=64, sys_reserve_bytes=0),
         hardware=PIMHardwareConfig(num_dpus=2, num_tasklets=4,
                                    mram_bytes_per_dpu=1 << 32,
-                                   wram_bytes_per_dpu=65536, dma_align=8),
+                                   wram_bytes_per_dpu=65536, dma_align=64),
         prefill_seq_len=16, max_seq=16,
         measure_kernel_tiles=True, batch_sizes=(1,))
 
@@ -458,7 +459,7 @@ def test_dp2_sidecar_hardware_contract_matches_strict_identity_check(
         hw=HwBudget(mram_bytes=1 << 32, align=64, sys_reserve_bytes=0),
         hardware=PIMHardwareConfig(num_dpus=2, num_tasklets=4,
                                    mram_bytes_per_dpu=1 << 32,
-                                   wram_bytes_per_dpu=65536, dma_align=8),
+                                   wram_bytes_per_dpu=65536, dma_align=64),
         prefill_seq_len=16, max_seq=16,
         measure_kernel_tiles=True, batch_sizes=(1,))
 
@@ -512,7 +513,7 @@ def test_kv_head_pin_routes_kv_reads_to_head_holders(
             hw=HwBudget(mram_bytes=1 << 32, align=64, sys_reserve_bytes=0),
             hardware=PIMHardwareConfig(num_dpus=2, num_tasklets=4,
                                        mram_bytes_per_dpu=1 << 32,
-                                       wram_bytes_per_dpu=65536, dma_align=8),
+                                       wram_bytes_per_dpu=65536, dma_align=64),
             prefill_seq_len=16, max_seq=16,
             measure_kernel_tiles=True, kv_head_pin=kv_head_pin)
         sidecar = json.loads(result.sidecar.read_text())
@@ -579,7 +580,7 @@ def test_export_per_slot_prefill_delivers_host_plans(
             hw=HwBudget(mram_bytes=1 << 32, align=64, sys_reserve_bytes=0),
             hardware=PIMHardwareConfig(num_dpus=2, num_tasklets=4,
                                        mram_bytes_per_dpu=1 << 32,
-                                       wram_bytes_per_dpu=65536, dma_align=8),
+                                       wram_bytes_per_dpu=65536, dma_align=64),
             prefill_seq_len=16, max_seq=16,
             measure_kernel_tiles=True,
             batch_sizes=(1,) if out_name == "out-single" else (2,),
@@ -587,20 +588,17 @@ def test_export_per_slot_prefill_delivers_host_plans(
 
     result = _export("out-per-slot", per_slot_prefill=True)
     assert seen == [True]
-    # B 份逐槽主机计划随导出结果交付（主机执行器消费这份产物）。
-    assert result.compiled.per_slot_prefill is not None
-    assert len(result.compiled.per_slot_prefill) == 2
+    # 本副本用同一个动态 prefill 计划支持逐槽运行，不复制旧链的 B 份计划。
+    assert result.compiled.prefill is not None
     # sidecar 声明逐槽编译：genesim 的执行策略互检据此拒绝错配消费。
     sidecar = json.loads(result.sidecar.read_text())
     assert sidecar["per_slot_prefill"] is True
 
     plain = _export("out-plain")
     assert seen == [True, False]
-    assert plain.compiled.per_slot_prefill is None
     # B>1 的导出显式声明合批（false）：genesim 的逐槽策略据此拒绝错配消费。
     assert json.loads(plain.sidecar.read_text())["per_slot_prefill"] is False
     # B=1 无逐槽对象：不写该键，经典单档产物逐位不变。
     single = _export("out-single")
     assert seen == [True, False, False]
-    assert single.compiled.per_slot_prefill is None
     assert "per_slot_prefill" not in json.loads(single.sidecar.read_text())

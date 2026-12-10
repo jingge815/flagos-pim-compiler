@@ -790,7 +790,9 @@ def test_bpath_entry_records_symbolic_dim_placeholders() -> None:
             "input_shapes": [[8, 64]], "output_shapes": [[8, 64]]},
     }
     sidecar = {"operators": {}}
-    _attach_bpath_pimir(operators, sidecar)
+    ir = {"operators": list(operators.values()),
+          "dependencies": [], "subgraphs": []}
+    _attach_bpath_pimir(operators, sidecar, ir)
 
     assert sidecar["operators"]["0"]["symbolic_dim_placeholder"] == {
         "Tq": _SYMBOLIC_DIM,

@@ -1885,7 +1885,7 @@ def test_compile_optimizes_before_propagating_specs() -> None:
 
     src = inspect.getsource(compile_mod._llama2_export_graphs)
     opt = src.index("optimize_graph(gm")
-    prop = src.index("propagate_specs(prefill_gm")
+    prop = src.index("prefill_gm, strategy")
     assert opt < prop, "优化排在了切分传播之后"
 
 

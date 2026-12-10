@@ -104,7 +104,7 @@ def test_export_costs_parallel_matches_serial(tmp_path, monkeypatch):
         out = tmp_path / f"out{jobs}.ir"
         side = tmp_path / f"side{jobs}.json"
         export_costs_to_genesim(
-            ir_path=ir_path, out_ir_path=out, sidecar_path=side,
+            ir_path=ir_path, out_ir_path=out, cost_ext_path=side,
             seq_len=128, cross_validate=False, ir_level="oplevel",
         )
         outputs[jobs] = (out.read_text(), side.read_text())
@@ -134,7 +134,7 @@ def test_pimir_non_gemm_keys_stay_serial(tmp_path, monkeypatch):
     monkeypatch.setenv("OPCOMPILER_JOBS", "8")
     export_costs_to_genesim(
         ir_path=_write_ir(tmp_path),
-        out_ir_path=tmp_path / "out.ir", sidecar_path=tmp_path / "sc.json",
+        out_ir_path=tmp_path / "out.ir", cost_ext_path=tmp_path / "sc.json",
         seq_len=128, cross_validate=False, ir_level="pimir",
     )
     assert dispatched == [], "非 GEMM 键不该进线程池"

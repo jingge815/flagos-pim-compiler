@@ -88,7 +88,7 @@ class PositionalLlama(torch.nn.Module):
 def causal_mask_of(
     seq_len: int, dtype: torch.dtype = torch.float16, batch_size: int = 1,
 ) -> torch.Tensor:
-    """生成指定序列长度的因果掩码（每个请求同一份，按 batch 广播）。"""
+    """生成批内逐行索引的因果掩码，每行使用相同的因果约束。"""
     if seq_len == 1:
         return torch.zeros(batch_size, 1, 1, 1, dtype=dtype)
     blocked = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool), diagonal=1)
@@ -241,6 +241,10 @@ def export_annotated_graph(
     取整为包络，下游 pass 与内存规划只见整数。prefill 只动态绑定 T；
     decode 只动态绑定 B，其序列维固定为 1。
     """
+    if tuple(position_ids.shape) != (batch_size, seq_len):
+        raise ValueError(
+            f"position_ids 形状 {tuple(position_ids.shape)} 与 "
+            f"batch_size={batch_size}、seq_len={seq_len} 不一致")
     input_ids = torch.arange(seq_len, dtype=torch.long).repeat(batch_size, 1)
     program = torch.export.export(
         PositionalLlama(model),
@@ -451,7 +455,7 @@ class _Llama2Capacity:
 
 
 def _llama2_export_graphs(model, strategy, *, seq_len, batch_size, dtype,
-                          hardware, do_tiling):
+                          hardware, do_tiling, weight_residency=None):
     """导出 prefill/decode 标注图，做优化、切分传播与融合标注。"""
     from torch.export import Dim
 
@@ -491,8 +495,10 @@ def _llama2_export_graphs(model, strategy, *, seq_len, batch_size, dtype,
         from graph.spec_prop import remark_moe_aggregation_for_ep
         for gm in (prefill_gm, decode_gm):
             remark_moe_aggregation_for_ep(gm)
-    prefill_edges = propagate_specs(prefill_gm, strategy)
-    decode_edges = propagate_specs(decode_gm, strategy)
+    prefill_edges = propagate_specs(
+        prefill_gm, strategy, weight_residency=weight_residency)
+    decode_edges = propagate_specs(
+        decode_gm, strategy, weight_residency=weight_residency)
     # 融合标注要看传播出来的重分布边，所以放在 `propagate_specs` 之后。
     for gm in (prefill_gm, decode_gm):
         fuse_rms_norms(gm)
@@ -506,7 +512,8 @@ def _llama2_export_graphs(model, strategy, *, seq_len, batch_size, dtype,
 
 
 def _llama2_kv_specs(cfg, strategy, prefill_gm, decode_gm, *, max_seq,
-                     kv_dtype_bytes, kv_slot_tokens, moe_execution, hardware):
+                     kv_dtype_bytes, kv_slot_tokens, moe_execution, hardware,
+                     force_compile=False):
     """推导 KV 规格、收集节点并估算内核 MRAM 占用。"""
     # Qwen3 显式声明 head_dim 且可以不等于 hidden/heads；未声明的架构（Llama、
     # Qwen2）才按老口径推导。
@@ -537,7 +544,8 @@ def _llama2_kv_specs(cfg, strategy, prefill_gm, decode_gm, *, max_seq,
     # 算子编译器知道（它定分块），这里问它回传；工具链不在位时退回 0，判据只看
     # 三区，与改动前逐字节等价。
     kernel_mram = peak_kernel_mram_bytes(
-        prefill_nodes + decode_nodes, hardware=hardware)
+        prefill_nodes + decode_nodes, hardware=hardware,
+        force_compile=force_compile)
     return (kv_specs, prefill_nodes, decode_nodes,
             moe_topo_prefill, moe_topo_decode, kernel_mram)
 
@@ -547,6 +555,7 @@ def _llama2_fit_capacity(
     prefill_nodes, decode_nodes, max_seq, kv_slot_tokens, num_request_slots,
     batch_size, kv_pool_slots, num_parallel_slots, block_table_slots,
     act_pool_slots, moe_topo_prefill, moe_topo_decode, kernel_mram,
+    request_kv_tokens=None,
 ) -> _Llama2Capacity:
     """自动定容：窗口池深、KV 槽池、块表窗口与内存计划的统一求解。"""
     blocks_per_request = -(-max_seq // kv_slot_tokens)
@@ -578,6 +587,7 @@ def _llama2_fit_capacity(
                              kv_pool_slots=pool_slots,
                              act_slots=1,
                              block_table_slots=bt_slots,
+                             request_kv_tokens=request_kv_tokens,
                              moe_prefill_topology=moe_topo_p,
                              moe_decode_topology=moe_topo_decode)
             for dpu_id in strategy.dpu_ids
@@ -727,6 +737,10 @@ def compile_llama2(
     hardware: PIMHardwareConfig,
     kv_dtype_bytes: int = 2,
     dtype: torch.dtype = torch.float16,
+    force_compile: bool = False,
+    request_kv_tokens: tuple[int, ...] | None = None,
+    per_slot_prefill: bool = False,
+    weight_residency: WeightResidency | None = None,
     num_request_slots: int = 1,
     batch_size: int = 1,
     kv_slot_tokens: int = 16,
@@ -804,12 +818,14 @@ def compile_llama2(
             "router linear 拆碎）。请改 graph_tiling=False。")
     prefill_gm, decode_gm, prefill_edges, decode_edges = _llama2_export_graphs(
         model, strategy, seq_len=prefill_seq_len, batch_size=batch_size,
-        dtype=dtype, hardware=hardware, do_tiling=do_tiling)
+        dtype=dtype, hardware=hardware, do_tiling=do_tiling,
+        weight_residency=weight_residency)
     (kv_specs, prefill_nodes, decode_nodes,
      moe_topo_prefill, moe_topo_decode, kernel_mram) = _llama2_kv_specs(
         cfg, strategy, prefill_gm, decode_gm, max_seq=max_seq,
         kv_dtype_bytes=kv_dtype_bytes, kv_slot_tokens=kv_slot_tokens,
-        moe_execution=moe_execution, hardware=hardware)
+        moe_execution=moe_execution, hardware=hardware,
+        force_compile=force_compile)
     cap = _llama2_fit_capacity(
         strategy, kv_specs, hw, hardware, prefill_nodes=prefill_nodes,
         decode_nodes=decode_nodes,
@@ -818,7 +834,7 @@ def compile_llama2(
         kv_pool_slots=kv_pool_slots, num_parallel_slots=num_parallel_slots,
         block_table_slots=block_table_slots, act_pool_slots=act_pool_slots,
         moe_topo_prefill=moe_topo_prefill, moe_topo_decode=moe_topo_decode,
-        kernel_mram=kernel_mram)
+        kernel_mram=kernel_mram, request_kv_tokens=request_kv_tokens)
     window_pool = cap.window_pool
     num_parallel_slots = cap.num_parallel_slots
     block_table_slots = cap.block_table_slots

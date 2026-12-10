@@ -19,7 +19,7 @@ from genesim_bridge import refine_identity as ri
 from genesim_bridge.refine_identity import (refine_identity,
                                             refine_identity_matches,
                                             write_refine_identity)
-from scripts import run_full_pipeline as rfp
+from scripts import run_full_pipeline_ceva as rfp
 
 _IR_OPS = [{"op_id": 0, "op_type": "GEMM", "semantic_role": "q_proj"},
            {"op_id": 1, "op_type": "RMSNORM", "semantic_role": ""}]

@@ -2513,7 +2513,7 @@ def test_run_ceva_dispatches_cascade(monkeypatch, tmp_path) -> None:
     from pathlib import Path
     from types import SimpleNamespace
 
-    from scripts import run_full_pipeline
+    from scripts import run_full_pipeline_ceva as run_full_pipeline
 
     commands = []
     # 工作区/参考目录指向 tmp：fake_run 的产物（verdict 等）只允许落临时目录

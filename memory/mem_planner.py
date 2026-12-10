@@ -434,6 +434,7 @@ def plan_dpu(
     act_slots: int = 1,
     act_stride: int | None = None,
     block_table_slots: int = 1,
+    request_kv_tokens: tuple[int, ...] | None = None,
     moe_prefill_topology: dict | None = None,
     moe_decode_topology: dict | None = None,
 ) -> DPUPlan:
@@ -529,6 +530,13 @@ def plan_dpu(
             f"dpu{dpu_id} 内存超限: peak={peak}（{breakdown}）> 可用预算={budget}，"
             f"卡在: {stuck}")
 
+    peak_allocation = _peak_single_allocation(
+        dpu_id, prefill_nodes, decode_nodes, prefill_tensors, decode_tensors,
+        kv_spec, hw, kernel_bytes)
+    allocations = _resident_allocations(
+        dpu_id, prefill_nodes, decode_nodes, kv_spec, kernel_bytes, hw.align,
+        request_kv_tokens=request_kv_tokens)
+
     return DPUPlan(
         weight=weight,
         kv_base=kv_base,
@@ -540,6 +548,10 @@ def plan_dpu(
         pending_readers_decode=pending_readers_of_reused_addresses(decode_tensors, act_decode, dpu_id),
         act_extent=act_extent,
         act_stride=act_stride,
+        kernel_mram_bytes=kernel_bytes,
+        peak_allocation_bytes=peak_allocation,
+        kv_slots=kv_spec.pool_slots,
+        resident_allocations=allocations,
         moe_prefill=moe_prefill_bufs,
         moe_decode=moe_decode_bufs,
     )
@@ -685,6 +697,115 @@ def capacity_batch_fit(plans: dict[int, DPUPlan], hw: HwBudget) -> dict:
             wall_batch = (max_batch + 1 if wall_batch is None
                           else min(wall_batch, max_batch + 1))
     return {"budget_bytes": int(budget), "dpus": dpus, "wall_batch": wall_batch}
+
+
+def _peak_single_allocation(
+    dpu_id: int,
+    prefill_nodes: list[Node],
+    decode_nodes: list[Node],
+    prefill_tensors: list[TransientTensor],
+    decode_tensors: list[TransientTensor],
+    kv_spec: KVRegionSpec,
+    hw: HwBudget,
+    kernel_bytes: int,
+) -> int:
+    """任一权重、KV 物理块、激活张量或内核 tile 的最大分配。"""
+    sizes = [max(0, int(kernel_bytes))]
+    block_tokens = min(kv_spec.max_seq, kv_spec.kv_slot_tokens)
+    sizes.append(block_tokens * kv_spec.head_dim * kv_spec.dtype_bytes)
+    for nodes in (prefill_nodes, decode_nodes):
+        for node in weights_of(nodes, dpu_id).values():
+            spec = node.meta[SPEC_META_KEY]
+            sizes.append(align_up(
+                weight_bytes(spec.shard_map[dpu_id], spec), hw.align))
+    for tensor in (*prefill_tensors, *decode_tensors):
+        sizes.append(align_up(tensor.size, hw.align))
+    return max(sizes)
+
+
+def _weight_owner_map(
+    dpu_id: int,
+    prefill_nodes: list[Node],
+    decode_nodes: list[Node],
+) -> dict[str, tuple[tuple[int, int], Node, str]]:
+    """权重名到执行顺序、消费算子和节点的映射。"""
+    positions: dict[Node, tuple[int, int]] = {}
+    for rank, nodes in enumerate((prefill_nodes, decode_nodes)):
+        for index, node in enumerate(nodes):
+            positions.setdefault(node, (rank, index))
+    owners: dict[str, tuple[tuple[int, int], Node, str]] = {}
+    for rank, nodes in enumerate((prefill_nodes, decode_nodes)):
+        for name, node in weights_of(nodes, dpu_id).items():
+            consumers = [user for user in node.users if user in positions]
+            if consumers:
+                first = min(consumers, key=lambda user: positions[user])
+                order = positions[first]
+                owner = first.name
+            else:
+                order = (rank, len(nodes))
+                owner = f"weight:{name}"
+            current = owners.get(name)
+            if current is None or order < current[0]:
+                owners[name] = (order, node, owner)
+    return owners
+
+
+def _kv_request_bytes(
+    kv_spec: KVRegionSpec,
+    request_kv_tokens: tuple[int, ...] | None,
+) -> tuple[int, ...]:
+    """KV 张量的逐请求峰值，缺省按最大序列长度。"""
+    per_token = kv_spec.head_dim * kv_spec.dtype_bytes
+    if request_kv_tokens is None:
+        return (kv_spec.max_seq * per_token,)
+    if not request_kv_tokens or any(
+            isinstance(tokens, bool) or not isinstance(tokens, int)
+            or tokens <= 0 for tokens in request_kv_tokens):
+        raise ValueError(
+            f"逐请求 KV 上下文长度必须是正整数：{request_kv_tokens!r}")
+    return tuple(tokens * per_token for tokens in request_kv_tokens)
+
+
+def _resident_allocations(
+    dpu_id: int,
+    prefill_nodes: list[Node],
+    decode_nodes: list[Node],
+    kv_spec: KVRegionSpec,
+    kernel_bytes: int,
+    align: int,
+    request_kv_tokens: tuple[int, ...] | None = None,
+) -> tuple[ResidentAllocation, ...]:
+    """按执行单元登记权重、KV 请求峰值和内核 tile。"""
+    owners = _weight_owner_map(dpu_id, prefill_nodes, decode_nodes)
+    grouped: dict[str, list[tuple[str, int]]] = {}
+    order_keys: dict[str, tuple[int, int]] = {}
+    for name, (order, node, owner) in owners.items():
+        spec = node.meta[SPEC_META_KEY]
+        size = weight_bytes(spec.shard_map[dpu_id], spec)
+        grouped.setdefault(owner, []).append((name, align_up(size, align)))
+        order_keys.setdefault(owner, order)
+    allocations = []
+    for owner in sorted(grouped, key=lambda name: order_keys[name]):
+        for tensor_name, size in sorted(grouped[owner]):
+            allocations.append(ResidentAllocation(
+                owner=owner, tensor_key=tensor_name, model_bytes=size))
+    attention = (_attention_unit_map(prefill_nodes)
+                 or _attention_unit_map(decode_nodes))
+    request_bytes = _kv_request_bytes(kv_spec, request_kv_tokens)
+    for layer in sorted(kv_spec.layers):
+        unit = f"{attention[layer]}#kv" if layer in attention else f"kv:{layer}"
+        for head in sorted(kv_spec.kv_heads):
+            for which in ("k", "v"):
+                allocations.append(ResidentAllocation(
+                    owner=f"{unit}:{head}",
+                    tensor_key=f"kv:{layer}:{head}:{which}",
+                    request_bytes_by_request=request_bytes,
+                ))
+    if kernel_bytes:
+        allocations.append(ResidentAllocation(
+            owner="kernel", tensor_key="kernel",
+            model_bytes=int(kernel_bytes)))
+    return tuple(allocations)
 
 
 def _attention_unit_map(nodes: list[Node]) -> dict[int, str]:

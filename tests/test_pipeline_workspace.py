@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts import run_full_pipeline as rfp
+from scripts import run_full_pipeline_ceva as rfp
 
 
 def _fake_genesim(tmp_path: Path) -> tuple[Path, Path]:

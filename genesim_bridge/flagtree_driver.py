@@ -367,13 +367,14 @@ def _tile_of(config) -> Optional[Tuple[int, int, int]]:
 
 
 def _tile_fits(tile: Tuple[int, int, int], wram_bytes: int, dma_align: int) -> bool:
-    """分块能否原样放进 WRAM，与 `-pim-tile-to-budget` 的 `fitsBudget` 同一口径。
+    """完整分块能否原样放进 WRAM，与 `-pim-tile-to-budget` 同一口径。
 
-    输入、权重按操作数宽度，输出按累加器宽度，三块相加不超预算，且每块各自按 DMA 对齐。
+    输入、权重按操作数宽度，输出按累加器宽度。预算内完整分块直接保留；
+    只有超预算后的子块搜索才要求各缓冲区满足 DMA 对齐。
     """
     m, n, k = tile
     blocks = (m * k * _OPERAND_BYTES, n * k * _OPERAND_BYTES, m * n * _ACCUM_BYTES)
-    return sum(blocks) <= wram_bytes and all(b % dma_align == 0 for b in blocks)
+    return sum(blocks) <= wram_bytes
 
 
 @contextmanager

@@ -54,7 +54,7 @@ def _kv_spec(dpu_id: int, num_slots: int, *,
         dpu_id=dpu_id, layers=[0], kv_heads=[dpu_id],
         q_heads_by_kv={dpu_id: [dpu_id]},
         max_seq=max_seq, head_dim=head_dim, dtype_bytes=dtype_bytes,
-        kv_base=0, num_slots=num_slots)
+        kv_base=0, kv_slot_tokens=max_seq)
 
 
 def _plan(batch: int, hw: HwBudget, *, num_slots: int | None = None,
@@ -65,16 +65,17 @@ def _plan(batch: int, hw: HwBudget, *, num_slots: int | None = None,
     kv = {d: _kv_spec(d, slots, max_seq=kv_max_seq, head_dim=kv_head_dim)
           for d in (0, 1)}
     plan = plan_dpu(0, list(gm1.graph.nodes), list(gm2.graph.nodes), kv, hw,
-                    kernel_mram_bytes=4096)
+                    kernel_mram_bytes=4096, kv_pool_slots=slots)
     return plan, kv[0].kv_allocated_bytes
 
 
 def test_batch_scales_kv_and_activation() -> None:
-    """B=2 vs B=1：KV 字节精确翻倍、激活区变大、权重区不变。"""
+    """B=2 vs B=1：KV 数据槽翻倍、激活区变大、权重区不变。"""
     hw = HwBudget(mram_bytes=1 << 20, align=64, sys_reserve_bytes=0)
     plan1, kv1 = _plan(1, hw)
     plan2, kv2 = _plan(2, hw)
-    assert kv2 == 2 * kv1
+    # 数据槽部分精确翻倍；块表缓冲固定一份，不随 batch 增长。
+    assert kv2 - kv1 == 2 * 8 * 4 * 4
     weight1 = plan1.kv_base
     weight2 = plan2.kv_base
     assert weight1 == weight2  # 权重与 batch 无关
@@ -168,7 +169,7 @@ def test_capacity_wall_follows_trace_length_formula() -> None:
         # 手推：单槽 KV = 2×layers(1)×L×heads(1)×head_dim×dtype(4B)，
         # 布局按 64B 对齐；激活区不随 kv_max_seq 变化，用同图固定值。
         spec = build_kv_layout(_kv_spec(0, slots, max_seq=length,
-                                        head_dim=8), 64)
+                                        head_dim=8), 64, pool_slots=slots)
         assert kv_bytes == spec.kv_allocated_bytes
         assert spec.kv_allocated_bytes >= 2 * length * 8 * 4 * slots
         fit = capacity_batch_fit({0: plan}, hw)

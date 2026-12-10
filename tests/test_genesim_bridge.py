@@ -1273,9 +1273,8 @@ def _dot_kernel(m: int, n: int, k: int) -> str:
 def test_autotune_filter_agrees_with_tile_pass(tile, wram, dma) -> None:
     """autotune 过滤与 `-pim-tile-to-budget` 对同一个分块的结论必须一致。
 
-    分块 pass 判「原样放得下」用 `fitsBudget`：输入、权重按操作数宽度，输出按
-    累加器宽度，每块各自按 DMA 对齐。过滤用另一套口径时，两边会对同一个候选
-    给出不同结论。
+    分块 pass 对预算内完整 tile 直接保留；超预算时才搜索满足逐块 DMA 对齐的
+    子块。过滤器用另一套口径时，两边会对同一个候选给出不同结论。
     """
     from opcompiler_bridge.driver import _run_passes, triton_opt_path
 

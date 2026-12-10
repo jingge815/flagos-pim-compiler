@@ -126,5 +126,5 @@ def test_summary_reports_concurrency_semantics(pipeline_run) -> None:
     manifest = json.loads((bundles[0] / "bundle.json").read_text())
     assert manifest["lineage_inputs"]["compile_params"]["chain"] == "whole_graph"
     sidecar = json.loads((bundles[0] / manifest["placement"]).read_text())
-    assert sidecar["version"] == 4, sidecar.get("version")
+    assert sidecar["version"] == 6, sidecar.get("version")
     assert sidecar["concurrency"]["num_request_slots"] == 4

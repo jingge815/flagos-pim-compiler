@@ -876,7 +876,7 @@ class TestMainRelativeInputs:
         monkeypatch.setattr(sys, "argv", _argv(
             "--num-stages", "4",
             "--profile", "contracts/profiles/ceva_64core_4e.json",
-            "--log-dir", "test-results/tmp-rel-log-round06"))
+            "--log-dir", f"test-results/{tmp_path.name}-rel-log-round06"))
         assert rfp.main() == 0
         sim_config = _mocked_pipeline["sim_config"][-1]
         assert sim_config.is_file(), f"{sim_config} 不存在"
@@ -889,7 +889,7 @@ class TestMainRelativeInputs:
             "--num-stages", "4", "--cost-source", "phase",
             "--profile-json", "/tmp/fake/p.json",
             "--phase-bundle", "/tmp/fake/bundle",
-            "--log-dir", "test-results/tmp-rel-log-round06"))
+            "--log-dir", f"test-results/{tmp_path.name}-rel-log-round06"))
         assert rfp.main() == 0
         sim_config = _mocked_pipeline["sim_config"][-1]
         # K4 收口：E' 临时 conf 必须是绝对路径，step_e 不再拼 genesim/conf/。

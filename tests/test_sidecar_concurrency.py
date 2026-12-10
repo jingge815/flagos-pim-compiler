@@ -110,11 +110,11 @@ def test_export_bumps_version_and_writes_block(annotated_tiny_llama, tmp_path) -
         tmp_path / "sidecar.json",
         compiled=_tiny_compiled(act_pool_slots=8),
     )
-    assert sidecar["version"] == 4
+    assert sidecar["version"] == 6
     assert sidecar["concurrency"]["num_request_slots"] == 4
     assert sidecar["concurrency"]["batch_size"] == 1
     on_disk = json.loads((tmp_path / "sidecar.json").read_text())
-    assert on_disk["version"] == 4
+    assert on_disk["version"] == 6
     assert on_disk["concurrency"] == sidecar["concurrency"]
 
 
@@ -146,14 +146,14 @@ def test_export_normalizes_non_builtin_integers_on_disk(
     assert block["kv_pool_slots"] == 64
 
 
-def test_no_compiled_keeps_v3_compat(annotated_tiny_llama, tmp_path) -> None:
-    """不给 CompiledModel 时停在 v3：存量调用方行为逐字节不变。"""
+def test_no_compiled_still_declares_v6(annotated_tiny_llama, tmp_path) -> None:
+    """不给 CompiledModel 也声明 v6：collectives 单行契约两条路径同发。"""
     ir_path = tmp_path / "base.ir"
     _write_fixture_ir(ir_path)
     sidecar = export_placement_to_genesim(
         annotated_tiny_llama, ir_path, tmp_path / "placed.ir",
         tmp_path / "sidecar.json")
-    assert sidecar["version"] == 3
+    assert sidecar["version"] == 6
     assert "concurrency" not in sidecar
 
 
@@ -326,7 +326,7 @@ def test_export_moe_semantics_use_compiled_blueprint_as_sole_source(
     sidecar = _export_moe(
         tmp_path, "legal", "exact_dispatch",
         moe_execution=None, compiled=moe_compiled, gm=gm)
-    assert sidecar["version"] == 4
+    assert sidecar["version"] == 6
     assert sidecar["moe_config"]["execution"] == "exact_dispatch"
     # 蓝图为空（非 MoE 编译产物）+ IR exact：旧实现回退 IR 仍生成 exact v4。
     with pytest.raises(ValueError, match="蓝图"):
@@ -377,7 +377,7 @@ def test_export_rejects_moe_blueprint_with_non_moe_ir(
     sidecar = export_placement_to_genesim(
         annotated_tiny_llama, ir_path, tmp_path / "ok.ir",
         tmp_path / "ok.json", compiled=_tiny_compiled(act_pool_slots=8))
-    assert sidecar["version"] == 4 and "moe_config" not in sidecar
+    assert sidecar["version"] == 6 and "moe_config" not in sidecar
 
 
 def test_export_v3_channel_rejects_deleted_semantics_and_param_misuse(
@@ -402,11 +402,11 @@ def test_export_v3_channel_rejects_deleted_semantics_and_param_misuse(
         export_placement_to_genesim(
             annotated_tiny_llama, ir_path, tmp_path / "p.ir",
             tmp_path / "p.json", moe_execution="exact_dispatch")
-    # 合法 exact v3 对照：IR 声明 exact、无编译配置，正常写出 moe_config。
+    # 合法 exact 无编译对照：IR 声明 exact、无编译配置，正常写出 moe_config。
     sidecar = _export_moe(
-        tmp_path, "v3_exact", "exact_dispatch",
+        tmp_path, "plain_exact", "exact_dispatch",
         moe_execution=None, compiled=None, gm=gm)
-    assert sidecar["version"] == 3
+    assert sidecar["version"] == 6
     assert sidecar["moe_config"]["execution"] == "exact_dispatch"
 
 
@@ -449,19 +449,19 @@ def test_export_rejects_non_moe_ir_self_declared_moe_metadata(
                 tmp_path / f"v4_{field}.placed.ir",
                 tmp_path / f"v4_{field}.json", compiled=compiled)
         assert not (tmp_path / f"v4_{field}.placed.ir").exists()
-    # 合法对照 1：干净非 MoE IR（声明全空）v3/v4 正常写出且不带 moe_config。
+    # 合法对照 1：干净非 MoE IR（声明全空）有编译与无编译都正常写出。
     clean = dense_ir("clean")
-    sidecar_v4 = export_placement_to_genesim(
-        annotated_tiny_llama, clean, tmp_path / "ok_v4.ir",
-        tmp_path / "ok_v4.json", compiled=compiled)
-    assert sidecar_v4["version"] == 4 and "moe_config" not in sidecar_v4
-    sidecar_v3 = export_placement_to_genesim(
-        annotated_tiny_llama, clean, tmp_path / "ok_v3.ir",
-        tmp_path / "ok_v3.json")
-    assert sidecar_v3["version"] == 3 and "moe_config" not in sidecar_v3
-    # 合法对照 2：MoE 蓝图 exact + IR 声明为空，仍以蓝图为准写出 exact v4。
+    sidecar_compiled = export_placement_to_genesim(
+        annotated_tiny_llama, clean, tmp_path / "ok_compiled.ir",
+        tmp_path / "ok_compiled.json", compiled=compiled)
+    assert sidecar_compiled["version"] == 6 and "moe_config" not in sidecar_compiled
+    sidecar_plain = export_placement_to_genesim(
+        annotated_tiny_llama, clean, tmp_path / "ok_plain.ir",
+        tmp_path / "ok_plain.json")
+    assert sidecar_plain["version"] == 6 and "moe_config" not in sidecar_plain
+    # 合法对照 2：MoE 蓝图 exact + IR 声明为空，仍以蓝图为准写出 exact。
     sidecar_moe = _export_moe(
         tmp_path, "moe_no_decl", "", moe_execution=None,
         compiled=moe_compiled, gm=moe_compiled.prefill_gm)
-    assert sidecar_moe["version"] == 4
+    assert sidecar_moe["version"] == 6
     assert sidecar_moe["moe_config"]["execution"] == "exact_dispatch"

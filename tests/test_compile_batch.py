@@ -63,7 +63,7 @@ def test_b1_export_identical(model) -> None:
 
 
 def test_b4_export_shapes(model) -> None:
-    """batch_size=4：prefill 导出 [4,S]，decode 导出 [4,1]，掩码共享广播。"""
+    """batch_size=4：prefill 导出 [4,S]，decode 导出 [4,1]，掩码逐行携带。"""
     pos = torch.arange(SEQ_LEN, dtype=torch.long).unsqueeze(0).repeat(4, 1)
     gm = export_annotated_graph(
         model, SEQ_LEN, pos, dtype=torch.float32, batch_size=4)
@@ -73,7 +73,7 @@ def test_b4_export_shapes(model) -> None:
     mask_key = next(k for k in shapes if "mask" in k)
     assert shapes[input_key] == (4, SEQ_LEN)
     assert shapes[pos_key] == (4, SEQ_LEN)
-    assert shapes[mask_key] == (1, 1, SEQ_LEN, SEQ_LEN)
+    assert shapes[mask_key] == (4, 1, SEQ_LEN, SEQ_LEN)
 
     decode_gm = export_annotated_graph(
         model, 1, torch.zeros(4, 1, dtype=torch.long), dtype=torch.float32,

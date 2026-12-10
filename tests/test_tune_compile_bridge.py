@@ -73,7 +73,7 @@ def test_bpath_module_uses_request_hardware_budget():
     large = _hw(num_tasklets=4, wram_bytes_per_dpu=8192, mram_bytes_per_dpu=1 << 21)
     request_small = OpCompileRequest(
         op="eltwise", arg_shapes=[(1, 16), (1, 16)], hardware=small,
-        kind="add")
+        variant="add")
     request_large = dataclasses.replace(request_small, hardware=large)
     text_small = _make_oplevel_mlir(request_small)
     text_large = _make_oplevel_mlir(request_large)
@@ -227,7 +227,7 @@ def test_single_dpu_bpath_pimir_keeps_the_old_text(tmp_path, monkeypatch):
 def test_bpath_matmul_tasklet_split_reaches_emitc():
     """B 路矩阵乘降级必须按 tasklet 切 M，而不是只写模块属性。"""
     from genesim_bridge.placement_export import _bpath_pimir
-    from opcompiler_bridge.driver import _run_passes, _triton_opt
+    from opcompiler_bridge.driver import _run_passes, triton_opt_path
 
     def emitc(tasklets: int) -> str:
         text = Path(_bpath_pimir(
@@ -235,7 +235,7 @@ def test_bpath_matmul_tasklet_split_reaches_emitc():
             _hw(num_dpus=8, num_tasklets=tasklets),
             force_compile=True)).read_text()
         return _run_passes(
-            _triton_opt(), text, ["-pim-lower-to-emitc"], "emitc")
+            triton_opt_path(), text, ["-pim-lower-to-emitc"], "emitc")
 
     single = emitc(1)
     double = emitc(2)
@@ -286,7 +286,7 @@ def test_b_path_module_target_comes_from_the_request_contract():
 
     request = OpCompileRequest(
         op="eltwise", arg_shapes=[(1, 16), (1, 16)],
-        hardware=_hw(num_tasklets=4, compiler_target="pim:v2"), kind="add")
+        hardware=_hw(num_tasklets=4, compiler_target="pim:v2"), variant="add")
     text = _module_text("func.func @kernel() {\n  return\n}", request)
     assert 'pim.target = "pim:v2"' in text
 
@@ -352,7 +352,7 @@ def test_compiler_identity_declares_source_and_every_tool(monkeypatch):
 
 
 @pytest.mark.parametrize("tool_name", [
-    "_triton_opt", "_loaded_libtriton", "_mlir_translate", "_gcc"])
+    "triton_opt_path", "_loaded_libtriton", "_mlir_translate", "_gcc"])
 def test_each_compiler_tool_content_changes_the_fingerprint(
         tmp_path, monkeypatch, tool_name):
     from opcompiler_bridge import driver
