@@ -620,6 +620,7 @@ def _edge_type(node: Node, actual: PIMTensorSpec, req: _Req) -> str:
     if not (
         a == r
         or (a.kind == "partial" and r.kind == "replicate")
+        or (a.kind == "partial" and r.kind == "shard")
         or (a.kind == "shard" and r.kind == "replicate")
         or (a.kind == "replicate" and r.kind == "shard")
         or (a.kind == r.kind == "shard" and a.dim != r.dim and actual.device == req.device == DEVICE_DPU)
@@ -631,6 +632,9 @@ def _edge_type(node: Node, actual: PIMTensorSpec, req: _Req) -> str:
         return "all_to_all"
     if a.kind == "partial" and r.kind == "replicate":
         return "all_reduce"
+    if a.kind == "partial" and r.kind == "shard":
+        # 归约 + 按 sharding 维散分一步完成：免掉全量副本回写。
+        return "reduce_scatter"
     if a.kind == "shard" and r.kind == "replicate":
         return "all_gather"
     if a.kind == "replicate" and r.kind == "shard":

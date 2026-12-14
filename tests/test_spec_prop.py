@@ -58,6 +58,24 @@ def test_shard_dimension_change_between_dpus_is_all_to_all() -> None:
     assert _edge_type(producer, actual, _Req(DEVICE_DPU, Placement("shard", 1))) == "all_to_all"
 
 
+def test_partial_to_shard_is_reduce_scatter() -> None:
+    """验证部分和到分片生成 reduce_scatter 通信边。"""
+    graph = Graph()
+    producer = graph.placeholder("producer")
+    actual = PIMTensorSpec(
+        DEVICE_DPU,
+        PARTIAL_SUM,
+        "transient",
+        {
+            0: TensorShardDetail(0, -1, 0, 8, (8,)),
+            1: TensorShardDetail(1, -1, 0, 8, (8,)),
+        },
+        "sum",
+    )
+
+    assert _edge_type(producer, actual, _Req(DEVICE_DPU, Placement("shard", 0))) == "reduce_scatter"
+
+
 def test_same_placement_on_different_dpus_still_needs_a_redistribute_edge() -> None:
     """验证相同布局在不同 DPU 集合间仍生成重分布边。"""
     graph = Graph()

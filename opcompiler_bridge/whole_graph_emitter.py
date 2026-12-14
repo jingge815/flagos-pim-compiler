@@ -32,7 +32,7 @@ class WholeGraphNode:
 class WholeGraphComm:
     """图段的一条通信条目，after 锚生产者、to 锚消费者（@op<N>/layer<N>）。"""
 
-    type: str            # all_reduce / all_gather / all_to_all / scatter。
+    type: str            # all_reduce / all_gather / all_to_all / scatter / reduce_scatter。
     nbytes: int
     dpus: tuple[int, ...]
     after: str

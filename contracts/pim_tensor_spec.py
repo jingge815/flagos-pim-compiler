@@ -143,7 +143,7 @@ class RedistributeEdge:
     to_placement: Placement         # 消费节点要求的张量布局。
     src_spec: PIMTensorSpec         # 生产节点的张量规格。
     dst_spec: PIMTensorSpec         # 消费节点的张量规格。
-    type: Literal["all_reduce", "all_gather", "all_to_all", "scatter", "local_slice"]
+    type: Literal["all_reduce", "all_gather", "all_to_all", "scatter", "local_slice", "reduce_scatter"]
     src_loc: dict                   # 源位置及参与的 DPU。
     dst_loc: dict                   # 目标位置及参与的 DPU。
     nbytes: int                     # 全局张量字节数。

@@ -134,6 +134,26 @@ def test_all_reduce_writeback_only_to_dst_loc_dpus() -> None:
         assert seg.global_range == (0, 8) and seg.nbytes == 32
 
 
+def test_reduce_scatter_collects_full_and_writes_back_shards() -> None:
+    """partial→shard：收集每台全量部分和，回写只落各自分片（对拼 all_reduce 全量回写）。"""
+    shape = (8,)
+    src = _dpu_spec(PARTIAL_SUM, shape, (0, 1))
+    dst = _dpu_spec(Placement("shard", 0), shape, (0, 1))
+    (entry,) = build_comm_plan([_edge(7, "reduce_scatter", src, dst, shape, reduce_type="sum")])
+
+    assert entry.type == "reduce_scatter" and entry.reduce == "sum"
+    assert entry.wait_for == (0, 1)
+    collect = sorted(entry.collect_segments, key=lambda s: s.src_dpu)
+    for seg, dpu_id in zip(collect, (0, 1)):  # partial 源：每台一段全量部分和
+        assert (seg.src_dpu, seg.src_local_range, seg.global_range) == (dpu_id, (0, 8), (0, 8))
+        assert seg.reduce == "sum" and seg.nbytes == 32 and seg.dst_dpu is None
+    writeback = entry.writeback_segments
+    assert [(s.dst_dpu, s.global_range, s.dst_local_offset, s.nbytes) for s in writeback] == [
+        (0, (0, 4), 0, 16),  # 每台只收自己的分片
+        (1, (4, 8), 0, 16),
+    ]
+
+
 # Shard 到 Replicate。
 
 

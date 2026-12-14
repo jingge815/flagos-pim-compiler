@@ -11,7 +11,7 @@ import numpy as np
 from contracts.pim_tensor_spec import PIMTensorSpec, RedistributeEdge, TensorShardDetail
 from contracts.runtime_graph import ShapeExpr
 
-CommType = Literal["all_reduce", "all_gather", "all_to_all", "scatter", "local_slice"]
+CommType = Literal["all_reduce", "all_gather", "all_to_all", "scatter", "local_slice", "reduce_scatter"]
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,7 @@ class CommPlanEntry:
 
     edge_id: int
     type: CommType
-    reduce: str | None             # 归约方式，仅 all_reduce 使用
+    reduce: str | None             # 归约方式，仅 all_reduce / reduce_scatter 使用
     shape: tuple[int, ...]         # 全局逻辑张量形状
     dtype: np.dtype
     dst_loc: dict                  # {"device": "host"} 或 {"device": "dpu", "dpus": [...]}
@@ -131,7 +131,7 @@ def _segment(
         dst_dpu=dst_dpu,
         dst_local_offset=dst_offset,
         nbytes=length * itemsize,
-        reduce=edge.reduce_type if edge.type == "all_reduce" else None,
+        reduce=edge.reduce_type if edge.type in ("all_reduce", "reduce_scatter") else None,
         src_addr=src_base + src_range[0] * itemsize,
         dst_addr=dst_base + dst_offset * itemsize,
     )
@@ -258,7 +258,7 @@ def _entry_of_edge(edge: RedistributeEdge, exprs=None) -> CommPlanEntry:
     entry = CommPlanEntry(
         edge_id=edge.edge_id,
         type=edge.type,
-        reduce=edge.reduce_type if edge.type == "all_reduce" else None,
+        reduce=edge.reduce_type if edge.type in ("all_reduce", "reduce_scatter") else None,
         shape=edge.shape,
         dtype=dtype,
         dst_loc=edge.dst_loc,

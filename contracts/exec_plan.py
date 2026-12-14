@@ -15,6 +15,7 @@ class Command:
     op: Literal[
         "launch",
         "host_reduce",
+        "host_reduce_scatter",
         "host_concat",
         "host_permute",
         "host_slice",

@@ -11,7 +11,7 @@ import torch
 from torch.fx import Node
 from torch.fx.node import map_aggregate, map_arg
 
-from comm.lowering import DmaEngine, all_gather, all_reduce, all_to_all, scatter
+from comm.lowering import DmaEngine, all_gather, all_reduce, all_to_all, reduce_scatter, scatter
 from comm.plan import CommPlanEntry, CommSegment
 from contracts.dtypes import dtype_bytes
 from contracts.exec_plan import Access, Command, ExecutionPlan
@@ -384,12 +384,18 @@ def _skip_zero_nodes(nodes: list[Node], provenance: dict[str, object]) -> set[st
 
 _REDISTRIBUTE_OP = {
     "all_reduce": "host_reduce",
+    "reduce_scatter": "host_reduce_scatter",
     "all_gather": "host_concat",
     "all_to_all": "host_permute",
     "scatter": "host_slice",
     "local_slice": "dpu_slice",
 }
-_REDISTRIBUTE_FN = {"all_reduce": all_reduce, "all_gather": all_gather, "all_to_all": all_to_all}
+_REDISTRIBUTE_FN = {
+    "all_reduce": all_reduce,
+    "reduce_scatter": reduce_scatter,
+    "all_gather": all_gather,
+    "all_to_all": all_to_all,
+}
 
 HostHandlerFn = Callable[[Node], "Callable | None"]
 

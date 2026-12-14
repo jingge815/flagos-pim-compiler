@@ -198,10 +198,10 @@ def _check_host_size(entry: CommPlanEntry, flat: np.ndarray, rows: int | None) -
 # 通信原语：收集、主机处理和回写。
 
 
-def all_reduce(entry: CommPlanEntry, engine: DmaEngine,
-          rows: int | None = None) -> np.ndarray:
-    """收集各 DPU 分片并执行求和或求均值，返回全局形状数组。"""
-    _check_entry(entry, "all_reduce")
+def _reduce_sum(entry: CommPlanEntry, engine: DmaEngine, rows: int | None,
+                expect: str) -> np.ndarray:
+    """收集各 DPU 部分和并归约后回写；all_reduce 与 reduce_scatter 共用执行体。"""
+    _check_entry(entry, expect)
     total = rows * _row_elems(entry) if rows is not None else entry.numel
     acc = np.zeros(total, dtype=entry.dtype)
     for seg, buf in _collect(entry, engine, rows):
@@ -211,6 +211,18 @@ def all_reduce(entry: CommPlanEntry, engine: DmaEngine,
         acc /= len(entry.collect_segments)
     _writeback(entry, engine, acc, rows)
     return acc.reshape(_out_shape(entry, rows))
+
+
+def all_reduce(entry: CommPlanEntry, engine: DmaEngine,
+          rows: int | None = None) -> np.ndarray:
+    """收集各 DPU 分片并执行求和或求均值，返回全局形状数组。"""
+    return _reduce_sum(entry, engine, rows, "all_reduce")
+
+
+def reduce_scatter(entry: CommPlanEntry, engine: DmaEngine,
+          rows: int | None = None) -> np.ndarray:
+    """归约后按目标分片写回各 DPU，每台只落自己的分片段。"""
+    return _reduce_sum(entry, engine, rows, "reduce_scatter")
 
 
 def all_gather(entry: CommPlanEntry, engine: DmaEngine,

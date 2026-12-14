@@ -12,7 +12,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from backend.dpu_sdk import dpu_alloc
-from comm.lowering import DmaEngine, all_gather, all_reduce, all_to_all, scatter
+from comm.lowering import DmaEngine, all_gather, all_reduce, all_to_all, reduce_scatter, scatter
 from comm.plan import build_comm_plan
 from contracts.pim_tensor_spec import Placement
 from tests.test_comm_plan import PARTIAL_SUM, REPLICATE, _dpu_spec, _edge, _host_spec
@@ -41,6 +41,24 @@ def test_all_reduce_sums_partials_and_writes_back() -> None:
     assert np.array_equal(acc, sum(partials).reshape(shape))
     for dpu_id in (0, 1):  # 向每个目标 DPU 回写结果。
         assert np.array_equal(_read(engine, dpu_id, 8), sum(partials))
+
+
+def test_reduce_scatter_sums_partials_and_writes_back_shards() -> None:
+    shape = (8,)
+    src = _dpu_spec(PARTIAL_SUM, shape, (0, 1))
+    dst = _dpu_spec(Placement("shard", 0), shape, (0, 1))
+    (entry,) = build_comm_plan([_edge(0, "reduce_scatter", src, dst, shape, reduce_type="sum")])
+    engine = _engine()
+    partials = [np.arange(8, dtype=np.float32) + i * 10 for i in (0, 1)]
+    for dpu_id, part in enumerate(partials):
+        engine.copy_to_dpu(dpu_id, 0, part)
+
+    acc = reduce_scatter(entry, engine)
+
+    total = sum(partials)
+    assert np.array_equal(acc, total.reshape(shape))
+    assert np.array_equal(_read(engine, 0, 4), total[:4])  # 每台只落自己的分片
+    assert np.array_equal(_read(engine, 1, 4), total[4:])
 
 
 def test_all_reduce_to_host_leaves_dpus_untouched_and_supports_mean() -> None:
@@ -132,6 +150,14 @@ def test_primitive_rejects_mismatched_entry_type() -> None:
     (entry,) = build_comm_plan([_edge(0, "all_gather", src, _host_spec(), shape)])
     with pytest.raises(ValueError, match="all_reduce 收到"):
         all_reduce(entry, _engine())
+    with pytest.raises(ValueError, match="reduce_scatter 收到"):
+        reduce_scatter(entry, _engine())
+    (reduce_entry,) = build_comm_plan(
+        [_edge(1, "reduce_scatter", _dpu_spec(PARTIAL_SUM, shape, (0, 1)),
+               _dpu_spec(Placement("shard", 0), shape, (0, 1)), shape, reduce_type="sum")]
+    )
+    with pytest.raises(ValueError, match="all_reduce 收到"):
+        all_reduce(reduce_entry, _engine())
 
 
 def test_megatron_pair_end_to_end_matches_torch() -> None:
