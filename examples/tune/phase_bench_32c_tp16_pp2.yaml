@@ -1,17 +1,21 @@
-# phase 域单点扫描（tp=1 基线 32×32；查表邮政链路 H→DPU 峰 0.27/D→H 峰 0.12 GB/s，片内 800 GB/s）
+# 32 核固定、2 级流水（tp16）；与纯流水 pp2 区分。
 version: 1
-run_name: ceva-phase-sweep-clkc750
+run_name: ceva-phase-bench-strategy-32c-tp16_pp2
 model:
   model_dir: null
   ir: null
   prefill_seq_len: 128
   max_seq: null
+  weight_residency:
+    linear: 4
+    lm_head: 8
+    embedding: 8
   trace:
     path: ../../../genesim/traces/phase_bench_64r_in128_pad256_out64.json
     num_requests: 64
     synthetic: null
 profile:
-  path: ../../contracts/profiles/ceva_64core_4e.json
+  path: ../../contracts/profiles/ceva_32core_4e.json
 optimization:
   constant_fold: true
   cse: true
@@ -21,9 +25,9 @@ space:
   strategy:
     enabled: true
     num_dpus:
-    - 64
+    - 32
     num_stages:
-    - 64
+    - 2
   op:
     enabled: true
     num_tasklets:
@@ -70,31 +74,31 @@ cache:
   mode: fast
 simulation:
   use_cost_sidecar: false
-  vendor_phase_file: ../../../genesim/models/llama2_7b_vendor_phase_in256_pp32.json
+  vendor_phase_file: ../../../genesim/models/llama2_7b_vendor_phase_in256_tp16_pp2.json
   vendor_device_factors:
     decode:
-      factor: 0.56442
+      factor: 0.5760366852331383
       shape:
-        query_tokens: 1
+        dtype: int8
         kv_slots: 1024
-        dtype: float16
+        query_tokens: 1
       engines_per_dpu: 4
       engine_spec: 8k
       workload:
         stage: decode
         graph: decode
         steps: 10
-      device_cycles: 18846471.6
-      analyzer_cycles: 1043458
+      device_cycles: 19234242.8
+      analyzer_cycles: 1043458.0
       analyzer_replicas: 32
-      m1_sha256: 4341847f4bbc673a9ebd2e28468a7c6d296f4c58764df981218dfb7852b46b3d
+      m1_sha256: 147742bc09d3508e0d0d6d34d17014ae49a1ca8cdeda07daa143b764ff51e266
       device_counters:
-        path: /data/fjg/ceva/runs/merged_ceva_20261115/run/performance_counters.txt
-        sha256: c95b000b20e3e4816a3a1bb679e80f218efbcb92309716e61ac3e43c2e46b529
+        path: /data2/jgfeng_data2/ywci/ceva-runs/t7_750_dev_kv1024/run/performance_counters.txt
+        sha256: ae7e5d3dc556c8a56b698c48a44839010ed422b56e464eab441749aa44d77fb8
     prefill:
-      factor: 3.0738025518262795
+      factor: 3.1139980301949635
       shape:
-        dtype: float16
+        dtype: int8
         kv_slots: 256
         query_tokens: 256
       engines_per_dpu: 4
@@ -103,23 +107,21 @@ simulation:
         stage: prefill
         graph: prompt
         steps: 1
-      device_cycles: 257750590.0
+      device_cycles: 261121141.0
       analyzer_cycles: 2620437.0
       analyzer_replicas: 32
-      m1_sha256: c9bbaa23076b95c829302a8cff5b66af927b1b6e56aa11dd12a7657e0694c7fc
+      m1_sha256: 956d4ca8bb28be0193bcbac8de221dced6fe1f6fd58588a5db615e85e056deba
       device_counters:
-        path: /data/fjg/ceva/runs/ours_in256_dev/run/performance_counters.txt
-        sha256: baf5efde3970fdbc131759fb0223fb16ade44842c364c3e9a7d8b87749e8adc6
+        path: /data2/jgfeng_data2/ywci/ceva-runs/t7_750_dev_kv1024/run/performance_counters.txt
+        sha256: ae7e5d3dc556c8a56b698c48a44839010ed422b56e464eab441749aa44d77fb8
 calibration:
   validation_report: null
 sweep:
-  fields:
-    vendor_phase_scaling:
-    - frequency_mhz: 750.0
+  fields: {}
   core_policy: fixed_dpus
   knee_improvement_threshold: 0.05
   pareto:
     resource: total_physical_memory_bytes
     direction: minimize
 output:
-  dir: ../../test-results/ceva-phase-bench/sweep-clkc750
+  dir: ../../test-results/ceva-phase-bench/strategy-32c-tp16_pp2

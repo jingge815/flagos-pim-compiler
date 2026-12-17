@@ -1482,9 +1482,10 @@ def _phase_export_costs(args: argparse.Namespace, bundle: Path,
     for profile, main_log in passes:
         argv += ["--profile-json", str(profile),
                  "--main-log", str(main_log)]
+    # 末尾 RMSNORM 在实测块外：按同型参考折算（join=formula）。
     argv += ["--ir", str(models_dir / _PIMIR_IR_NAME),
              "--placement", str(placement),
-             "--out", str(out)]
+             "--out", str(out), "--allow-formula"]
     _run(argv, cwd=_REPO_ROOT, log_path=log_dir / "phase_costs.log")
     return out
 

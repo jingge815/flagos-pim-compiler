@@ -232,9 +232,39 @@
       "unit": "count",
       "scope": "per npm core"
     },
+    "ceva.int8_macs_per_engine": {
+      "origin": "ceva_measured",
+      "evidence": "厂商目标 TDF 记录 Number of INT8 MACs=32K（每 SMPU 总量）；4e 折算每 Engine 8K，1e 为 32K",
+      "unit": "count",
+      "scope": "per engine"
+    },
+    "ceva.fp16_macs_per_engine": {
+      "origin": "ceva_measured",
+      "evidence": "厂商目标 TDF 记录 Number of FP16/BF16 MACs=8K（每 SMPU 总量）；4e 折算每 Engine 2K，1e 为 8K",
+      "unit": "count",
+      "scope": "per engine"
+    },
+    "ceva.on_die_bandwidth_gbs": {
+      "origin": "customer",
+      "evidence": "客户 2026-12-08 确认单颗 SMPU 片内数据访问带宽 0.8 TB/s",
+      "unit": "GB/s",
+      "scope": "per smpu"
+    },
+    "ceva.activation_bits": {
+      "origin": "customer",
+      "evidence": "厂商 2026-12-08 要求 4e 评测按 INT8 计；1e 分析路径保持 16 位",
+      "unit": "bit",
+      "scope": "vendor phase activation"
+    },
+    "ceva.kv_bits": {
+      "origin": "customer",
+      "evidence": "客户 2026-12-08 确认 KV 按 INT8 计；scale 默认 per-tensor",
+      "unit": "bit",
+      "scope": "kv cache"
+    },
     "pim.clock_period_ns": {
       "origin": "customer",
-      "evidence": "甲方产品口径 750 MHz，折 1.3333333333 ns；仿真平台 cnnha 的 frequencyOfNPM=1250 属另一时钟域",
+      "evidence": "甲方产品口径 750 MHz，折 1.3333333333 ns；厂商工具链按 750 MHz 目标配置（/data/fjg/ceva/env/targets_750）编译，M1 与设备计数同为此主频",
       "unit": "ns",
       "scope": "npm core"
     },
@@ -402,24 +432,24 @@
     },
     "vendor_phase.device_factor_decode": {
       "origin": "ceva_measured",
-      "evidence": "merged_ceva_20261115/run/performance_counters.txt 十步 decode 均值 18,846,471.6 cyc ÷ 32×1,043,458（L2A 分析器和）= 0.56442；分析器逐层串行求和未建模层间重叠",
+      "evidence": "runs/t7_750_dev_kv1024/run/performance_counters.txt 十步 decode 均值 19,234,242.8 cyc ÷ 32×1,043,458（1024 槽 decode 图 分析器和）= 0.57604；分析器逐层串行求和未建模层间重叠；decode 图取 ours_20261126，与 decode 档 M1 同源，设备仿真按 750 MHz 目标配置编译",
       "unit": "ratio",
       "scope": "scheduler.vendor_device_factors.decode.factor",
-      "status": "已生效；round12 起系数为完整标定身份记录（绑定 shape Tq=1/KV=1024/float16、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），单层值仍是厂商口径，系数只修聚合口径"
+      "status": "已生效；系数为完整标定身份记录（绑定 shape Tq=1/KV=1024/int8、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），跨标定形状显式拒绝"
     },
     "vendor_phase.device_factor_prefill": {
       "origin": "ceva_measured",
-      "evidence": "ours_in256_dev/run/performance_counters.txt prompt 257,750,590 cyc ÷ 32×2,620,437（in256 prompt 图 seq=256 分析器和）= 3.0738025518262795；分析器对大张量 L2 复用偏乐观",
+      "evidence": "runs/t7_750_dev_kv1024/run/performance_counters.txt prompt 261,121,141.0 cyc ÷ 32×2,620,437（in256 prompt 图 seq=256 分析器和）= 3.11400；分析器对大张量 L2 复用偏乐观；prompt 图取 ours_in256_20261129，与 prefill 档 M1 同源，设备仿真按 750 MHz 目标配置编译",
       "unit": "ratio",
       "scope": "scheduler.vendor_device_factors.prefill.factor",
-      "status": "已生效；系数为完整标定身份记录（绑定 shape Tq=256/KV=256/float16、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），跨标定形状显式拒绝；prefill 档来自 ours_in256_20261129 bundle prompt 图编译（gc_w13 29-11 profile）。历史旧推导（seq=1024 档 2.84636，merged_ceva_20261115）已被 in256 档取代"
+      "status": "已生效；系数为完整标定身份记录（绑定 shape Tq=256/KV=256/int8、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），跨标定形状显式拒绝"
     },
     "vendor_phase.frequency_mhz": {
       "origin": "gs_output",
-      "evidence": "M1 configuration.frequency=1250（GS 编译器输出）；vendor phase 时延换算用 sidecar 自带值（0.8ns）。conf 的 pim.clock_period_ns=1.3333 是甲方产品 750MHz 口径，保留给旧链路（U7）",
+      "evidence": "M1 configuration.frequency=750（GS 编译器按 750 MHz 目标配置编译的输出），与产品主频、pim.clock_period_ns=1.3333 ns 同一时钟域；相位时延按代价表自带的 1.3333 ns 换算",
       "unit": "MHz",
       "scope": "GS 编译器输出",
-      "status": "两口径并存，对齐基准取 GS 输出，差异列厂商咨询清单"
+      "status": "已统一；生成端校验 M1 频率等于 750，消费端校验编译周期等于运行时钟"
     },
     "vendor_phase.engines_per_dpu": {
       "origin": "gs_output",
@@ -451,23 +481,28 @@
     },
     "vendor_phase.weight_bit_count": {
       "origin": "gs_output",
-      "evidence": "M1 configuration.weight_bit_count=8，与 W4A8 权重位宽一致",
+      "evidence": "M1 configuration.weight_bit_count=8 是全局配置值；权重位宽以逐层 layer_weights_byte_count 为准：4096×4096 线性层 8,388,608 B（每元素 4 位），lm_head 每元素 8 位",
       "unit": "bit",
       "scope": "权重存储位宽",
-      "status": "已一致"
+      "status": "全局键不作权重位宽依据，以逐层字节数为准"
     },
     "vendor_phase_scaling": {
       "origin": "customer",
       "unit": "GB/s",
       "scope": "runtime on-die data access bandwidth for vendor-phase DMA component",
-      "evidence": "2026-12-01 用户指令：性能评测以 PIM 片内数据访问带宽 0.8 TB/s+ 为准。CEVA 分析器导出（sidecar hardware_context）的编译点锚点为 162 B/cycle × 1250 MHz = 202.5 GB/s；本字段把运行时片内访问带宽设为 800 GB/s，vendor 相位的 DMA 分量按 202.5/800 线性反比折算（计算分量与主频绑定不变），CEVA 导出产物与设备系数（0.56442/3.0738）完全不动。折算后总时延低于设备计数器实测值为该口径的有意切换（计数器设备不代表量产片片内带宽），属一阶工程估算：不重建计算/搬运重叠结构。clks 泳道的耦合值随 640 B/cycle × f 变化。"
+      "evidence": "2026-12-01 用户指令：性能评测以 PIM 片内数据访问带宽 0.8 TB/s+ 为准。CEVA 分析器导出（sidecar hardware_context）的编译点锚点为 162 B/cycle × 750 MHz = 121.5 GB/s；本字段把运行时片内访问带宽设为 800 GB/s，vendor 相位的 DMA 分量按 121.5/800 线性反比折算（计算分量与主频绑定不变），CEVA 导出产物与设备对齐系数不动。折算后总时延低于设备计数器实测值为该口径的有意切换（计数器设备不代表量产片片内带宽），属一阶工程估算：不重建计算/搬运重叠结构。clks 泳道的耦合值随 1066.7 B/cycle × f 变化。"
     }
   },
   "base_genesim_config": "conf/ceva_128core_4e.yaml",
   "ceva": {
     "engines_per_core": 4,
     "target_name": "m32k_vpu500_dtcm64_8m_1024k_4e",
-    "local_memory_bytes": 8000000000
+    "local_memory_bytes": 8000000000,
+    "int8_macs_per_engine": 8192,
+    "fp16_macs_per_engine": 2048,
+    "on_die_bandwidth_gbs": 800.0,
+    "activation_bits": 8,
+    "kv_bits": 8
   },
   "vendor_phase_scaling": {
     "ddr_bandwidth_gbs": 800.0

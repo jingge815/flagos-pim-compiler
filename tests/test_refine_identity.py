@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from genesim_bridge import refine_identity as ri
 from genesim_bridge.refine_identity import (refine_identity,
                                             refine_identity_matches,
@@ -27,6 +29,14 @@ _STALE_OPS = [{"op_id": 0, "op_type": "GEMM", "semantic_role": "q_proj",
                "flops": 999999},
               {"op_id": 1, "op_type": "RMSNORM", "semantic_role": "",
                "flops": 999999}]
+
+
+@pytest.fixture(autouse=True)
+def _clean_tool_identity_cache():
+    """工具链身份按进程缓存：用例前后各清一次，改过工具选择的身份不串到别的用例。"""
+    ri._tool_sha256.cache_clear()
+    yield
+    ri._tool_sha256.cache_clear()
 
 
 class TestRefineIdentityModule:

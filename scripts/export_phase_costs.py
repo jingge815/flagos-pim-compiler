@@ -53,18 +53,23 @@ def _measured_gml(bundle: Path, model_path: str) -> Path:
 
 def _collect_one_pass(bundle: Path, profile_json: Path, main_log: Path,
                       ir: Dict[str, Any], placement: Dict[str, Any],
-                      *, aggregate: str) -> Dict[str, Any]:
+                      *, aggregate: str,
+                      expected_frequency_mhz: float | None = None,
+                      allow_formula: bool = False
+                      ) -> Dict[str, Any]:
     """采集+映射一个 stage 的 profile，返回 collected 与 mapped。"""
     for path in (profile_json, main_log):
         if not Path(path).is_file():
             raise RuntimeError(f"输入不存在：{path}")
     collected = vendor_phase_costs.collect_phase_costs(
-        bundle, profile_json, main_log, aggregate=aggregate)
+        bundle, profile_json, main_log, aggregate=aggregate,
+        expected_frequency_mhz=expected_frequency_mhz)
     gml_path = _measured_gml(bundle, json.loads(
         profile_json.read_text())["configuration"]["model path"])
     mapped = phase_mapping.map_operators(
         collected["vendor_phases"], collected["layer_parameters"],
         gml_path, ir, placement, aggregate=aggregate,
+        allow_formula=allow_formula,
         layer_input_dims=collected["layer_input_dims"],
         layer_output_dims=collected["layer_output_dims"])
     return {"collected": collected, "mapped": mapped}
@@ -100,6 +105,15 @@ def _merge_passes(passes: list[Dict[str, Any]]) -> Dict[str, Any]:
                                               key=lambda ref: ref["phase"])
             for agg_stage, agg in entry["stages"].items():
                 current["stages"][agg_stage] = agg
+            if entry.get("join") == "formula":
+                # 公式条目逐档合并，参考层名换成本档的规范键
+                price = current.setdefault(
+                    "price", {**entry["price"], "stages": {}})
+                price["stages"].update({
+                    agg_stage: {**term, "reference": [
+                        phase_key(agg_stage, name)
+                        for name in term["reference"]]}
+                    for agg_stage, term in entry["price"]["stages"].items()})
     vendor_phases: Dict[str, Any] = {}
     for single in passes:
         for name, phase in single["collected"]["vendor_phases"].items():
@@ -122,10 +136,12 @@ def _merge_passes(passes: list[Dict[str, Any]]) -> Dict[str, Any]:
     # 算子（该档进 gaps）时不得产出「算子只覆盖单档」的 sidecar——缺档
     # 会把失败推迟到运行时选档，导出即报错。
     for op_id, entry in operators.items():
-        if entry.get("join") == "absorbed":
+        if entry.get("join") in ("absorbed", "view"):
             continue
-        missing = sorted(set(stages_present)
-                         - set(entry.get("stages") or {}))
+        covered = (entry["price"]["stages"]
+                   if entry.get("join") == "formula"
+                   else entry.get("stages") or {})
+        missing = sorted(set(stages_present) - set(covered))
         if missing:
             raise RuntimeError(
                 f"算子 {op_id} 只在 {sorted(entry.get('stages') or {})} 档"
@@ -166,7 +182,10 @@ def _merge_passes(passes: list[Dict[str, Any]]) -> Dict[str, Any]:
 def build_sidecar(bundles: list[Path], profile_jsons: list[Path],
                   main_logs: list[Path],
                   ir_path: Path, placement_path: Path, *,
-                  aggregate: str = "sum") -> Dict[str, Any]:
+                  aggregate: str = "sum",
+                  expected_frequency_mhz: float | None = None,
+                  allow_formula: bool = False
+                  ) -> Dict[str, Any]:
     """跑完整采集+映射流水，返回通过 schema 校验的 sidecar dict。
 
     profile_jsons/main_logs/bundles 一一对应；多组时每组是一个 stage 的
@@ -197,7 +216,9 @@ def build_sidecar(bundles: list[Path], profile_jsons: list[Path],
     placement = json.loads(Path(placement_path).read_text())
     passes = [
         _collect_one_pass(bundle, Path(profile_json), Path(main_log),
-                          ir, placement, aggregate=aggregate)
+                          ir, placement, aggregate=aggregate,
+                          expected_frequency_mhz=expected_frequency_mhz,
+                          allow_formula=allow_formula)
         for bundle, profile_json, main_log in zip(
                 bundles, profile_jsons, main_logs)
     ]
@@ -251,6 +272,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", required=True, help="sidecar 输出路径")
     parser.add_argument("--aggregate", choices=("sum", "max"), default="sum",
                         help="多相层聚合到原始算子的口径（默认 sum）")
+    parser.add_argument("--expected-frequency-mhz", type=float, default=750.0,
+                        help="M1 编译点期望频率（默认 750，产品主频）")
+    parser.add_argument("--allow-formula", action="store_true",
+                        help="实测块外的非视图算子按同型参考折算"
+                             "（join=formula）；缺省这类算子进 gaps")
     parser.add_argument("--self-check", action="store_true",
                         help="重放模式：与 --out 现有快照逐字节比对，不一致退出 1")
     args = parser.parse_args(argv)
@@ -259,7 +285,9 @@ def main(argv: list[str] | None = None) -> int:
             [Path(p) for p in args.bundle],
             [Path(p) for p in args.profile_json],
             [Path(p) for p in args.main_log],
-            Path(args.ir), Path(args.placement), aggregate=args.aggregate)
+            Path(args.ir), Path(args.placement), aggregate=args.aggregate,
+            expected_frequency_mhz=args.expected_frequency_mhz,
+            allow_formula=args.allow_formula)
     except (ValueError, RuntimeError, OSError, json.JSONDecodeError,
             KeyError) as exc:
         print(f"错误: {exc}", file=sys.stderr)
@@ -292,8 +320,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"vendor phase sidecar 已写出：{args.out}")
     print(f"  vendor 层 {coverage['vendor_layers']}，映射算子 "
           f"{coverage['mapped_ops']}，复制 {coverage['replicated_ops']}，"
-          f"absorbed {coverage['absorbed_ops']}，non-gml "
-          f"{coverage['non_gml_ops']}，gaps {len(gaps)}")
+          f"absorbed {coverage['absorbed_ops']}，视图 "
+          f"{coverage['view_ops']}，公式 {coverage['formula_ops']}，"
+          f"gaps {len(gaps)}")
     if gaps:
         # round11 问题1：非空 gaps 的导出不得宣称验证通过——独立导出、
         # 冻结重放与 --skip-simulation 主流程都经此退出码拦截，CEVA 正式

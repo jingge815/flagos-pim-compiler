@@ -13,6 +13,7 @@ from typing import Callable
 import numpy as np
 import torch
 
+from contracts.gml_quant import INT8_MAX, INT8_MIN
 from memory.kv_layout import PIMStaticKVCache, decode_mask, prefill_mask
 from runtime import kernels_pim
 
@@ -1246,9 +1247,13 @@ def sdpa_kv_info(node, kv_specs, layer_of_node, np_dtype) -> dict | None:
     if layer is None:
         return None
     heads = []
+    # 持有本层 KV 的第一台 DPU：元素类型、槽数与 scale 以它为准（流水并行时
+    # 每台 DPU 只持有部分层，scale 不能从别的 DPU 上取）。
+    holder = None
     for dpu_id, spec in sorted(kv_specs.items()):
         if layer not in spec.layers:
             continue
+        holder = holder or spec
         for head in spec.kv_heads:
             row = spec.head_dim * spec.dtype_bytes
             heads.append({
@@ -1260,16 +1265,32 @@ def sdpa_kv_info(node, kv_specs, layer_of_node, np_dtype) -> dict | None:
                 # 槽位主序下槽 s 的偏移 = 槽 0 基址 + s × 槽步长。
                 "slot_stride": int(spec.kv_allocated_bytes // spec.num_slots),
             })
-    if not heads:
+    if holder is None:
         return None
     return {
         "layer": int(layer),
-        "max_seq": int(next(iter(kv_specs.values())).max_seq),
-        "head_dim": int(next(iter(kv_specs.values())).head_dim),
+        "max_seq": int(holder.max_seq),
+        "head_dim": int(holder.head_dim),
         "np_dtype": str(np_dtype),
-        "num_slots": int(next(iter(kv_specs.values())).num_slots),
+        # KV 落盘的元素类型：int8 时量化存储，否则与计算精度相同。
+        "kv_dtype": "int8" if holder.dtype_bytes == 1 else str(np_dtype),
+        "num_slots": int(holder.num_slots),
         "heads": heads,
+        # int8 的本层静态 scale；浮点 KV 没有这两个键。
+        **({"k_scale": holder.kv_scales[layer][0],
+            "v_scale": holder.kv_scales[layer][1]} if holder.dtype_bytes == 1 else {}),
     }
+
+
+def kv_quantize(row: np.ndarray, scale: float) -> np.ndarray:
+    """把一行 K 或 V 按静态 scale 量化成 int8：除以 scale、取整、截到 [-128, 127]。"""
+    return np.clip(np.rint(row.astype(np.float32) / np.float32(scale)),
+                   INT8_MIN, INT8_MAX).astype(np.int8)
+
+
+def kv_dequantize(quantized: np.ndarray, scale: float, dtype) -> np.ndarray:
+    """把 int8 的 K 或 V 乘 scale 还原成计算精度。"""
+    return quantized.astype(dtype) * np.asarray(scale, dtype=dtype)
 
 
 def _kv_row_write(hal, owner: int, base: int, slot_index: int,
@@ -1304,7 +1325,7 @@ def _compiled_kv_cache(value_shape: tuple[int, ...], cache_elems: int,
                        dtype: np.dtype, *, ctx: _OpContext | None = None):
     """按一行新值的形状编一个 `pim.kv_cache` 散写；工具链不在位时返回 None。
 
-    元素类型跟着 KV 区域的 dtype 走（运行时存 fp16），不是量化后的 i8。
+    元素类型跟着 KV 区域的存储类型走：int8 的 KV 传 i8，浮点 KV 传 fp16。
     """
     key = (ctx, "kv_cache", value_shape, cache_elems, str(dtype))
     if key in _COMPILED_KERNEL_CACHE:
@@ -1344,8 +1365,18 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
         raise RuntimeError(
             "注意力命令里没有 KV 区域信息；build_execution_plan 要传 sdpa_info_of")
     np_dtype = np.dtype(info["np_dtype"])
+    kv_dtype = np.dtype(info["kv_dtype"])
+    quantized = kv_dtype == np.int8
     max_seq = int(info["max_seq"])
     head_dim = int(info["head_dim"])
+
+    # int8 时新行先量化、历史读回后反量化；浮点 KV 原样读写。
+    def store(x, scale):
+        return kv_quantize(x, scale) if quantized else np.ascontiguousarray(x, kv_dtype)
+
+    def history(owner, off, scale):
+        raw = hal.read_local(owner, off, (max_seq, head_dim), kv_dtype)
+        return kv_dequantize(raw, scale, np_dtype) if quantized else raw
 
     args = _read_tensor_args(hal, dpu_id, cmd)
     q, k, v = args[0], args[1], args[2]
@@ -1375,10 +1406,10 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
             for t in range(tq):
                 row = pos_of[b] + t
                 _kv_row_write(hal, owner, k_off, row,
-                              np.ascontiguousarray(k[b, head, t], np_dtype), max_seq,
+                              store(k[b, head, t], info.get("k_scale")), max_seq,
                               ctx=_ctx_of(cmd))
                 _kv_row_write(hal, owner, v_off, row,
-                              np.ascontiguousarray(v[b, head, t], np_dtype), max_seq,
+                              store(v[b, head, t], info.get("v_scale")), max_seq,
                               ctx=_ctx_of(cmd))
 
         # 2. 读整段历史并算注意力：三段各自走设备算子（`pim.matmul` 两次、
@@ -1390,8 +1421,8 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
                 continue
             k_off = entry["k_off"] + b * entry["slot_stride"]
             v_off = entry["v_off"] + b * entry["slot_stride"]
-            k_hist = hal.read_local(owner, k_off, (max_seq, head_dim), np_dtype)
-            v_hist = hal.read_local(owner, v_off, (max_seq, head_dim), np_dtype)
+            k_hist = history(owner, k_off, info.get("k_scale"))
+            v_hist = history(owner, v_off, info.get("v_scale"))
             for t in range(tq):
                 scores = matmul(k_hist, q[b, head, t][:, None]).reshape(-1)
                 scores = scores.astype(np.float32) * scale

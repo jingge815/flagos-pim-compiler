@@ -44,19 +44,22 @@ PER_CORE_TFLOPS_FP16 = 8192 * 750e6 * 2 / 1e12
 PER_CORE_TOPS_INT8 = 32768 * 750e6 * 2 / 1e12
 
 
-def model_param_count(config: Mapping[str, Any]) -> int:
-    """按模型形状推参数量（权重矩阵 + 词表，norm 等小项只计末层 RMSNorm）。"""
+def model_param_split(config: Mapping[str, Any]) -> tuple[int, int]:
+    """把参数量拆成线性层与词表两部分，供部署位宽分别计价。"""
     hidden = config["hidden_size"]
     inter = config["intermediate_size"]
     layers = config["num_hidden_layers"]
     vocab = config["vocab_size"]
     per_layer = 4 * hidden * hidden + 3 * hidden * inter
-    count = layers * per_layer + 2 * hidden
-    if config.get("tie_word_embeddings", False):
-        count += vocab * hidden
-    else:
-        count += 2 * vocab * hidden
-    return count
+    linear = layers * per_layer + 2 * hidden
+    lm_head = vocab * hidden if config.get("tie_word_embeddings", False) \
+        else 2 * vocab * hidden
+    return linear, lm_head
+
+
+def model_param_count(config: Mapping[str, Any]) -> int:
+    """按模型形状推参数量（权重矩阵 + 词表，norm 等小项只计末层 RMSNorm）。"""
+    return sum(model_param_split(config))
 
 
 def _load_sweep_points(path: Path | None) -> list[dict]:
@@ -80,17 +83,27 @@ def roofline_analysis(
     per_core_spec_cap_gbs: float,
     intra_core_bandwidth_gbs: float,
     num_cores: int,
+    linear_bits: int | None = None,
+    lm_head_bits: int | None = None,
+    activation_bits: int | None = None,
+    kv_bits: int | None = None,
     sweep_points: list[Mapping[str, Any]] | None = None,
 ) -> dict:
     """按 roofline 公式反推目标条件；返回报告用的结构化结果。"""
     params = model_param_count(config)
+    linear_params, lm_head_params = model_param_split(config)
     hidden = config["hidden_size"]
     layers = config["num_hidden_layers"]
     kv_heads = config.get("num_key_value_heads", config["num_attention_heads"])
     head_dim = hidden // config["num_attention_heads"]
+    # 未给部署位宽时按 bytes_per_element 回退，旧调用结果不变。
+    lb = 8 * bytes_per_element if linear_bits is None else linear_bits
+    lmb = 8 * bytes_per_element if lm_head_bits is None else lm_head_bits
+    ab = 8 * bytes_per_element if activation_bits is None else activation_bits
+    kb = 8 * bytes_per_element if kv_bits is None else kv_bits
     # 每步权重全量读一次；KV 按并发请求 × 当前序列长度读出。
-    weights = params * bytes_per_element
-    kv_per_token = 2 * kv_heads * head_dim * bytes_per_element * layers
+    weights = (linear_params * lb + lm_head_params * lmb) / 8
+    kv_per_token = 2 * kv_heads * head_dim * (kb / 8) * layers
     kv_per_step = concurrency * seq_len * kv_per_token
     step_bytes = weights + kv_per_step
     step_time = concurrency / target_tokens_per_s
@@ -101,7 +114,7 @@ def roofline_analysis(
     # 链路条件：TP 归约每层搬运约 2×hidden×并发，环形归约读+写各一遍。
     # 字节率 ×8 才是 Gbit/s（与 genesim CommLink.bandwidth_gbps 同单位）。
     allreduce_bytes_per_step = (
-        concurrency * layers * 2 * hidden * bytes_per_element * 2)
+        concurrency * layers * 2 * hidden * (ab / 8) * 2)
     link_gbps_needed = allreduce_bytes_per_step / step_time * 8 / 1e9
     throughput = None
     if sweep_points:
@@ -121,6 +134,10 @@ def roofline_analysis(
     return {
         "params": params,
         "bytes_per_element": bytes_per_element,
+        "linear_bits": lb,
+        "lm_head_bits": lmb,
+        "activation_bits": ab,
+        "kv_bits": kb,
         "weights_bytes": weights,
         "kv_bytes_per_step": kv_per_step,
         "step_bytes": step_bytes,
@@ -170,7 +187,9 @@ def _markdown(result: Mapping[str, Any], precision: str) -> str:
     elif not result.get("sweep_declared", False):
         coverage = ("\n- 互证状态：未声明互证扫描输入（--sweep-jsonl），"
                     "本输出未互证")
-    return f"""## 百 tokens/s 目标反推（{precision} 口径）
+    # 英文精度名与“口径”之间留空格，中文的“部署位宽”不留。
+    label = f"{precision} 口径" if precision.isascii() else f"{precision}口径"
+    return f"""## 百 tokens/s 目标反推（{label}）
 
 - 模型参数量 {result['params']:,}，每步必需字节 = 权重
   {result['weights_bytes'] / 1e9:.2f} GB + KV {result['kv_bytes_per_step'] / 1e9:.2f} GB
@@ -221,8 +240,16 @@ def main(argv: list[str] | None = None) -> int:
                         default=INTRA_CORE_BANDWIDTH_BPS / 1e9)
     parser.add_argument("--per-core-bandwidth-gbs", type=float, default=None,
                         help="显式每核有效供给带宽（phase 域用 sidecar 编译点"
-                             " 202.5 GB/s=162B/cycle×1250MHz）；缺省按画像"
-                             "拟合斜率折算（旧链路口径）")
+                             " 121.5 GB/s=162B/cycle×750MHz）；缺省按画像"
+                             "拟合斜率折算（旧链路标准）")
+    parser.add_argument("--linear-bits", type=int, default=None,
+                        help="线性层权重部署位宽（如 4）；缺省按 bytes_per_element")
+    parser.add_argument("--lm-head-bits", type=int, default=None,
+                        help="lm_head 与词表权重部署位宽（如 8）")
+    parser.add_argument("--activation-bits", type=int, default=None,
+                        help="激活位宽（如 8）")
+    parser.add_argument("--kv-bits", type=int, default=None,
+                        help="KV 位宽（如 8）")
     parser.add_argument("--out", default=None, help="markdown 输出路径")
     args = parser.parse_args(argv)
     config = json.loads(Path(args.model_config).read_text())
@@ -257,11 +284,18 @@ def main(argv: list[str] | None = None) -> int:
                   "成功扫描点，互证不可用", file=sys.stderr)
             return 1
     sections = []
-    for precision, bpe in (("FP16", 2), ("INT8", 1)):
+    # 给了任一部署位宽就只出一节：两节的字节已经相同，再按精度分节只是重复。
+    deployment_bits = (args.linear_bits, args.lm_head_bits,
+                       args.activation_bits, args.kv_bits)
+    precisions = (("FP16", 2), ("INT8", 1)) if all(
+        bits is None for bits in deployment_bits) else (("部署位宽", 2),)
+    for precision, bpe in precisions:
         result = roofline_analysis(
             config=config, target_tokens_per_s=args.target_tokens_per_s,
             concurrency=args.concurrency, seq_len=args.seq_len,
             bytes_per_element=bpe,
+            linear_bits=args.linear_bits, lm_head_bits=args.lm_head_bits,
+            activation_bits=args.activation_bits, kv_bits=args.kv_bits,
             per_core_bandwidth_gbs=per_core_effective,
             per_core_spec_cap_gbs=SPEC_CAP_BPS / 1e9,
             intra_core_bandwidth_gbs=args.intra_core_bandwidth_gbs,

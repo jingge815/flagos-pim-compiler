@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import dataclasses
+
 import numpy as np
 import pytest
 import torch
@@ -207,6 +209,88 @@ def test_kv_access_matches_layout() -> None:
 def test_format_kv_layout_printable() -> None:
     text = format_kv_layout(_specs())
     assert "dpu0" in text and "kv_allocated_bytes=4096" in text and "kv_heads=[0..1]" in text
+
+
+# int8 KV：每元素 1 字节，每层 K、V 各带一个静态 scale。
+
+INT8_SCALES = {0: (0.047, 0.0098), 1: (0.047, 0.0101)}
+
+
+def _int8_spec(dpu_id: int = 0, kv_base: int = 0, *,
+               scales=INT8_SCALES) -> KVRegionSpec:
+    return KVRegionSpec(
+        dpu_id=dpu_id, layers=[0, 1], kv_heads=[0, 1],
+        q_heads_by_kv={0: [0], 1: [1]}, max_seq=MAX_SEQ, head_dim=HEAD_DIM,
+        dtype_bytes=1, kv_base=kv_base, kv_scales=dict(scales))
+
+
+def test_int8_kv_is_one_byte_per_element() -> None:
+    """int8 规格的字节数与地址区间都按每元素 1 字节算，恰好是 fp16 的一半。"""
+    spec = build_kv_layout(_int8_spec(kv_base=1024), align=64)
+    assert kv_bytes(spec) == 2 * 2 * 16 * 2 * 8 * 1
+    assert spec.kv_allocated_bytes == kv_bytes(spec)
+    assert spec.kv_off[(0, 0, 0, "v")] == 1024 + MAX_SEQ * HEAD_DIM  # 一个 K 子块 128 字节
+    acc = kv_access(spec, layer=1, head=1, which="k", pos_start=3, pos_end=7)
+    assert (acc.offset, acc.length) == (
+        spec.kv_off[(0, 1, 1, "k")] + 3 * HEAD_DIM, 4 * HEAD_DIM)
+    fp16 = dataclasses.replace(spec, dtype_bytes=2, kv_scales={})
+    assert kv_bytes(spec) * 2 == kv_bytes(fp16)
+    text = format_kv_layout({0: spec})
+    assert "int8" in text and "k_scale" in text and "v_scale" in text
+
+
+@pytest.mark.parametrize("scales", [
+    {},                                     # int8 却不带 scale
+    {0: (0.047, 0.0098)},                   # 缺一层
+    {0: (0.0, 0.0098), 1: (0.047, 0.0101)},  # scale 为 0
+    {0: (0.047, float("inf")), 1: (0.047, 0.0101)},
+])
+def test_int8_kv_requires_a_positive_scale_for_every_layer(scales) -> None:
+    with pytest.raises(ValueError, match="scale"):
+        build_kv_layout(_int8_spec(scales=scales), align=64)
+
+
+def test_unquantized_kv_rejects_scales() -> None:
+    spec = _int8_spec()
+    spec.dtype_bytes = 2
+    with pytest.raises(ValueError, match="scale"):
+        build_kv_layout(spec, align=64)
+
+
+def test_kv_specs_from_placement_splits_scales_by_layer() -> None:
+    """按层号排列的 scale 切给各 DPU：每台只留自己持有的层。"""
+    spec = _k_proj_spec(num_dpus=2, num_kv_heads=4, head_dim=2, hidden=8)
+    specs = kv_specs_from_placement(
+        spec, layers=[0, 1], num_kv_heads=4, num_q_heads=4, head_dim=2,
+        max_seq=16, dtype_bytes=1, kv_base=0,
+        kv_scales=[(0.5, 0.25), (0.125, 1.0)])
+    assert [s.kv_scales for s in specs.values()] == [
+        {0: (0.5, 0.25), 1: (0.125, 1.0)}] * len(specs)
+    unscaled = kv_specs_from_placement(
+        spec, layers=[0, 1], num_kv_heads=4, num_q_heads=4, head_dim=2,
+        max_seq=16, dtype_bytes=1, kv_base=0)
+    with pytest.raises(ValueError, match="scale"):  # 布局时校验
+        build_kv_layout(unscaled[0], align=64)
+
+
+def test_int8_cache_roundtrip_is_one_byte_per_element() -> None:
+    """int8 缓存按 1 字节落盘：读回写入的整数，浮点行被拒。"""
+    backend = _backend()
+    specs = {0: build_kv_layout(_int8_spec(0), align=64)}
+    cache = PIMStaticKVCache(backend, specs, wram_budget_bytes=WRAM_BUDGET)
+    rng = np.random.default_rng(0)
+    k = rng.integers(-128, 128, HEAD_DIM, dtype=np.int8)
+    v = rng.integers(-128, 128, HEAD_DIM, dtype=np.int8)
+    cache.update(0, 3, {0: {0: k, 1: k}}, {0: {0: v, 1: v}})
+    K, V = cache.read_tile(0, 0, 0, 3, 4)
+    assert K.dtype == np.int8
+    assert np.array_equal(K[0], k) and np.array_equal(V[0], v)
+    raw = backend.read_local(0, specs[0].kv_off[(0, 0, 0, "k")], (MAX_SEQ, HEAD_DIM),
+                             np.int8)
+    assert raw.nbytes == MAX_SEQ * HEAD_DIM and np.array_equal(raw[3], k)
+    with pytest.raises(ValueError, match="dtype"):
+        cache.update(0, 4, {0: {0: np.zeros(HEAD_DIM, np.float16), 1: k}},
+                    {0: {0: v, 1: v}})
 
 
 # 运行时 KV 读写和掩码。

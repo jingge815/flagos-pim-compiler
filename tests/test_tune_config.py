@@ -124,6 +124,50 @@ def test_weight_residency_rejects_unknown_bits(tmp_path):
         load_config(write_config(tmp_path, mutate))
 
 
+def test_batch_size_is_parsed_into_model_config(tmp_path):
+    def mutate(data):
+        data["model"]["batch_size"] = 4
+    cfg = load_config(write_config(tmp_path, mutate))
+    assert cfg.model.batch_size == 4
+    # 不写就是 None：单请求路径，生效配置与原来逐字节一致。
+    plain = load_config(write_config(tmp_path))
+    assert plain.model.batch_size is None
+    assert cfg.to_json()["model"]["batch_size"] == 4
+    assert "batch_size" not in plain.to_json()["model"]
+
+
+def test_batch_size_rejects_values_below_two(tmp_path):
+    def mutate(data):
+        data["model"]["batch_size"] = 1
+    with pytest.raises(ValueError, match="batch_size"):
+        load_config(write_config(tmp_path, mutate))
+
+
+def test_batch_size_requires_aligned_equal_length_requests():
+    """closed batch 整组进出：请求数须整除组大小，且等长等输出。"""
+    from tune.config import ModelConfig, TraceConfig
+
+    model = ModelConfig(
+        model_dir=REPO_ROOT, ir=None, prefill_seq_len=128, max_seq=None,
+        trace=TraceConfig(path=None, num_requests=3, synthetic=None),
+        batch_size=2)
+    misaligned = TraceSnapshot(source="unit", requests=(
+        RequestBound(prompt_tokens=128, output_tokens=32),
+        RequestBound(prompt_tokens=128, output_tokens=32),
+        RequestBound(prompt_tokens=128, output_tokens=32)))
+    with pytest.raises(ValueError, match="整除"):
+        validate_workload_bounds(model, misaligned)
+    mixed = TraceSnapshot(source="unit", requests=(
+        RequestBound(prompt_tokens=128, output_tokens=32),
+        RequestBound(prompt_tokens=128, output_tokens=31)))
+    with pytest.raises(ValueError, match="等长"):
+        validate_workload_bounds(model, mixed)
+    aligned = TraceSnapshot(source="unit", requests=(
+        RequestBound(prompt_tokens=128, output_tokens=32),
+        RequestBound(prompt_tokens=128, output_tokens=32)))
+    assert validate_workload_bounds(model, aligned) == 160
+
+
 def test_unknown_nested_field_is_rejected(tmp_path):
     def mutate(data):
         data["space"]["op"]["super_tasklets"] = 8

@@ -29,7 +29,7 @@ ROUTE_MODES = ("direct", "host_relay")
 CEVA_LINK_DOMAINS = ("HOST", "PIM", "CPU")
 # 正式 CEVA 机器的合法 (设备数, 每设备簇数) 组合，与 genesim
 # config_loader.CEVA_MACHINE_SHAPES 同一契约；总核数为机器身份。
-CEVA_MACHINE_SHAPES = ((1, 1), (1, 64), (1, 128), (8, 8), (4, 16))
+CEVA_MACHINE_SHAPES = ((1, 1), (1, 64), (1, 128), (8, 8), (4, 16), (4, 8))
 
 # 参与编译键的字段。时钟、周期、链路和基配置只影响仿真。
 _COMPILE_FIELDS = (
@@ -76,6 +76,11 @@ class LinkSpec:
         return out
 
 
+# INT4/FP8 峰值暂按 INT8 网格的倍数折算，待厂商书面确认。
+INT4_PER_INT8 = 4
+FP8_PER_INT8 = 1
+
+
 @dataclass(frozen=True)
 class CevaProfile:
     """CEVA 专属字段；非 CEVA 画像为 None。"""
@@ -83,12 +88,32 @@ class CevaProfile:
     engines_per_core: int
     target_name: str
     local_memory_bytes: int
+    # TDF 的每 Engine 乘加数；4e 为 8K/2K，1e 为 32K/8K。
+    int8_macs_per_engine: int = 8192
+    fp16_macs_per_engine: int = 2048
+    on_die_bandwidth_gbs: float = 800.0
+    # 厂商相位通道的激活位宽与 KV 部署位宽；默认 16 保持旧行为。
+    activation_bits: int = 16
+    kv_bits: int = 16
+
+    @property
+    def int8_macs_per_smpu(self) -> int:
+        return self.int8_macs_per_engine * self.engines_per_core
+
+    @property
+    def fp16_macs_per_smpu(self) -> int:
+        return self.fp16_macs_per_engine * self.engines_per_core
 
     def to_json(self) -> dict[str, Any]:
         return {
             "engines_per_core": self.engines_per_core,
             "target_name": self.target_name,
             "local_memory_bytes": self.local_memory_bytes,
+            "int8_macs_per_engine": self.int8_macs_per_engine,
+            "fp16_macs_per_engine": self.fp16_macs_per_engine,
+            "on_die_bandwidth_gbs": self.on_die_bandwidth_gbs,
+            "activation_bits": self.activation_bits,
+            "kv_bits": self.kv_bits,
         }
 
 
@@ -162,6 +187,36 @@ class HardwareProfile:
         usable = self.cluster_memory_bytes - self.sys_reserve_bytes
         return usable // self.tensors_per_cluster
 
+    @property
+    def kv_bits(self) -> int:
+        """KV 部署位宽：容量核验按它折算请求字节，没有 CEVA 档案时按 16 位。"""
+        return self.ceva.kv_bits if self.ceva is not None else 16
+
+    def _require_ceva(self) -> CevaProfile:
+        if self.ceva is None:
+            raise ValueError("非 CEVA 画像没有 CEVA 峰值")
+        return self.ceva
+
+    @property
+    def fp16_peak_tflops(self) -> float:
+        """每 SMPU 的 FP16 峰值，按 8K 乘加网格与当前时钟折算。"""
+        ceva = self._require_ceva()
+        return ceva.fp16_macs_per_smpu * 2 * (1e9 / self.clock_period_ns) / 1e12
+
+    @property
+    def int8_peak_tops(self) -> float:
+        """每 SMPU 的 INT8 峰值，按 32K 乘加网格与当前时钟折算。"""
+        ceva = self._require_ceva()
+        return ceva.int8_macs_per_smpu * 2 * (1e9 / self.clock_period_ns) / 1e12
+
+    @property
+    def int4_peak_tops(self) -> float:
+        return self.int8_peak_tops * INT4_PER_INT8
+
+    @property
+    def fp8_peak_tflops(self) -> float:
+        return self.int8_peak_tops * FP8_PER_INT8
+
     def validate_dpus(self, num_dpus: int) -> int:
         """校验逻辑 DPU 数是 2 的幂且不超过物理簇数。"""
         if isinstance(num_dpus, bool) or not isinstance(num_dpus, int) or num_dpus <= 0:
@@ -213,6 +268,8 @@ class HardwareProfile:
     def compile_profile_sha256(self) -> str:
         """只覆盖编译相关字段的摘要；时钟变化不触发重编。"""
         payload = {field: getattr(self, field) for field in _COMPILE_FIELDS}
+        # KV 部署位宽决定 KV 布局与执行计划，属于编译相关字段。
+        payload["kv_bits"] = self.kv_bits
         return _sha256_json(payload)
 
     def profile_sha256(self) -> str:
@@ -569,6 +626,15 @@ def _validate_ceva(profile: HardwareProfile) -> None:
     ceva = profile.ceva
     _require_int(ceva.engines_per_core, "ceva.engines_per_core")
     _require_int(ceva.local_memory_bytes, "ceva.local_memory_bytes")
+    _require_int(ceva.int8_macs_per_engine, "ceva.int8_macs_per_engine")
+    _require_int(ceva.fp16_macs_per_engine, "ceva.fp16_macs_per_engine")
+    _require_positive_float(ceva.on_die_bandwidth_gbs,
+                            "ceva.on_die_bandwidth_gbs")
+    for name, bits in (("activation_bits", ceva.activation_bits),
+                       ("kv_bits", ceva.kv_bits)):
+        _require_int(bits, f"ceva.{name}")
+        if bits not in (4, 8, 16):
+            raise ValueError(f"ceva.{name} 只能是 4/8/16，收到 {bits!r}")
     if not isinstance(ceva.target_name, str) or not ceva.target_name.strip():
         raise ValueError("ceva.target_name 必须是非空字符串")
     if ceva.local_memory_bytes != profile.cluster_memory_bytes:

@@ -17,14 +17,19 @@ from typing import Any, Dict, Optional, Tuple
 # vpu 档位回退只用 prefill/decode，lm_head 仅记录不参与评估档位选择。
 STAGES: Tuple[str, ...] = ("prefill", "decode", "lm_head")
 # 映射 join 方式：name_id=单相层同名直配/多相层前缀还原；signature=结构签名
-# 兜底或同构块复制；absorbed=被融合吸收、无独立 vendor 层。
-JOINS: Tuple[str, ...] = ("name_id", "signature", "absorbed")
+# 兜底或同构块复制；absorbed=被融合吸收、无独立 vendor 层；view=视图类算子，
+# 厂商图没有对应层、代价为零；formula=按同型参考折算的算子。
+JOINS: Tuple[str, ...] = ("name_id", "signature", "absorbed",
+                          "view", "formula")
+# 算子计价来源的四类计数（结果包台账 price_source 的键）：四数之和等于模型算子数。
+PRICE_SOURCES: Tuple[str, ...] = ("vendor", "view", "formula", "absorbed")
 # 硬件规格参数位：当前过渡配置 8k；32k 量产版仅预留枚举，数值不填不验证（U6）。
 ENGINE_SPECS: Tuple[str, ...] = ("8k", "32k")
 # v2（round04）：vendor_layers 升级为含分摊份额的结构化引用，聚合值由引用
 # 唯一推导；staged_profiles 逐档携带编译形状身份（query_tokens/kv_slots/
 # dtype）、main.log 摘要与完整硬件上下文；opcompiler 绑定逐算子 pimir 摘要。
-SCHEMA_VERSION = "vendor-phase-v2"
+# v3：join 增 view 与 formula，算子条目增 price（无厂商层算子的计价依据）。
+SCHEMA_VERSION = "vendor-phase-v3"
 
 # VendorPhaseEntry 数值字段的合法域：有限非负，dma 不得超过总量。
 _ENTRY_NUMERIC_FIELDS = ("engine_cycles", "compute_cycles", "dma_cycles")
@@ -75,6 +80,8 @@ class OperatorPhaseCost:
     # stages[stage] = {engine_cycles, compute_cycles, dma_cycles, memory_bytes,
     #                  n_phases, aggregation}
     stages: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    # view/formula 条目的计价依据；厂商周期与 absorbed 条目为 None。
+    price: Optional[Dict[str, Any]] = None
 
 
 def _fail(message: str) -> ValueError:
@@ -139,6 +146,56 @@ def _check_operator(op_id: str, entry: Any) -> None:
         for key in _AGG_NUMERIC_FIELDS:
             _check_nonneg_number(agg.get(key),
                                  f"operators.{op_id}.stages.{stage}.{key}")
+
+
+def _check_price(op_id: str, entry: Dict[str, Any],
+                 vendor_phases: Dict[str, Any],
+                 staged_stages: set) -> None:
+    """view/formula 条目的计价依据：无档位无引用，依据自带来源。"""
+    where = f"operators.{op_id}"
+    join = entry["join"]
+    price = entry.get("price")
+    if join not in ("view", "formula"):
+        if price is not None:
+            raise _fail(f"{where} 的 join={join!r} 条目不得带 price")
+        return
+    if entry.get("stages") or entry.get("vendor_layers"):
+        raise _fail(f"{where} 是 {join} 条目，不得携带档位或 vendor_layers")
+    if not isinstance(price, dict) or price.get("source") != join:
+        raise _fail(f"{where}.price 缺失或 source 不是 {join!r}，"
+                    f"收到 {price!r}")
+    if join == "view":
+        evidence = price.get("evidence")
+        if price.get("net_bytes") != 0 or not isinstance(evidence, str) \
+                or not evidence.strip():
+            raise _fail(f"{where}.price 须 net_bytes 为 0 且 evidence "
+                        "为非空字符串")
+        return
+    basis = price.get("basis")
+    if not isinstance(basis, str) or not basis.strip():
+        raise _fail(f"{where}.price.basis 必须是非空字符串")
+    terms = price.get("stages")
+    if not isinstance(terms, dict) or set(terms) != staged_stages:
+        raise _fail(f"{where}.price.stages 的键 {sorted(terms or {})} 必须"
+                    f"等于登记档位 {sorted(staged_stages)}")
+    for stage, term in terms.items():
+        at = f"{where}.price.stages.{stage}"
+        if not isinstance(term, dict):
+            raise _fail(f"{at} 必须是对象")
+        bytes_ = term.get("net_bytes")
+        if isinstance(bytes_, bool) or not isinstance(bytes_, int) \
+                or bytes_ < 0:
+            raise _fail(f"{at}.net_bytes 必须是非负整数，收到 {bytes_!r}")
+        _check_nonneg_number(term.get("compute_cycles"),
+                             f"{at}.compute_cycles")
+        reference = term.get("reference")
+        if not isinstance(reference, list) or not reference:
+            raise _fail(f"{at}.reference 必须是非空数组")
+        for key in reference:
+            if not (isinstance(key, str) and key in vendor_phases
+                    and split_phase_key(key)[0] == stage):
+                raise _fail(f"{at}.reference 的 {key!r} 不是 {stage} 档的 "
+                            "vendor_phases 键")
 
 
 def _ref_share(raw: Any, where: str) -> float:
@@ -261,7 +318,8 @@ def validate_sidecar_schema(data: Any) -> None:
         raise _fail("operators 必须是对象")
     for op_id, entry in operators.items():
         _check_operator(op_id, entry)
-        if entry.get("join") == "absorbed":
+        _check_price(op_id, entry, vendor_phases, staged_stages)
+        if entry.get("join") in ("absorbed", "view", "formula"):
             continue
         uncovered = sorted(set(entry.get("stages") or {}) - staged_stages)
         if uncovered:
@@ -806,6 +864,20 @@ def verify_phase_results_contract(summary: Dict[str, Any],
             f"vendor phase 台账 coverage.gaps 非空（gaps {len(gaps)} 条、"
             f"coverage.gaps={coverage_gaps}）：映射没有对全部可映射算子"
             "生效。")
+    price_source = consumption.get("price_source")
+    counts = price_source.values() if isinstance(price_source, dict) else ()
+    model_operators = coverage.get("model_operators")
+    if (not isinstance(price_source, dict)
+            or set(price_source) != set(PRICE_SOURCES)
+            or any(isinstance(c, bool) or not isinstance(c, int) or c < 0
+                   for c in counts)
+            or isinstance(model_operators, bool)
+            or not isinstance(model_operators, int)
+            or sum(counts) != model_operators):
+        raise _results_fail(
+            "vendor phase 消费台账的 price_source 不闭合（四类来源计数须为"
+            f"非负整数且之和等于 coverage.model_operators={model_operators!r}，"
+            f"实际 {price_source!r}）：存在没有计价来源的算子。")
 
 
 def _validate_contract() -> None:

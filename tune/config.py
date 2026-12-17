@@ -105,6 +105,8 @@ class ModelConfig:
     trace: TraceConfig
     # 部署常驻位宽策略；None 表示权重按数值类型占满（FP16 评测的缺省）。
     weight_residency: WeightResidency | None = None
+    # closed batch 组大小；None 表示单请求路径，只写键时与原来逐字节一致。
+    batch_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -259,6 +261,8 @@ class TuneConfig:
                 # 只在给了策略时写键：未给时生效配置与身份与原来逐字节一致。
                 **({} if self.model.weight_residency is None else {
                     "weight_residency": self.model.weight_residency.to_payload()}),
+                **({} if self.model.batch_size is None else {
+                    "batch_size": self.model.batch_size}),
             },
             "profile": {"path": str(self.profile_path)},
             "optimization": self.optimization.to_payload(),
@@ -463,6 +467,23 @@ def validate_workload_bounds(model: ModelConfig, trace: TraceSnapshot) -> int:
     """
     if not trace.requests:
         raise ValueError("轨迹里没有请求")
+    if model.batch_size is not None:
+        # closed batch 整组进出：凑不满的尾组与不等长成员无法执行，
+        # 在编译前就拒绝，不把错误留到仿真准入。
+        if len(trace.requests) % model.batch_size:
+            raise ValueError(
+                f"model.batch_size={model.batch_size} 必须整除请求数 "
+                f"{len(trace.requests)}")
+        first = trace.requests[0]
+        first_key = (first.prompt_tokens, first.padded_prompt_tokens,
+                     first.initial_kv, first.output_tokens)
+        for request in trace.requests[1:]:
+            key = (request.prompt_tokens, request.padded_prompt_tokens,
+                   request.initial_kv, request.output_tokens)
+            if key != first_key:
+                raise ValueError(
+                    f"model.batch_size={model.batch_size} 要求请求等长、"
+                    "等输出长度且初始 KV 相同")
     if model.prefill_seq_len < trace.max_prompt:
         raise ValueError(
             f"prefill_seq_len={model.prefill_seq_len} 覆盖不了所选请求的"
@@ -537,11 +558,15 @@ def _parse_model(raw: Any, base: Path) -> ModelConfig:
     residency_raw = raw.get("weight_residency")
     weight_residency = (None if residency_raw is None
                         else WeightResidency.from_payload(residency_raw))
+    batch_raw = raw.get("batch_size")
+    batch_size = (None if batch_raw is None
+                  else _int(batch_raw, "model.batch_size", minimum=2))
     return ModelConfig(
         model_dir=model_dir, ir=ir, prefill_seq_len=prefill, max_seq=max_seq,
         trace=TraceConfig(path=trace_path, num_requests=num_requests,
                           synthetic=synthetic),
         weight_residency=weight_residency,
+        batch_size=batch_size,
     )
 
 

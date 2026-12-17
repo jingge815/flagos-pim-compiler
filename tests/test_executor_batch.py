@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from backend.hal_numpy import NumpyBackend, NumpyBackendConfig
 from contracts.op_contract import PIMHardwareConfig
 from graph.strategy import llama_strategy
+from memory.kv_layout import kv_bytes
 from memory.mem_planner import HwBudget
 from runtime.compile import causal_mask_of, compile_llama2, load_weights
 from runtime.executor import execute_plan, run_decode_loop
@@ -71,7 +72,8 @@ def small_llama():
     return LlamaForCausalLM(LlamaConfig(**MODEL_KWARGS)).eval().to(torch.float16)
 
 
-def _compile(model, batch: int, *, per_slot_prefill: bool = False):
+def _compile(model, batch: int, *, per_slot_prefill: bool = False,
+             kv_dtype_bytes: int = 2, kv_scales=None):
     hw = HwBudget(mram_bytes=1 << 28, align=256, sys_reserve_bytes=1 << 20)
     hardware = PIMHardwareConfig(
         num_dpus=NUM_DPUS, num_tasklets=4, mram_bytes_per_dpu=hw.mram_bytes,
@@ -81,7 +83,8 @@ def _compile(model, batch: int, *, per_slot_prefill: bool = False):
             NUM_DPUS, num_stages=1, num_heads=8, num_kv_heads=8,
             intermediate_size=128, vocab_size=VOCAB, num_layers=NUM_LAYERS),
         prefill_seq_len=PROMPT_LEN, max_seq=MAX_SEQ, hw=hw, hardware=hardware,
-        batch_size=batch, per_slot_prefill=per_slot_prefill)
+        batch_size=batch, per_slot_prefill=per_slot_prefill,
+        kv_dtype_bytes=kv_dtype_bytes, kv_scales=kv_scales)
 
 
 class _RecordingHal:
@@ -518,3 +521,238 @@ def test_production_export_per_slot_plans_drive_decode_loop(
     assert generated == reference
     # 执行序：B 个逐槽 prefill 步 + (DECODE_STEPS-1) 个合并 decode 步。
     assert len(recorder.windows) == batch + DECODE_STEPS - 1
+
+
+# --- int8 KV：编译产物按 1 字节规划，运行时写入时量化、读出时反量化 ------------------
+
+
+def _int8_scales(model) -> list[tuple[float, float]]:
+    """按标定流程给小模型定每层 (K scale, V scale)。"""
+    from quant.calibration import calibrate_llama
+
+    return calibrate_llama(model, [torch.tensor(_prompts(2))]).kv
+
+
+def kv_fake_quant(model, compiled, capture: list | None = None):
+    """给单卡 PyTorch 参考装上与编译结果同口径的 KV 量化，返回上下文管理器。
+
+    注意力入口拿到的 K、V（K 已过 RoPE）按本层 scale 量化再还原，等价于运行时
+    「写入时量化、读出时反量化」。`capture` 给了就按调用顺序留下量化前的 (K, V)。
+    """
+    from unittest import mock
+
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    scales = next(iter(compiled.kv_specs.values())).kv_scales
+    impl = model.config._attn_implementation
+    original = ALL_ATTENTION_FUNCTIONS[impl]
+
+    def quantize(x, scale):
+        return (torch.clamp(torch.round(x.float() / scale), -128, 127) * scale).to(x.dtype)
+
+    def attention(module, query, key, value, *args, **kwargs):
+        k_scale, v_scale = scales[module.layer_idx]
+        if capture is not None:
+            capture.append((key.detach().float(), value.detach().float()))
+        return original(module, query, quantize(key, k_scale),
+                        quantize(value, v_scale), *args, **kwargs)
+
+    return mock.patch.dict(ALL_ATTENTION_FUNCTIONS, {impl: attention})
+
+
+@pytest.fixture(scope="module")
+def int8_scales(small_llama):
+    return _int8_scales(small_llama)
+
+
+@pytest.fixture(scope="module")
+def int8_backends(small_llama, int8_scales):
+    """int8 KV：按 B 档编译（每层带静态 scale）并装载权重。"""
+    out = {}
+    for batch in (1, 2):
+        compiled = _compile(small_llama, batch, kv_dtype_bytes=1,
+                            kv_scales=int8_scales)
+        backend = NumpyBackend(NumpyBackendConfig(
+            num_dpus=NUM_DPUS, mram_bytes_per_dpu=1 << 28))
+        register_all(backend)
+        load_weights(compiled, backend)
+        out[batch] = (compiled, backend)
+    return out
+
+
+def test_int8_compile_plans_one_byte_kv_and_bakes_scales(small_llama, int8_scales) -> None:
+    """int8 编译产物：KV 区减半、三区偏移跟着变，注意力命令带 int8 与本层 scale。"""
+    fp16 = _compile(small_llama, 2)
+    int8 = _compile(small_llama, 2, kv_dtype_bytes=1, kv_scales=int8_scales)
+    half = next(iter(int8.kv_specs.values()))
+    full = next(iter(fp16.kv_specs.values()))
+    assert (half.dtype_bytes, half.kv_scales) == (1, {0: tuple(int8_scales[0])})
+    assert kv_bytes(half) * 2 == kv_bytes(full)
+    assert half.kv_allocated_bytes <= full.kv_allocated_bytes  # 小模型的子块被对齐填充
+    assert int8.mem_plans[0].act_base - int8.mem_plans[0].kv_base == half.kv_allocated_bytes
+    for plan in (int8.prefill.plan, int8.decode.plan):
+        infos = [cmd.payload["sdpa"] for cmd in plan.commands if "sdpa" in cmd.payload]
+        assert infos
+        assert {(i["kv_dtype"], i["k_scale"], i["v_scale"]) for i in infos} == {
+            ("int8", *int8_scales[0])}
+        assert all(entry["row"] == 8 for i in infos for entry in i["heads"])
+    plain = [cmd.payload["sdpa"] for cmd in fp16.decode.plan.commands
+             if "sdpa" in cmd.payload]
+    assert plain and all(
+        "k_scale" not in i and i["kv_dtype"] == "float16" for i in plain)
+
+
+def test_int8_compile_requires_scales(small_llama, int8_scales) -> None:
+    """int8 必须带每层 scale；浮点 KV 不许带。"""
+    with pytest.raises(ValueError, match="scale"):
+        _compile(small_llama, 1, kv_dtype_bytes=1)
+    with pytest.raises(ValueError, match="scale"):
+        _compile(small_llama, 1, kv_scales=int8_scales)
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_int8_kv_logits_match_quantized_torch(batch, small_llama, int8_backends) -> None:
+    """int8 KV 的 prefill 与每步 decode，logits 对「同样量化 KV 的单卡 PyTorch」
+    按 max<0.2 / mean<0.02 对齐。"""
+    compiled, backend = int8_backends[batch]
+    prompts = _prompts(batch)
+    seqs = [list(p) for p in prompts]
+    state = compiled.state
+    state.valid_len = 0
+
+    def forward(stage, rows):
+        """送一批 token 行：掩码与位置 id 按行数给，解码步的 1 行落在各槽当前长度处。"""
+        width = rows.shape[1]
+        positions = (torch.tensor(state.valid_lens).reshape(-1, 1) if width == 1 else
+                     torch.arange(width, dtype=torch.long).unsqueeze(0).repeat(batch, 1))
+        events = execute_plan(
+            stage.plan, backend,
+            values={"input_ids": rows, "causal_mask": causal_mask_of(width),
+                    "position_ids": positions},
+            pos=tuple(state.valid_lens))
+        return np.asarray(backend.wait(events[stage.output_cmd_id]))
+
+    def reference():
+        with torch.no_grad():
+            return small_llama(
+                input_ids=torch.tensor(seqs, dtype=torch.long),
+                attention_mask=causal_mask_of(len(seqs[0])),
+                position_ids=(torch.arange(len(seqs[0]), dtype=torch.long)
+                              .unsqueeze(0).repeat(batch, 1)),
+                use_cache=False).logits
+
+    with kv_fake_quant(small_llama, compiled):
+        logits = forward(compiled.prefill, torch.tensor(prompts, dtype=torch.long))
+        _assert_logits_close(logits, reference())
+        state.valid_lens = (PROMPT_LEN,) * batch
+        for _ in range(DECODE_STEPS - 1):
+            logits = forward(compiled.decode,
+                             torch.tensor([[seq[-1]] for seq in seqs], dtype=torch.long))
+            state.commit_one_position()
+            # 参考按生成这一步之前的序列全量重算。
+            _assert_logits_close(logits[:, -1], reference()[:, -1])
+            seqs = [seq + [int(np.argmax(logits[b, -1]))]
+                    for b, seq in enumerate(seqs)]
+
+
+def test_int8_kv_rows_land_in_mram_as_int8(small_llama, int8_backends, int8_scales) -> None:
+    """prefill 后 MRAM 的 KV 区每元素 1 字节，内容等于 fp16 版运行时落盘的同一行
+    按本层 scale 量化。"""
+    from runtime.kernels import kv_quantize
+
+    compiled, backend = int8_backends[2]
+    plain = _compile(small_llama, 2)
+    fp16_backend = NumpyBackend(NumpyBackendConfig(
+        num_dpus=NUM_DPUS, mram_bytes_per_dpu=1 << 28))
+    register_all(fp16_backend)
+    load_weights(plain, fp16_backend)
+    prompts = _prompts(2)
+    values = {"input_ids": torch.tensor(prompts, dtype=torch.long),
+              "causal_mask": causal_mask_of(PROMPT_LEN),
+              "position_ids": (torch.arange(PROMPT_LEN, dtype=torch.long)
+                               .unsqueeze(0).repeat(2, 1))}
+    for model, hal in ((compiled, backend), (plain, fp16_backend)):
+        events = execute_plan(model.prefill.plan, hal, values=values, pos=(0, 0))
+        hal.wait(events[model.prefill.output_cmd_id])
+    head_dim = 64 // 8
+    for (dpu_id, half), full in zip(compiled.kv_specs.items(), plain.kv_specs.values()):
+        for layer in range(NUM_LAYERS):
+            for head in half.kv_heads:
+                for which, scale in (("k", int8_scales[layer][0]),
+                                     ("v", int8_scales[layer][1])):
+                    whole = backend.read_local(
+                        dpu_id, half.kv_off[(0, layer, head, which)],
+                        (MAX_SEQ, head_dim), np.int8)
+                    assert whole.nbytes == MAX_SEQ * head_dim
+                    for slot in range(2):
+                        stored = backend.read_local(
+                            dpu_id, half.kv_off[(slot, layer, head, which)],
+                            (PROMPT_LEN, head_dim), np.int8)
+                        rows = fp16_backend.read_local(
+                            dpu_id, full.kv_off[(slot, layer, head, which)],
+                            (PROMPT_LEN, head_dim), np.float16)
+                        assert np.array_equal(stored, kv_quantize(rows, scale))
+
+
+def test_int8_kv_pipeline_stages_take_their_own_layer_scale() -> None:
+    """两级流水各持一层：注意力命令带本层的 scale，KV 落在持有该层的 DPU 上。"""
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(
+        LlamaConfig(**{**MODEL_KWARGS, "num_hidden_layers": 2})).eval().to(torch.float16)
+    scales = [(0.25, 0.125), (0.5, 0.25)]
+    hw = HwBudget(mram_bytes=1 << 28, align=256, sys_reserve_bytes=1 << 20)
+    hardware = PIMHardwareConfig(
+        num_dpus=NUM_DPUS, num_tasklets=4, mram_bytes_per_dpu=hw.mram_bytes,
+        wram_bytes_per_dpu=65536, dma_align=64)
+    compiled = compile_llama2(
+        model, llama_strategy(
+            NUM_DPUS, num_stages=2, num_heads=8, num_kv_heads=8,
+            intermediate_size=128, vocab_size=VOCAB, num_layers=2),
+        prefill_seq_len=PROMPT_LEN, max_seq=MAX_SEQ, hw=hw, hardware=hardware,
+        kv_dtype_bytes=1, kv_scales=scales)
+    layers_of = {dpu: spec.layers for dpu, spec in compiled.kv_specs.items()}
+    assert sorted(map(len, layers_of.values())) == [1] * NUM_DPUS  # 每台只持一层
+    for plan in (compiled.prefill.plan, compiled.decode.plan):
+        infos = [cmd.payload["sdpa"] for cmd in plan.commands if "sdpa" in cmd.payload]
+        assert {info["layer"] for info in infos} == {0, 1}
+        for info in infos:
+            layer = info["layer"]
+            assert (info["k_scale"], info["v_scale"]) == scales[layer]
+            assert {entry["dpu"] for entry in info["heads"]} == {
+                dpu for dpu, layers in layers_of.items() if layer in layers}
+
+
+def test_production_export_plans_int8_kv(small_llama, tmp_path) -> None:
+    """正式导出链按 int8 规划 KV：sidecar 的 KV 字节是 fp16 导出的一半，规格带 scale。"""
+    import json
+
+    from genesim_bridge.placement_export import export_placement_for_strategy
+
+    ir_path = tmp_path / "base.ir"
+    from tests.test_placement_export import _write_fixture_ir
+
+    _write_fixture_ir(ir_path)
+
+    def export(name, **kv_options):
+        return export_placement_for_strategy(
+            small_llama, ir_path, tmp_path / name,
+            strategy=llama_strategy(
+                NUM_DPUS, num_stages=1, num_heads=8, num_kv_heads=8,
+                intermediate_size=128, vocab_size=VOCAB, num_layers=NUM_LAYERS),
+            hw=HwBudget(mram_bytes=1 << 28, align=256, sys_reserve_bytes=1 << 20),
+            hardware=PIMHardwareConfig(
+                num_dpus=NUM_DPUS, num_tasklets=4, mram_bytes_per_dpu=1 << 28,
+                wram_bytes_per_dpu=65536, dma_align=64),
+            # max_seq 取大一些：int8 的 K、V 子块 512 字节，不被 256 字节对齐填充掩盖。
+            prefill_seq_len=PROMPT_LEN, max_seq=4 * MAX_SEQ,
+            measure_kernel_tiles=False, **kv_options)
+
+    full = export("full")
+    half = export("half", kv_dtype_bytes=1, kv_scales=[(0.25, 0.125)])
+    wide = json.loads(full.sidecar.read_text())["kv_layout"]
+    narrow = json.loads(half.sidecar.read_text())["kv_layout"]
+    assert set(wide) == set(narrow)
+    for dpu in wide:
+        assert narrow[dpu]["kv_allocated_bytes"] * 2 == wide[dpu]["kv_allocated_bytes"]
+    spec = next(iter(half.compiled.kv_specs.values()))
+    assert (spec.dtype_bytes, spec.kv_scales) == (1, {0: (0.25, 0.125)})

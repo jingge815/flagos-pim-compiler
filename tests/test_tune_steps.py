@@ -329,6 +329,10 @@ def test_real_compile_releases_model_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(
         placement_export, "export_placement_for_strategy",
         lambda *a, **k: "fake-artifacts")
+    import quant.calibration as calibration
+
+    monkeypatch.setattr(calibration, "kv_scales_for_deployment",
+                        lambda model, model_dir, kv_bits: None)
 
     cfg = _config(tmp_path)
     inputs = _inputs(cfg)
@@ -341,6 +345,58 @@ def test_real_compile_releases_model_cache(tmp_path, monkeypatch):
         assert steps._MODEL_CACHE == {}, "编译完成后权重缓存必须清空"
     finally:
         steps._MODEL_CACHE.clear()
+
+
+@pytest.mark.parametrize("profile_path, kv_dtype_bytes, quantized", [
+    (PROFILE_PATH, 1, True), (GENERIC_PROFILE_PATH, 2, False)])
+def test_real_compile_follows_profile_kv_bits(
+        tmp_path, monkeypatch, profile_path, kv_dtype_bytes, quantized) -> None:
+    """编译按档案的 KV 部署位宽走：8 位按 int8 规划并带标定的 scale，16 位保持 2 字节。"""
+    import quant.calibration as calibration
+
+    import tune.steps as steps
+
+    monkeypatch.setattr(steps, "_load_model", lambda _dir: object())
+    monkeypatch.setattr(steps, "build_strategy", lambda *a, **k: object())
+    monkeypatch.setattr(steps, "model_dims", lambda _dir: {"hidden": 8})
+    monkeypatch.setattr(steps, "_fixed_partition_plan", lambda *a, **k: None)
+    monkeypatch.setattr(steps, "_request_kv_tokens", lambda *a, **k: [4])
+    monkeypatch.setattr(steps, "_max_inflight_requests", lambda *a, **k: 1)
+    import genesim_bridge.placement_export as placement_export
+
+    calls = []
+    monkeypatch.setattr(
+        placement_export, "export_placement_for_strategy",
+        lambda *a, **k: calls.append(k) or "fake-artifacts")
+    scale_calls = []
+
+    def fake_scales(model, model_dir, kv_bits):
+        scale_calls.append(kv_bits)
+        return [(0.047, 0.0098)] if kv_bits == 8 else None
+
+    monkeypatch.setattr(calibration, "kv_scales_for_deployment", fake_scales)
+
+    cfg = _config(tmp_path, profile=profile_path)
+    steps._MODEL_CACHE.clear()
+    steps._real_compile(cfg, _inputs(cfg), _state(cfg),
+                        tmp_path / "compile-out", False)
+    kwargs = calls[0]
+    assert kwargs["kv_dtype_bytes"] == kv_dtype_bytes
+    assert (kwargs["kv_scales"] is not None) == quantized
+    assert scale_calls == [load_profile(profile_path).kv_bits]
+
+
+def test_batch_size_enters_compile_and_sim_keys(tmp_path):
+    """组大小改逐档算子产物与仿真组语义，必须同时换编译键与仿真键。"""
+    cfg = _config(tmp_path)
+    inputs = _inputs(cfg)
+    state = _state(cfg)
+    base_key = compile_key(cfg, inputs, state)
+    batched = replace(cfg, model=replace(cfg.model, batch_size=4))
+    assert compile_key(batched, inputs, state) != base_key, \
+        "组大小改了 M=B 的算子产物，必须重编"
+    assert sim_key(cfg, inputs, state, base_key) != sim_key(
+        batched, inputs, state, base_key)
 
 
 def test_compile_and_sim_keys_split_by_field(tmp_path):
@@ -2488,6 +2544,10 @@ def test_real_compile_passes_request_peaks_and_concurrency(
         fake_export)
     monkeypatch.setattr(steps, "_load_model", lambda model_dir: object())
     monkeypatch.setattr(steps, "model_dims", lambda model_dir: object())
+    import quant.calibration as calibration
+
+    monkeypatch.setattr(calibration, "kv_scales_for_deployment",
+                        lambda model, model_dir, kv_bits: None)
     monkeypatch.setattr(
         steps, "build_strategy",
         lambda state, dims: SimpleNamespace(
@@ -3061,6 +3121,82 @@ def test_build_sim_wires_vendor_phase_domain(tmp_path):
     import hashlib
     assert contract["compile"]["artifacts"]["vendor_phase_sha256"] == \
         hashlib.sha256(sidecar.read_bytes()).hexdigest()
+
+
+def _batch_config(tmp_path, batch):
+    """4 个等长请求 + 指定 closed batch 组大小的最小配置。"""
+    cfg = _config(tmp_path)
+    trace = json.loads(Path(cfg.model.trace.path).read_text())
+    base = trace["requests"][0]
+    trace["requests"] = [dict(base, request_id=f"r{i}") for i in range(4)]
+    Path(cfg.model.trace.path).write_text(json.dumps(trace))
+    raw = yaml.safe_load((tmp_path / "tune.yaml").read_text())
+    raw["model"]["trace"]["num_requests"] = 4
+    raw["model"]["batch_size"] = batch
+    (tmp_path / "tune.yaml").write_text(yaml.safe_dump(raw, sort_keys=False))
+    return load_config(tmp_path / "tune.yaml")
+
+
+def test_real_compile_passes_batch_sizes_to_export(tmp_path, monkeypatch):
+    """closed batch 的逐档算子产物由导出链按 M=B 真实编译。"""
+    import tune.steps as steps
+
+    captured = {}
+
+    def fake_export(*args, **kwargs):
+        captured.update(kwargs)
+        return "fake-artifacts"
+
+    monkeypatch.setattr(steps, "_load_model", lambda _dir: object())
+    monkeypatch.setattr(steps, "build_strategy", lambda *a, **k: object())
+    monkeypatch.setattr(steps, "model_dims", lambda _dir: {"hidden": 8})
+    monkeypatch.setattr(steps, "_fixed_partition_plan", lambda *a, **k: None)
+    monkeypatch.setattr(steps, "_request_kv_tokens",
+                        lambda *a, **k: [4, 4, 4, 4])
+    monkeypatch.setattr(steps, "_max_inflight_requests", lambda *a, **k: 4)
+    import quant.calibration as calibration
+
+    monkeypatch.setattr(calibration, "kv_scales_for_deployment",
+                        lambda model, model_dir, kv_bits: None)
+    import genesim_bridge.placement_export as placement_export
+    monkeypatch.setattr(
+        placement_export, "export_placement_for_strategy", fake_export)
+
+    cfg = _batch_config(tmp_path, 4)
+    inputs = _inputs(cfg)
+    state = _state(cfg)
+    steps._MODEL_CACHE.clear()
+    try:
+        steps._real_compile(cfg, inputs, state, tmp_path / "compile-out", False)
+    finally:
+        steps._MODEL_CACHE.clear()
+    assert captured["batch_sizes"] == (4,)
+
+
+def test_build_sim_wires_closed_batch_group_size(tmp_path):
+    """组大小必须同时进仿真生效配置；单请求路径不写这个键。"""
+    cfg = _batch_config(tmp_path, 4)
+    inputs = _inputs(cfg)
+    state = _state(cfg)
+    artifacts = build_candidate(cfg, inputs, state, compile_fn=_fake_compile,
+                                refine_fn=_fake_refine)
+    sim_dir = cfg.output.dir / "sim" / "unit"
+    config_path, _ = build_sim(cfg, inputs, state, artifacts, sim_dir)
+    config = yaml.safe_load(config_path.read_text())
+    assert config["scheduler"]["execution_microbatch_size"] == 4
+
+    plain_root = tmp_path / "plain"
+    plain_root.mkdir()
+    plain = _config(plain_root)
+    plain_inputs = _inputs(plain)
+    plain_state = _state(plain)
+    plain_artifacts = build_candidate(
+        plain, plain_inputs, plain_state, compile_fn=_fake_compile,
+        refine_fn=_fake_refine)
+    plain_path, _ = build_sim(plain, plain_inputs, plain_state,
+                              plain_artifacts, plain.output.dir / "sim" / "unit")
+    plain_config = yaml.safe_load(plain_path.read_text())
+    assert plain_config["scheduler"].get("execution_microbatch_size", 1) == 1
 
 
 def test_build_sim_without_vendor_phase_keeps_old_chain(tmp_path):

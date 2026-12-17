@@ -71,8 +71,8 @@ def extract_stage_shape(gml_text: str) -> Dict[str, Any]:
     锚点是 dynamic_quantization 节点：它们携带 original_shape 与输入精度。
     query_tokens 取各 DQ 形状第 3 维的公共值（decode=1、prompt=编译长度）；
     kv_slots 取出现次数最多的形状族末维（逐头注意力张量按窗口容量取形，
-    32 头使它成为多数族）；dtype 取 DQ 的 input_buffer_dtype。提不出唯一
-    身份直接抛——无形状的代价不允许进入消费链。
+    32 头使它成为多数族）；dtype 取 DQ 的 output_buffer_dtype，即量化后的
+    激活类型，W4A8 为 int8。提不出唯一身份直接抛——无形状的代价不允许进入消费链。
     """
     families: Dict[Tuple[int, ...], int] = {}
     query_values: set = set()
@@ -97,7 +97,7 @@ def extract_stage_shape(gml_text: str) -> Dict[str, Any]:
                     "形状身份")
             families[dims] = families.get(dims, 0) + 1
             query_values.add(dims[2])
-        elif in_dq and key == "input_buffer_dtype" and dtype is None:
+        elif in_dq and key == "output_buffer_dtype" and dtype is None:
             dtype = value
     if not families or not query_values or dtype is None:
         raise RuntimeError(
@@ -247,7 +247,9 @@ def _is_int_like(value: Any) -> bool:
     return isinstance(value, str) and value.strip().isdigit()
 
 
-def _hardware_context(configuration: Dict[str, Any]) -> Dict[str, Any]:
+def _hardware_context(configuration: Dict[str, Any],
+                      *, expected_frequency_mhz: float | None = None
+                      ) -> Dict[str, Any]:
     """从 M1 configuration 取硬件上下文；engine_spec 按引擎数定参数位。"""
     engine_count = configuration.get("engine_count")
     if engine_count not in _ENGINE_SPECS:
@@ -255,6 +257,11 @@ def _hardware_context(configuration: Dict[str, Any]) -> Dict[str, Any]:
             f"configuration.engine_count={engine_count!r} 不在已知硬件形态 "
             f"{sorted(_ENGINE_SPECS)} 里（临时 4×8K / 量产 1×32K）。")
     frequency_mhz = float(configuration["frequency"])
+    if expected_frequency_mhz is not None \
+            and abs(frequency_mhz - expected_frequency_mhz) > 1e-6:
+        raise RuntimeError(
+            f"M1 编译频率 {frequency_mhz} MHz 与期望 "
+            f"{expected_frequency_mhz} MHz 不一致：请按产品主频重新编译。")
     return {
         "engine_spec": _ENGINE_SPECS[engine_count],
         "engines_per_dpu": engine_count,
@@ -345,7 +352,9 @@ def aggregate_stage_costs(entries: List[VendorPhaseEntry],
 
 
 def collect_phase_costs(bundle: Path, profile_json: Path, main_log: Path,
-                        *, aggregate: str = "sum") -> Dict[str, Any]:
+                        *, aggregate: str = "sum",
+                        expected_frequency_mhz: float | None = None
+                        ) -> Dict[str, Any]:
     """采集 M1 的逐 phase 代价表，返回 sidecar 的采集侧成分。
 
     返回 dict 含 provenance（证据链与配置快照）、vendor_phases（逐层代价）、
@@ -379,7 +388,8 @@ def collect_phase_costs(bundle: Path, profile_json: Path, main_log: Path,
     shape = extract_stage_shape(gml_path.read_text())
 
     sequence = profile["L2_Sequence_0"]
-    hardware = _hardware_context(configuration)
+    hardware = _hardware_context(
+        configuration, expected_frequency_mhz=expected_frequency_mhz)
     vendor_phases: Dict[str, Dict[str, Any]] = {}
     layer_parameters: Dict[str, Dict[str, Any]] = {}
     layer_input_dims: Dict[str, List[BufferDim]] = {}

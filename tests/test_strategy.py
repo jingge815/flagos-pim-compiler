@@ -235,3 +235,36 @@ def test_llama_strategy_with_replicas_names_and_formats() -> None:
     assert dipped.dpus_of_stage(0) == (0, 1)
     text = format_strategy(dipped, 32)
     assert "DP 副本 ×2（物理 16 DPU" in text
+
+
+@pytest.mark.parametrize("stages,tp", [(2, 16), (4, 8), (8, 4)])
+def test_32core_pp2_pp4_pp8_tp_widths(stages: int, tp: int) -> None:
+    """固定 32 核时，2/4/8 级流水的张量并行宽度为 16/8/4。"""
+    strategy = llama_strategy(32, num_stages=stages, **LLAMA2_7B)
+    assert strategy.num_dpus == 32
+    assert strategy.num_stages == stages
+    assert strategy.tp_width == tp
+    assert strategy.kind == "hybrid"
+
+
+def test_phase_bench_32core_configs_are_consistent() -> None:
+    """三份 32 核配置的 DPU 数、流水级数与 sidecar/输出目录命名一致。"""
+    import yaml
+
+    root = Path(__file__).parent.parent / "examples" / "tune"
+    expected = {
+        "phase_bench_32c_tp16_pp2.yaml": (2, "tp16_pp2"),
+        "phase_bench_32c_tp8_pp4.yaml": (4, "tp8_pp4"),
+        "phase_bench_32c_tp4_pp8.yaml": (8, "tp4_pp8"),
+    }
+    for name, (stages, suffix) in expected.items():
+        config = yaml.safe_load((root / name).read_text())
+        assert config["space"]["strategy"]["num_dpus"] == [32]
+        assert config["space"]["strategy"]["num_stages"] == [stages]
+        assert config["simulation"]["vendor_phase_file"].endswith(
+            f"_{suffix}.json")
+        assert config["output"]["dir"].endswith(f"strategy-32c-{suffix}")
+        from contracts.hardware_profile import load_profile
+        profile = load_profile(
+            (root / config["profile"]["path"]).resolve())
+        assert profile.num_pim_devices * profile.clusters_per_device == 32

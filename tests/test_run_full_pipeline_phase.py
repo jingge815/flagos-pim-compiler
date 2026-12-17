@@ -506,6 +506,25 @@ class TestPhaseHelpers:
         conf.write_text("scheduler:\n  cost_sidecar_file: \"\"\n")
         rfp.verify_vendor_phase_freshness(genesim, conf)
 
+    def test_phase_export_costs_passes_allow_formula(self, tmp_path,
+                                                      monkeypatch):
+        """P3 导出命令带 --allow-formula：实测块外的末尾 RMSNORM 按同型
+        参考折算；不带时该算子进 gaps，主流程的导出以非零退出。"""
+        import argparse
+
+        seen = {}
+        monkeypatch.setattr(
+            rfp, "_run",
+            lambda argv, **kwargs: seen.setdefault("argv", argv))
+        out = rfp._phase_export_costs(
+            argparse.Namespace(), tmp_path,
+            [(tmp_path / "m1.json", tmp_path / "main.log")],
+            tmp_path, tmp_path, tmp_path / "placement.json")
+        assert out.name == "llama2_7b_vendor_phase.json"
+        assert "--allow-formula" in seen["argv"]
+        assert seen["argv"][:2] == [
+            sys.executable, "scripts/export_phase_costs.py"]
+
     def test_verify_phase_eval_results(self, tmp_path):
         # 完整合法结果包：configured 台账 + 同源输入登记 + 执行图落值 +
         # 空 gaps（round13 问题4 起清单是必需载体，不再是可选证据）。
@@ -520,7 +539,10 @@ class TestPhaseHelpers:
                  "execution_graph": {"operators": 11236,
                                      "vendor_fields": 10368,
                                      "expanded_shards": 4608},
-                 "coverage": {"gaps": 0}, "gaps": []}}))
+                 "coverage": {"gaps": 0, "model_operators": 11236},
+                  "price_source": {"vendor": 10368, "view": 868,
+                                    "formula": 0, "absorbed": 0},
+                  "gaps": []}}))
         rfp._verify_phase_eval_results({"cost_source": "vendor_phase"},
                                        results)
         with pytest.raises(rfp.StepFailed, match="cost_source"):
@@ -555,7 +577,10 @@ class TestPhaseHelpers:
                 "configured": True, "path": "/v.json", "sha256": "a" * 64,
                 "execution_graph": {"operators": 11236,
                                     "vendor_fields": 10368},
-                "coverage": {"gaps": 0}, "gaps": []}}
+                "coverage": {"gaps": 0, "model_operators": 11236},
+                 "price_source": {"vendor": 10368, "view": 868,
+                                   "formula": 0, "absorbed": 0},
+                 "gaps": []}}
 
         def mutate(field, value=...):
             import copy
@@ -596,6 +621,12 @@ class TestPhaseHelpers:
                 ledger["coverage"]["gaps"] = False
             elif field == "configured_truthy":
                 ledger["configured"] = "yes"
+            elif field == "price_source_missing":
+                ledger.pop("price_source")
+            elif field == "price_source_not_closed":
+                ledger["price_source"]["view"] += 1
+            elif field == "model_operators_missing":
+                ledger["coverage"].pop("model_operators")
             else:
                 raise AssertionError(field)
             return data
@@ -617,6 +648,9 @@ class TestPhaseHelpers:
             "entry_path_not_string": "path",
             "coverage_gaps_bool": "coverage",
             "configured_truthy": "configured",
+            "price_source_missing": "price_source",
+            "price_source_not_closed": "price_source",
+            "model_operators_missing": "price_source",
         }
         for field, message in expectations.items():
             results = tmp_path / f"results-{field}"
@@ -627,13 +661,16 @@ class TestPhaseHelpers:
                 rfp._verify_phase_eval_results(
                     {"cost_source": "vendor_phase"}, results)
 
-    def test_verify_phase_eval_results_real_replay_package_passes(self):
-        # 真实 replay-results 合法对照：把字段设为必需不误伤真实产物
-        # （其台账本就携带 sha256/gaps/coverage/执行图全字段）。
+    def test_verify_phase_eval_results_rejects_pre_price_source_package(
+            self):
+        # 冻结重放包的 replay-results 是 2026-12-05 的历史产物，台账里没有
+        # price_source；结果包契约不静默兼容旧世代，按来源缺失拒绝。真实
+        # 合法对照由当前工具链产出的泳道结果承担（见实施文档的验证记录）。
         results = (Path(__file__).resolve().parent.parent
                    / "tests/data/vendor_phase_gt_v2/replay-results")
         summary = json.loads((results / "summary.json").read_text())
-        rfp._verify_phase_eval_results(summary, results)
+        with pytest.raises(rfp.StepFailed, match="price_source"):
+            rfp._verify_phase_eval_results(summary, results)
 
     def test_verify_phase_eval_results_rejects_invalid_workload_digest(
             self, tmp_path):
@@ -651,7 +688,10 @@ class TestPhaseHelpers:
                 "configured": True, "path": "/v.json", "sha256": "a" * 64,
                 "execution_graph": {"operators": 11236,
                                     "vendor_fields": 10368},
-                "coverage": {"gaps": 0}, "gaps": []}}
+                "coverage": {"gaps": 0, "model_operators": 11236},
+                 "price_source": {"vendor": 10368, "view": 868,
+                                   "formula": 0, "absorbed": 0},
+                 "gaps": []}}
         results = tmp_path / "results"
         results.mkdir()
         (results / "run_manifest.json").write_text(json.dumps(manifest))
@@ -674,7 +714,10 @@ class TestPhaseHelpers:
                 "configured": True, "path": "/v.json", "sha256": "a" * 64,
                 "execution_graph": {"operators": 11236,
                                     "vendor_fields": 10368},
-                "coverage": {"gaps": 0}, "gaps": []}}
+                "coverage": {"gaps": 0, "model_operators": 11236},
+                 "price_source": {"vendor": 10368, "view": 868,
+                                   "formula": 0, "absorbed": 0},
+                 "gaps": []}}
         results = tmp_path / "results"
         results.mkdir()
         (results / "run_manifest.json").write_text(json.dumps(manifest))
@@ -735,7 +778,10 @@ class TestPhaseHelpers:
             {"vendor_phase_consumption": {
                 "configured": True, "path": "/v.json", "sha256": "a" * 64,
                 "execution_graph": {"vendor_fields": 10368},
-                "coverage": {"gaps": 0}, "gaps": []}}))
+                "coverage": {"gaps": 0, "model_operators": 11236},
+                 "price_source": {"vendor": 10368, "view": 868,
+                                   "formula": 0, "absorbed": 0},
+                 "gaps": []}}))
         with pytest.raises(rfp.StepFailed, match="vendor_phase 输入登记"):
             rfp._verify_phase_eval_results(
                 {"cost_source": "vendor_phase"}, results)
@@ -745,7 +791,10 @@ class TestPhaseHelpers:
              "vendor_phase_consumption": {
                  "configured": True, "path": "/v.json", "sha256": "a" * 64,
                  "execution_graph": {"vendor_fields": 10368},
-                 "coverage": {"gaps": 0}, "gaps": []}}))
+                 "coverage": {"gaps": 0, "model_operators": 11236},
+                  "price_source": {"vendor": 10368, "view": 868,
+                                    "formula": 0, "absorbed": 0},
+                  "gaps": []}}))
         with pytest.raises(rfp.StepFailed, match="不同源"):
             rfp._verify_phase_eval_results(
                 {"cost_source": "vendor_phase"}, results)
@@ -762,7 +811,10 @@ class TestPhaseHelpers:
                  "configured": True, "path": "/v.json", "sha256": "a" * 64,
                  "execution_graph": {"operators": 11236,
                                      "vendor_fields": 0},
-                 "coverage": {"gaps": 0}, "gaps": []}}))
+                 "coverage": {"gaps": 0, "model_operators": 11236},
+                  "price_source": {"vendor": 10368, "view": 868,
+                                    "formula": 0, "absorbed": 0},
+                  "gaps": []}}))
         with pytest.raises(rfp.StepFailed, match="执行图"):
             rfp._verify_phase_eval_results(
                 {"cost_source": "vendor_phase"}, results)
@@ -826,9 +878,15 @@ class TestReplayPackageFrozenConf:
             hardware["engines_per_dpu"]
         dtype_bytes = {"float16": 2, "bfloat16": 2, "float32": 4,
                        "int8": 1, "int32": 4}
+        # 装载层按 ceva.activation_bits 核对激活位宽，并要求运行时钟等于
+        # sidecar 的编译周期；设备系数记录的形状须与档位形状同精度。
         for staged in snapshot["provenance"]["staged_profiles"]:
             assert dtype_bytes[staged["shape"]["dtype"]] == \
-                template["pim"]["compile"]["bytes_per_element"]
+                template["ceva"]["activation_bits"] // 8
+            assert template["scheduler"]["vendor_device_factors"][
+                staged["stage"]]["shape"] == staged["shape"]
+        assert template["pim"]["clock_period_ns"] == pytest.approx(
+            snapshot["provenance"]["configuration"]["cycle_period_ns"])
 
 
 class TestMainRelativeInputs:

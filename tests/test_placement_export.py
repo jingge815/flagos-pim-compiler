@@ -2022,3 +2022,34 @@ def test_export_single_pu_limit_is_the_usable_capacity_share() -> None:
     assert validate_tensor_pu_capacity(profile, compiled(limit)) == limit
     with pytest.raises(ValueError, match="TensorPU"):
         validate_tensor_pu_capacity(profile, compiled(legacy))
+
+
+def test_capacity_gate_counts_physical_kv_bytes() -> None:
+    """容量门只比台账里的实物字节，不再按档案的 KV 位宽折算。
+
+    同一份 2 字节口径的 KV 台账在厂商档案（`ceva.kv_bits=8`）下照样超限；
+    换成 int8 实物字节的台账才放行，放行值就是台账字节本身。
+    """
+    from types import SimpleNamespace
+
+    from contracts.hardware_profile import load_profile
+    from genesim_bridge.placement_export import validate_tensor_pu_capacity
+    from memory.mem_planner import ResidentAllocation
+
+    generic = load_profile(REPO_ROOT / "contracts" / "profiles" / "generic.json")
+    ceva = load_profile(REPO_ROOT / "contracts" / "profiles" / "ceva_32core_4e.json")
+    assert (generic.kv_bits, ceva.kv_bits) == (16, 8)
+    def compiled(per_request):
+        kv = ResidentAllocation("kv-unit", "kv:0:0:k", 0,
+                                (per_request, per_request))
+        return SimpleNamespace(mem_plans={0: SimpleNamespace(
+            resident_allocations=(kv,))})
+
+    for profile in (generic, ceva):
+        # 单请求占六成容量（取偶数便于折半）：两个请求合计超限；
+        # 换成 int8 实物字节后放行。
+        wide = profile.tensor_pu_memory_bytes * 6 // 10 // 2 * 2
+        with pytest.raises(ValueError, match="TensorPU"):
+            validate_tensor_pu_capacity(profile, compiled(wide), concurrency=2)
+        assert validate_tensor_pu_capacity(
+            profile, compiled(wide // 2), concurrency=2) == wide

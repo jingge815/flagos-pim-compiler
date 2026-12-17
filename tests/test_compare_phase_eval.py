@@ -87,7 +87,9 @@ def _legal_new_manifest(sidecar_path: Path,
         "sha256": sidecar_sha,
         "execution_graph": {"operators": 11236, "vendor_fields": 10368,
                             "expanded_shards": 4608},
-        "coverage": {"gaps": 0},
+        "coverage": {"gaps": 0, "model_operators": 11236},
+        "price_source": {"vendor": 10368, "view": 868,
+                         "formula": 0, "absorbed": 0},
         "gaps": [],
     }
     ledger.update(ledger_changes)
@@ -935,6 +937,21 @@ class TestWorkloadIdentityGuard:
         rc, out = self._new_side_ledger_probe(
             tmp_path, lambda ledger: ledger.__setitem__(
                 "gaps", [{"op_id": 25}]))
+        assert rc == 1
+        assert not out.exists()
+
+    def test_new_side_price_source_missing_rejected(self, tmp_path):
+        # 台账没有 price_source：算子没有逐个按可审计的来源计价，拒绝。
+        rc, out = self._new_side_ledger_probe(
+            tmp_path, lambda ledger: ledger.pop("price_source"))
+        assert rc == 1
+        assert not out.exists()
+
+    def test_new_side_price_source_not_closed_rejected(self, tmp_path):
+        # 四类来源计数之和不等于模型算子数（仍有算子没有来源），拒绝。
+        rc, out = self._new_side_ledger_probe(
+            tmp_path, lambda ledger: ledger["price_source"].__setitem__(
+                "view", 867))
         assert rc == 1
         assert not out.exists()
 

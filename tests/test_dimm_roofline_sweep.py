@@ -21,10 +21,10 @@ def _base(**override):
 
 
 def test_base_point_matches_hand_derivation() -> None:
-    """基准档 51.2 GB/s、32 TB/s、1024 TFLOPS：每颗 SMPU 16 TFLOPS、2 TB/s。"""
+    """基准档 51.2 GB/s、12.8 TB/s、786.432 TFLOPS：每颗 SMPU 12.288 TFLOPS、0.8 TB/s。"""
     linear = 4 * 4096 ** 2 + 3 * 4096 * 11008
-    peak, bw = 16e12, 2e12
-    kv_bytes = 160 * 2 * 32 * 128 * 2
+    peak, bw = 12.288e12, 0.8e12
+    kv_bytes = 160 * 2 * 32 * 128 * 1
     # 权重按部署位宽：线性层每元素半字节，lm_head 每元素一字节。
     layer = max(2 * linear / peak, (linear // 2 + kv_bytes) / bw)
     lm = max(2 * 32000 * 4096 / peak, 32000 * 4096 / bw)

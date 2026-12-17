@@ -254,6 +254,7 @@ def compile_llama2(
     hw: HwBudget,
     hardware: PIMHardwareConfig,
     kv_dtype_bytes: int = 2,
+    kv_scales: list[tuple[float, float]] | None = None,
     dtype: torch.dtype = torch.float16,
     force_compile: bool = False,
     request_kv_tokens: tuple[int, ...] | None = None,
@@ -268,6 +269,8 @@ def compile_llama2(
     槽数：prefill 导出 `[B,S]`、decode 导出 `[B,1]`，KV 布局按 B 槽规划。
     `per_slot_prefill=True` 且 B>1 时额外导出一张 `[1,S]` 逐槽图并构建
     B 份槽位平移的 prefill 计划（每步 M=S、KV 落本槽段，R21-02a）。
+    `kv_dtype_bytes=1` 时 KV 按 int8 落盘，`kv_scales` 给每层 (K scale, V scale)，
+    运行时写入时量化、读出时反量化；2 字节时不量化。
     `weight_residency` 给了就按部署常驻位宽核算权重容量，只供仿真评估；
     此时主机编排器不能执行（`build_execution_plan` 会拒绝）。
     """
@@ -326,6 +329,7 @@ def compile_llama2(
         max_seq=max_seq,
         dtype_bytes=kv_dtype_bytes,
         num_slots=batch_size,
+        kv_scales=kv_scales,
     )
 
     prefill_nodes = list(prefill_gm.graph.nodes)

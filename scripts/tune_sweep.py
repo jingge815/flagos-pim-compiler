@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -31,6 +32,19 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _reuse_best_ir(cfg, best):
+    """扫描复用best的IR快照，避免每个输出目录重新生成出另一份内容。"""
+    if cfg.model.ir is not None:
+        return cfg
+    try:
+        path = Path(best["inputs"]["ir"]).resolve()
+    except (KeyError, TypeError) as exc:
+        raise ValueError("best.json 没有可复用的IR路径") from exc
+    if not path.is_file():
+        raise ValueError(f"best.json 的IR快照不存在：{path}")
+    return replace(cfg, model=replace(cfg.model, ir=path))
+
+
 def main() -> int:
     args = parse_args()
     overrides = None
@@ -44,6 +58,11 @@ def main() -> int:
     except (KeyError, TypeError, ValueError) as exc:
         print(f"硬件扫描被拒绝：best.json 缺少合法候选状态：{exc}",
               file=sys.stderr)
+        return 3
+    try:
+        cfg = _reuse_best_ir(cfg, best)
+    except ValueError as exc:
+        print(f"硬件扫描被拒绝：{exc}", file=sys.stderr)
         return 3
     # 输入身份先只读核对；异输入或异 best 不能先改写已有快照与生效配置。
     inputs = prepare_inputs(cfg)

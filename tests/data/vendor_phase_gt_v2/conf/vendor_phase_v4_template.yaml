@@ -33,7 +33,7 @@
     "shape": {
      "query_tokens": 1,
      "kv_slots": 1024,
-     "dtype": "float16"
+     "dtype": "int8"
     },
     "engines_per_dpu": 4,
     "engine_spec": "8k",
@@ -56,7 +56,7 @@
     "shape": {
      "query_tokens": 1024,
      "kv_slots": 1024,
-     "dtype": "float16"
+     "dtype": "int8"
     },
     "engines_per_dpu": 4,
     "engine_spec": "8k",
@@ -119,7 +119,7 @@
    "multipliers": 8192,
    "adders": 4
   },
-  "clock_period_ns": 1.3333333333,
+  "clock_period_ns": 0.8,
   "cluster_memory_capacity_gb": 7.450580596923828,
   "static_mapping": {
    "enabled": true,
@@ -480,6 +480,7 @@
  "ceva": {
   "execution_scope": "npm_core",
   "engines_per_core": 4,
+  "activation_bits": 8,
   "target_name": "m32k_vpu500_dtcm64_8m_1024k_4e",
   "local_memory_bytes": 8000000000,
   "sys_reserve_bytes": 0,
@@ -502,21 +503,21 @@
     "evidence": "merged_ceva_20261115/run/performance_counters.txt 十步 decode 均值 18,846,471.6 cyc ÷ 32×1,043,458（L2A 分析器和）= 0.56442；分析器逐层串行求和未建模层间重叠",
     "unit": "ratio",
     "scope": "scheduler.vendor_device_factors.decode.factor",
-    "status": "已生效；round12 起系数为完整标定身份记录（绑定 shape Tq=1/KV=1024/float16、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），单层值仍是厂商口径，系数只修聚合口径"
+    "status": "已生效；round12 起系数为完整标定身份记录（绑定 shape Tq=1/KV=1024/int8、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），单层值仍是厂商口径，系数只修聚合口径"
    },
    "vendor_phase.device_factor_prefill": {
     "origin": "ceva_measured",
     "evidence": "同文件 prompt 971,130,435 cyc ÷ 32×10,661,972（prompt 图 seq=1024 分析器和）= 2.84636；分析器对大张量 L2 复用偏乐观",
     "unit": "ratio",
     "scope": "scheduler.vendor_device_factors.prefill.factor",
-    "status": "已生效；round12 起系数为完整标定身份记录（绑定 shape Tq=1024/KV=1024/float16、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），跨标定形状显式拒绝；prefill 档来自同 bundle prompt 图编译（gc_w13 28-11 profile）"
+    "status": "已生效；round12 起系数为完整标定身份记录（绑定 shape Tq=1024/KV=1024/int8、4×8k 硬件、结构化负载口径、M1 内容摘要与设备计数证据文件，装载层与 sidecar 活跃档位逐项核对），跨标定形状显式拒绝；prefill 档来自同 bundle prompt 图编译（gc_w13 28-11 profile）"
    },
    "vendor_phase.frequency_mhz": {
     "origin": "gs_output",
-    "evidence": "M1 configuration.frequency=1250（GS 编译器输出）；vendor phase 时延换算用 sidecar 自带值（0.8ns）。conf 的 pim.clock_period_ns=1.3333 是甲方产品 750MHz 口径，保留给旧链路（U7）",
+    "evidence": "M1 configuration.frequency=1250（GS 编译器输出）；本包是 1250 MHz 编译的冻结基准，vendor phase 时延与运行时钟同取 0.8 ns（装载层要求编译周期等于 pim.clock_period_ns）",
     "unit": "MHz",
     "scope": "GS 编译器输出",
-    "status": "两口径并存，对齐基准取 GS 输出，差异列厂商咨询清单"
+    "status": "已一致：运行时钟与 sidecar 编译时钟同为 1250 MHz"
    },
    "vendor_phase.engines_per_dpu": {
     "origin": "gs_output",
@@ -555,7 +556,7 @@
    },
    "pim.clock_period_ns": {
     "origin": "customer",
-    "evidence": "甲方产品口径 750 MHz，折 1.3333333333 ns；仿真平台 cnnha 的 frequencyOfNPM=1250 属另一时钟域",
+    "evidence": "取 sidecar 自带的编译周期 0.8 ns（1250 MHz，M1 configuration.frequency）；装载层要求编译周期与运行时钟相等",
     "unit": "ns",
     "scope": "npm core"
    },

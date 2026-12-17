@@ -150,6 +150,10 @@ graph [
     label "Split_params_52"
   ]
   edge [
+    source 20
+    target 24
+  ]
+  edge [
     source 24
     target 23
   ]
@@ -378,9 +382,9 @@ def _layer_input_dims():
             [("buffer12", [1, 1, 1024, 64], False)],
         "mlp_gate_proj_MatMul_qidx396_params_40":
             [("buffer24", [1, 1, 1024, 64], False)],
-        # DQ 四相：主激活外部名 + sf/zp 类量化元数据（豁免面）
+        # DQ 四相：主激活外部名（块首 DQ 的上游是块首 RMSNorm 的输出）+ sf/zp 类量化元数据（豁免面）
         "dynamic_quantization_params_24_gp_dq_phase1_params_213":
-            [("buffer16", [1, 1, 1024, 64], False),
+            [("buffer20", [1, 1, 1024, 64], False),
              ("dynamic_quantization_params_24_dequant_buff", [1, 1, 1, 32],
               True)],
         "dynamic_quantization_params_24_act_dq_phase2_params_214":
@@ -610,12 +614,12 @@ def world(tmp_path):
     }
 
 
-def _mapped(world):
+def _mapped(world, **kwargs):
     return pm.map_operators(
         world["vendor_phases"], world["layer_parameters"],
         world["gml_path"], world["ir"], world["placement"],
         layer_input_dims=world.get("layer_input_dims"),
-        layer_output_dims=world.get("layer_output_dims"))
+        layer_output_dims=world.get("layer_output_dims"), **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -640,14 +644,14 @@ class TestStageOneJoin:
 
     def test_multi_phase_layer_reduces_to_base_label(self, world):
         result = _mapped(world)
-        # DQ 四相层组（末相层号=原图 node_id 24、前相 201+）归到 genesim
-        # QUANT 的消费者 q/k/v GEMM，这里验证组内每层都还原到 node 24。
-        q_phases = {ref["phase"]
-                    for ref in result["operators"]["4"]["vendor_layers"]}
+        # DQ 四相层组（末相层号=原图 node_id 24、前相 201+）整份归块首 QUANT，
+        # 这里验证组内每层都还原到 node 24。
+        quant_phases = {ref["phase"]
+                        for ref in result["operators"]["2"]["vendor_layers"]}
         assert "dynamic_quantization_params_24_gp_dq_phase1_params_213" \
-            in q_phases
+            in quant_phases
         assert "dynamic_quantization_params_24_act_dq_phase4_params_24" \
-            in q_phases
+            in quant_phases
         # RoPE 厂商子算子段与嵌套 DQ 段同经最长前缀还原到 node 22
         rope_phases = {ref["phase"]
                        for ref in result["operators"]["8"]["vendor_layers"]}
@@ -706,28 +710,41 @@ class TestStageTwoAlignment:
         result = _mapped(world)
         assert result["operators"]["17"]["gml_label"] == \
             "mlp_gate_proj_MatMul_qidx396_params_40"
-        # gate 150 + DQ24 按周期比例的份额 40×150/650（round08 夹具把
-        # gate 也接进 DQ 24，与真实图「每个 GEMM 消费量化输出」同构）
+        # 块首 DQ 组整份归 QUANT 后 gate 只剩自身周期
         assert result["operators"]["17"]["stages"]["decode"][
-            "engine_cycles"] == pytest.approx(150.0 + 40.0 * 150.0 / 650.0)
+            "engine_cycles"] == pytest.approx(150.0)
 
-    def test_dq_group_attributed_to_consumer(self, world):
+    def test_block_head_dq_group_goes_to_quant(self, world):
         result = _mapped(world)
         # 单消费者 DQ 组整体归 GEMV_CONTEXT(head0)：400 + 4×10
         ctx = result["operators"]["11"]["stages"]["decode"]
         assert ctx["engine_cycles"] == 440.0
         assert ctx["n_phases"] == 5
-        # 多消费者 DQ 组（node 24 → q/k/v/gate）按消费层周期比例拆分：
-        # 40 × (100/650, 200/650, 200/650, 150/650)
-        assert result["operators"]["4"]["stages"]["decode"][
-            "engine_cycles"] == pytest.approx(100.0 + 40.0 * 100.0 / 650.0)
-        assert result["operators"]["5"]["stages"]["decode"][
-            "engine_cycles"] == pytest.approx(200.0 + 40.0 * 200.0 / 650.0)
-        assert result["operators"]["6"]["stages"]["decode"][
-            "engine_cycles"] == pytest.approx(200.0 + 40.0 * 200.0 / 650.0)
+        # 块首 DQ 组（上游是块首 RMSNorm）整份归 RMSNORM 前面的 QUANT：4×10
+        quant = result["operators"]["2"]
+        assert quant["join"] == "signature"
+        assert quant["stages"]["decode"]["engine_cycles"] == 40.0
+        assert len(quant["vendor_layers"]) == 4
+        # 三个投影不再带该组份额，回到各自投影层的周期
+        for op_id, cycles in (("4", 100.0), ("5", 200.0), ("6", 200.0)):
+            gemm = result["operators"][op_id]
+            assert gemm["stages"]["decode"]["engine_cycles"] == cycles
+            assert all("dynamic_quantization_params_24" not in ref["phase"]
+                       for ref in gemm["vendor_layers"])
         # 单消费者 DQ 组（node 12 → o_proj）整体归 o_proj：80 + 4×5
         assert result["operators"]["7"]["stages"]["decode"][
             "engine_cycles"] == pytest.approx(100.0)
+
+    def test_quant_without_block_head_edge_is_gap(self, world):
+        # 块首 DQ 组的上游不是块首 RMSNorm 时不能给 QUANT：该组仍按消费算子
+        # 拆分，QUANT 没有厂商层可对，显式进 gaps。
+        world["gml_path"].write_text(_MINI_GML.replace(
+            "  edge [\n    source 20\n    target 24\n  ]\n", ""))
+        result = _mapped(world)
+        gap_ops = {gap["op_id"] for gap in result["coverage"]["gaps"]}
+        assert 2 in gap_ops and 20 in gap_ops
+        assert result["operators"]["4"]["stages"]["decode"][
+            "engine_cycles"] == pytest.approx(100.0 + 40.0 * 100.0 / 650.0)
 
     def test_rope_group_shared_across_rope_ops(self, world):
         result = _mapped(world)
@@ -769,15 +786,26 @@ class TestStageTwoAlignment:
             "engine_cycles"] == 50.0
         assert result["operators"]["26"]["stages"]["decode"][
             "engine_cycles"] == pytest.approx(60.0)
-        assert result["coverage"]["replicated_ops"] == 4
+        # 块 1 的 QUANT 同样按同构复制拿到块首 DQ 组的实测档位
+        assert result["operators"]["20"]["stages"]["decode"][
+            "engine_cycles"] == 40.0
+        assert result["coverage"]["replicated_ops"] == 5
 
-    def test_non_gml_ops_not_gaps(self, world):
+    def test_view_ops_carry_view_entries(self, world):
         result = _mapped(world)
-        # MODEL_INPUT/GATHER/QUANT/结构性家族无厂商对应，单列不算 gap
+        # MODEL_INPUT/GATHER 是视图类：带 view 条目（零代价依据），不进 gaps；
+        # QUANT 对到块首量化层，同样不进 gaps。
         gaps_ops = {gap["op_id"] for gap in result["coverage"]["gaps"]}
         assert 0 not in gaps_ops and 1 not in gaps_ops
         assert 2 not in gaps_ops and 20 not in gaps_ops
-        assert result["coverage"]["non_gml_ops"] == 4  # MODEL_INPUT/GATHER/QUANT×2
+        for op_id in ("0", "1"):
+            entry = result["operators"][op_id]
+            assert entry["join"] == "view"
+            assert entry["stages"] == {} and entry["vendor_layers"] == ()
+            assert entry["price"]["source"] == "view"
+            assert entry["price"]["net_bytes"] == 0
+            assert entry["price"]["evidence"]
+        assert result["coverage"]["view_ops"] == 2
 
     def test_absorbed_ops_marked(self, world):
         result = _mapped(world)
@@ -788,15 +816,55 @@ class TestStageTwoAlignment:
         gaps_ops = {gap["op_id"] for gap in result["coverage"]["gaps"]}
         assert 15 not in gaps_ops
 
-    def test_unmeasured_op_is_explicit_out_of_domain(self, world):
-        # final norm 不在实测 decode block 图域内：单列 out_of_domain_ops
-        # 显式登记、按既有模型计费；可映射域内的 join 失败才进 gaps。
-        result = _mapped(world)
-        out = [g for g in result["coverage"]["out_of_domain_ops"]
-               if g["op_id"] == 38]
-        assert out and out[0]["op_type"] == "RMSNORM"
-        assert "实测" in out[0]["reason"]
+    def test_out_of_block_rmsnorm_gets_formula_entry(self, world):
+        # final norm 不在实测 decode block 图域内：以同型同形状的 op 3 为参考
+        # 写 formula 条目，计算周期取参考层计算周期，净字节取其输入输出与
+        # 权重字节数；开关打开时合法世界零 gaps。
+        result = _mapped(world, allow_formula=True)
+        entry = result["operators"]["38"]
+        assert entry["join"] == "formula"
+        assert entry["stages"] == {} and entry["vendor_layers"] == ()
+        term = entry["price"]["stages"]["decode"]
+        assert term["compute_cycles"] == 25.0
+        assert term["net_bytes"] == 1024
+        assert term["reference"] == ["RMSNorm_params_20"]
+        assert entry["price"]["basis"]
+        assert result["coverage"]["formula_ops"] == 1
         assert {g["op_id"] for g in result["coverage"]["gaps"]} == set()
+
+    def test_formula_requires_allow_flag(self, world):
+        # 开关关闭：块外 RMSNORM 没有公式条目，显式进 gaps 并点名开关。
+        result = _mapped(world)
+        assert "38" not in result["operators"]
+        gaps = [gap for gap in result["coverage"]["gaps"]
+                if gap["op_id"] == 38]
+        assert gaps and "--allow-formula" in gaps[0]["reason"]
+        assert result["coverage"]["formula_ops"] == 0
+
+    def test_formula_needs_same_signature_reference(self, world):
+        # 块外 RMSNORM 改了输入形状，没有同型同形状的已映射算子可作参考：
+        # 即使开关打开也进 gaps，不得硬套参考。
+        world["ir"]["operators"][-1]["input_shapes"] = [["Tq", 128]]
+        result = _mapped(world, allow_formula=True)
+        assert "38" not in result["operators"]
+        assert 38 in {gap["op_id"] for gap in result["coverage"]["gaps"]}
+
+    def test_view_types_outside_block_carry_view_entries(self, world):
+        # 五种视图类型无论在块内块外都带 view 条目。
+        extra = [{"op_id": 39 + i, "op_type": op_type, "semantic_role": "",
+                  "q_head_id": -1, "input_shapes": [["Tq", 64]],
+                  "output_shapes": [["Tq", 64]]}
+                 for i, op_type in enumerate(
+                     ("SPLIT", "RESHAPE", "TRANSPOSE", "CONCAT", "MEM_COPY"))]
+        world["ir"]["operators"].extend(extra)
+        result = _mapped(world)
+        for op in extra:
+            entry = result["operators"][str(op["op_id"])]
+            assert entry["join"] == "view"
+            assert entry["stages"] == {}
+            assert entry["price"]["evidence"]
+        assert result["coverage"]["view_ops"] == 7
+        assert 39 not in {gap["op_id"] for gap in result["coverage"]["gaps"]}
 
     def test_signature_mismatch_is_gap_not_guess(self, world, tmp_path):
         # 复制要求 op_type/role/head 签名一致；不一致的算子进 gaps 而非错配
@@ -1000,7 +1068,7 @@ class TestStageTwoAlignment:
         assert any(rec.is_metadata
                    for records in world["layer_input_dims"].values()
                    for rec in records)
-        result = _mapped(world)
+        result = _mapped(world, allow_formula=True)
         gaps_ops = {gap["op_id"] for gap in result["coverage"]["gaps"]}
         assert gaps_ops == set()
 
@@ -1070,7 +1138,7 @@ class TestStageTwoAlignment:
         records = world["layer_input_dims"][name]
         world["layer_input_dims"][name] = [
             records[0], vpc.BufferDim("", records[1].dims, True)]
-        result = _mapped(world)
+        result = _mapped(world, allow_formula=True)
         assert {gap["op_id"] for gap in result["coverage"]["gaps"]} == set()
 
     def test_head_slice_output_relation_still_maps(self, world):
@@ -1273,9 +1341,11 @@ class TestStageTwoAlignment:
         result = _mapped(world)
         cov = result["coverage"]
         assert cov["vendor_layers"] == len(_LAYERS)
-        # 有 vendor 层的算子：RMSNORM + 5 GEMM(q/k/v/o/gate) + 2 ROPE +
+        # 有 vendor 层的算子：QUANT + RMSNORM + 5 GEMM(q/k/v/o/gate) + 2 ROPE +
         # 4 个逐头算子 + 2 VECTOR_ADD + VECTOR_MUL；复制算子单列
-        assert cov["mapped_ops"] == 15
+        assert cov["mapped_ops"] == 16
         assert cov["absorbed_ops"] == 1
-        assert cov["replicated_ops"] == 4
-        assert cov["non_gml_ops"] == 4
+        assert cov["replicated_ops"] == 5
+        assert cov["view_ops"] == 2
+        assert cov["formula_ops"] == 0
+        assert "non_gml_ops" not in cov and "out_of_domain_ops" not in cov

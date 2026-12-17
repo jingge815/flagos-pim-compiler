@@ -28,6 +28,7 @@ from genesim_bridge.paths import llama2_7b_model_dir  # noqa: E402
 from genesim_bridge.placement_export import validate_tensor_pu_capacity  # noqa: E402
 from graph.strategy import llama_strategy  # noqa: E402
 from memory.mem_planner import tensor_pu_usage  # noqa: E402
+from quant.calibration import kv_scales_for_deployment  # noqa: E402
 from runtime.compile import compile_llama2  # noqa: E402
 
 GB = 10**9
@@ -35,7 +36,12 @@ GB = 10**9
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--pp", type=int, nargs="+", required=True)
+    ap.add_argument("--pp", type=int, nargs="+", default=None,
+                    help="纯流水档：DPU 数=流水级数；与 --num-dpus/--num-stages 二选一")
+    ap.add_argument("--num-dpus", type=int, default=None,
+                    help="混合并行 DPU 数；与 --num-stages 配合")
+    ap.add_argument("--num-stages", type=int, nargs="+", default=None,
+                    help="混合并行流水级数")
     ap.add_argument("--batch", type=int, default=64, help="并发请求数")
     ap.add_argument("--seq", type=int, default=128, help="每请求输入长度")
     ap.add_argument("--out-len", type=int, default=64, help="每请求输出长度")
@@ -60,34 +66,55 @@ def main() -> None:
     prefill_rows = max(args.seq, args.pad)
     kv_tokens = prefill_rows + args.out_len - 1
     residency = WeightResidency() if args.residency else None
+    if args.pp:
+        if args.num_dpus is not None or args.num_stages is not None:
+            ap.error("--pp 与 --num-dpus/--num-stages 只能二选一")
+        cases = [(f"pp{pp}", pp, pp) for pp in args.pp]
+    else:
+        if args.num_dpus is None:
+            ap.error("--pp 或 --num-dpus 至少给一个")
+        stages = args.num_stages or [args.num_dpus]
+        cases = []
+        for stage in stages:
+            if args.num_dpus % stage:
+                ap.error(f"--num-dpus={args.num_dpus} 不能被 "
+                         f"--num-stages={stage} 整除")
+            cases.append((f"tp{args.num_dpus // stage}_pp{stage}",
+                          args.num_dpus, stage))
 
-    lines = ["| 流水形态 | 每SMPU层数 | 权重 (GB) | 内核tile (GB) | KV与激活 (GB) | "
+    lines = ["| 流水形态 | 每SMPU层数 | 权重 (GB) | 内核tile (GB) | "
+             f"KV({profile.kv_bits}位)与激活 (GB) | "
              f"B={args.batch} 合计 (GB) | 8 GB门禁 |", "|---|---|---|---|---|---|---|"]
-    for pp in args.pp:
+    for label, num_dpus, num_stages in cases:
         strategy = llama_strategy(
-            pp, num_stages=pp, num_heads=cfg["num_attention_heads"],
+            num_dpus, num_stages=num_stages,
+            num_heads=cfg["num_attention_heads"],
             num_kv_heads=cfg["num_key_value_heads"],
             intermediate_size=cfg["intermediate_size"],
             vocab_size=cfg["vocab_size"], num_layers=cfg["num_hidden_layers"])
         hardware = profile.to_pim_hardware_config(
-            pp, args.num_tasklets, optimizations=PimOptimizations())
+            num_dpus, args.num_tasklets, optimizations=PimOptimizations())
         try:
             compiled = compile_llama2(
                 model, strategy, prefill_seq_len=args.seq,
                 max_seq=prefill_rows + args.out_len, hw=profile.to_hw_budget(),
                 hardware=hardware, request_kv_tokens=(kv_tokens,) * args.batch,
-                weight_residency=residency)
+                weight_residency=residency,
+                kv_dtype_bytes=profile.kv_bits // 8,
+                kv_scales=kv_scales_for_deployment(
+                    model, model_dir, profile.kv_bits))
             # 与调优泳道同一道门禁：按逐张量台账核验每个 TensorPU 的常驻。
-            validate_tensor_pu_capacity(profile, compiled, concurrency=args.batch)
+            validate_tensor_pu_capacity(
+                profile, compiled, concurrency=args.batch)
         except ValueError as exc:
-            print(f"pp{pp}: 不可行（{exc}）", file=sys.stderr)
+            print(f"{label}: 不可行（{exc}）", file=sys.stderr)
             # 两道门禁的报错原文都带字节数：规划阶段的「peak=…（权重…+KV…+激活…+内核 tile…）」
             # 与逐张量台账的「常驻…（模型…+请求…）」，能解析就把分项写进表，不能就留空。
             text = str(exc)
             plan_hit = re.search(
                 r"peak=(\d+)（权重 (\d+) \+ KV (\d+) \+ 激活 (\d+) \+ 内核 tile (\d+)）", text)
             tensor_hit = re.search(r"常驻 (\d+) B（模型 (\d+) \+ 请求 (\d+)）", text)
-            layers = cfg["num_hidden_layers"] // pp
+            layers = cfg["num_hidden_layers"] // num_stages
             if plan_hit:
                 peak, weights, kv, act, tile = (int(g) for g in plan_hit.groups())
                 cells = (weights, tile, kv + act, peak)
@@ -98,10 +125,11 @@ def main() -> None:
             else:
                 cells = None
             if cells is None:
-                lines.append(f"| pp{pp} | {layers} | - | - | - | - | 不可行 |")
+                lines.append(f"| {label} | {layers} | - | - | - | - | 不可行 |")
             else:
-                lines.append(f"| pp{pp} | {layers} | "
-                             + " | ".join(f"{v / GB:.3f}" for v in cells) + " | 不可行 |")
+                lines.append(f"| {label} | {layers} | "
+                             + " | ".join(f"{v / GB:.3f}" for v in cells)
+                             + " | 不可行 |")
             continue
         worst = None
         for plan in compiled.mem_plans.values():
@@ -112,8 +140,9 @@ def main() -> None:
                     worst = (stats, plan)
         stats, plan = worst
         lines.append(
-            f"| pp{pp} | {cfg['num_hidden_layers'] // pp} | {plan.kv_base / GB:.3f} | "
-            f"{plan.kernel_mram_bytes / GB:.3f} | {stats['request_bytes'] / GB:.3f} | "
+            f"| {label} | {cfg['num_hidden_layers'] // num_stages} | "
+            f"{plan.kv_base / GB:.3f} | {plan.kernel_mram_bytes / GB:.3f} | "
+            f"{stats['request_bytes'] / GB:.3f} | "
             f"{stats['total_bytes'] / GB:.3f} | 通过 |")
     text = "\n".join(lines)
     print(text)

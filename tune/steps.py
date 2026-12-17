@@ -212,6 +212,8 @@ def compile_key(cfg: TuneConfig, inputs: TuneInputs, state: TuneState) -> str:
         # 权重常驻位宽进编译身份：它改容量门禁结论与放置蓝图的权重区大小。
         "weight_residency": (None if cfg.model.weight_residency is None
                              else cfg.model.weight_residency.to_payload()),
+        # closed batch 组大小进身份：逐档算子产物按 M=B 编译，换了档必须重编。
+        "batch_size": cfg.model.batch_size or 1,
         "strategy": {
             "num_dpus": state.strategy.num_dpus,
             "num_stages": state.strategy.num_stages,
@@ -258,6 +260,8 @@ def sim_key(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
             None if cfg.calibration.validation_report is None
             else file_sha256(cfg.calibration.validation_report)),
         "num_requests": len(inputs.trace.requests),
+        # closed batch 组大小改仿真准入语义，必须进仿真身份。
+        "batch_size": cfg.model.batch_size or 1,
     }
     return _sha256_json(payload)
 
@@ -760,6 +764,9 @@ def build_sim(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
         scheduler["vendor_phase_file"] = str(cfg.simulation.vendor_phase_file)
         scheduler["vendor_device_factors"] = dict(
             cfg.simulation.vendor_device_factors)
+    if cfg.model.batch_size is not None:
+        # closed batch 组大小：编译产物（M=B）与仿真准入必须成对开启。
+        scheduler["execution_microbatch_size"] = cfg.model.batch_size
     # 画像下发的 scheduler 键（vendor_phase_scaling，扫描点值）合并进
     # 本侧调度键：直接整段覆盖会把画像携带的换算档丢掉，契约校验
     # （生效配置 vs expected 树）随即拒载。
@@ -1078,6 +1085,7 @@ def _max_inflight_requests(cfg: TuneConfig, state: TuneState,
 def _real_compile(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
                   out_dir: Path, force_compile: bool):
     from genesim_bridge.placement_export import export_placement_for_strategy
+    from quant.calibration import kv_scales_for_deployment
 
     model = _load_model(inputs.model_dir)
     strategy = build_strategy(state, model_dims(inputs.model_dir))
@@ -1098,6 +1106,12 @@ def _real_compile(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
         max_concurrent_requests=_max_inflight_requests(
             cfg, state, len(request_kv_tokens)),
         weight_residency=cfg.model.weight_residency,
+        # KV 按档案的部署位宽落盘：8 位是 int8 加每层标定的 scale。
+        kv_dtype_bytes=state.profile.kv_bits // 8,
+        kv_scales=kv_scales_for_deployment(
+            model, inputs.model_dir, state.profile.kv_bits),
+        # closed batch：算子按相位逐档出 M=B 的真实产物，禁止线性外推。
+        batch_sizes=((cfg.model.batch_size or 1),),
     )
     # 编译产物只是磁盘路径，此后仿真不再需要 7B 权重；进程内常驻
     # ~14GB/条会把 22 条并行泳道钉在 ~350GB（两次发射期整机崩溃的

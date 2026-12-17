@@ -68,6 +68,39 @@ def test_kv_cache_scales_follow_the_cache_values() -> None:
     assert [h.shape for h in result.head_inputs] == [(1, 4, 32), (1, 2, 32)]
 
 
+def test_kv_scales_for_deployment_follow_kv_bits(monkeypatch, tmp_path) -> None:
+    """KV 部署 16 位不量化；8 位用固定语料标定并截到 fp16；其它位宽拒绝。"""
+    import torch
+    import transformers
+
+    import quant.calibration as calibration
+
+    seen = {}
+
+    def fake_calibrate(model, samples):
+        seen["samples"] = [ids.tolist() for ids in samples]
+        return calibration.LlamaCalibration(kv=[(0.0471234, 0.0098765), (1 / 3, 2.0)])
+
+    class _Tokenizer:
+        def __call__(self, text, return_tensors):
+            return type("Enc", (), {"input_ids": torch.tensor([[len(text), 1, 2]])})()
+
+    monkeypatch.setattr(calibration, "calibrate_llama", fake_calibrate)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        staticmethod(lambda model_dir: _Tokenizer()))
+    model = _tiny_model()
+    assert calibration.kv_scales_for_deployment(model, tmp_path, 16) is None
+    assert seen == {}, "16 位不量化，不该跑标定"
+    scales = calibration.kv_scales_for_deployment(model, tmp_path, 8)
+    assert scales == [(float(np.float16(0.0471234)), float(np.float16(0.0098765))),
+                      (float(np.float16(1 / 3)), 2.0)]
+    assert all(np.float16(value) == value for pair in scales for value in pair)
+    assert seen["samples"] == [[[len(text), 1, 2]]
+                               for text in calibration.CALIBRATION_PROMPTS]
+    with pytest.raises(ValueError, match="8 或 16"):
+        calibration.kv_scales_for_deployment(model, tmp_path, 4)
+
+
 def test_graph_static_scales_run_the_graph() -> None:
     """静态入口的 scale 在导出的图上实跑标定输入，按 FX 节点名取那条边的激活。"""
     import torch

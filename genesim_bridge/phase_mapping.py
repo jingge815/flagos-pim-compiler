@@ -28,10 +28,23 @@ _HEAD_FAMILIES = (
 )
 _GEMM_ROLES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj",
                "up_proj", "down_proj")
-# 无厂商层对应的 genesim 结构性家族：按既有模型计费，单列台账，不算缺口。
-NON_GML_OP_TYPES = frozenset({
-    "MODEL_INPUT", "MODEL_OUTPUT", "GATHER", "QUANT", "SPLIT",
+# 视图类家族：厂商图没有对应层，不参与厂商层匹配（QUANT 不在其中，它对到块首量化层）。
+VIEW_OP_TYPES = frozenset({
+    "MODEL_INPUT", "MODEL_OUTPUT", "GATHER", "SPLIT",
     "MEM_COPY", "RESHAPE", "TRANSPOSE", "CONCAT"})
+# 视图类算子的零代价依据：物理搬运已计入相邻厂商层的字节账。
+VIEW_PRICE = {
+    op_type: {"source": "view", "net_bytes": 0, "evidence": evidence}
+    for op_type, evidence in (
+        ("RESHAPE", "只改逻辑形状；生产者投影层的输出字节覆盖整个张量"),
+        ("TRANSPOSE", "布局由逐头层直接读取决定，没有独立的转置层"),
+        ("SPLIT", "逐头切片由消费层直接读取；注意力矩阵乘的权重就是本头 KV 缓存"),
+        ("MEM_COPY", "写入 K、V 行；投影层的输出字节已含这两行写入"),
+        ("CONCAT", "各头输出直接作投影层输入；投影层的输入字节等于各头输出之和"),
+        ("GATHER", "embedding 不在厂商图内，由厂商 InputBinCreator 在图外生成"),
+        ("MODEL_INPUT", "模型入口，不搬运数据"),
+        ("MODEL_OUTPUT", "模型出口，不搬运数据"),
+    )}
 # 厂商图把编译期常量表画成额外输入边、而 IR 不建模为算子输入的家族：
 # rope 的 cos/sin 表与 mha_masking 的因果掩码表都来自 is_buffer 图输入
 # 节点（真实图实测 decode rope 3 条入边对 IR 1 个输入、mask 2 对 1，
@@ -285,10 +298,14 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
                   gml_path: Path, ir: Dict[str, Any],
                   placement: Dict[str, Any], *,
                   aggregate: str = "sum",
+                  allow_formula: bool = False,
                   layer_input_dims: Optional[Dict[str, List[BufferDim]]] = None,
                   layer_output_dims: Optional[Dict[str, List[BufferDim]]] = None,
                   ) -> Dict[str, Any]:
     """产出 sidecar 的 operators 映射表与 coverage 账目。
+
+    allow_formula 打开时，实测块外且无厂商层的算子按同型参考折算（join
+    为 formula）；关闭时这类算子进 gaps。视图类算子一律记 view（代价为零）。
 
     vendor_phases 是采集器的逐层代价表；layer_parameters 是同一次采集的
     original_parameters（缓冲名交叉核对用）；layer_input_dims 与
@@ -359,7 +376,6 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
     claimed_nodes: set = set()
     gapped_ops: set = set()
     gaps: List[Dict[str, Any]] = []
-    out_of_domain: List[Dict[str, Any]] = []
 
     def _gap(op_id: Optional[int], op_type: str, reason: str) -> None:
         gaps.append({"op_id": op_id, "op_type": op_type, "reason": reason})
@@ -457,13 +473,6 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
                         "主缓冲且全部主缓冲被认领，重复认领与失配主缓冲都拒绝"
                         "发放实测档位）")
         return None
-
-    def _out_of_domain(op_id: Optional[int], op_type: str,
-                       reason: str) -> None:
-        # 实测图域外的算子（如 decode 块外的 final norm）：显式登记，
-        # 按既有模型计费；这不是可映射域内的 join 失败，不算 gaps。
-        out_of_domain.append({"op_id": op_id, "op_type": op_type,
-                              "reason": reason})
 
     def _direct_entries(node_id: int) -> List[Dict[str, Any]]:
         return [dict(vendor_phases[name]) for name in node_layers[node_id]]
@@ -571,12 +580,31 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
                 claimed_nodes.add(node_id)
         for op_id in valid_rope_ops:
             pending.discard(op_id)
-    # 3f. DQ 组：按 gml 边归属到消费算子；多消费者按消费层直接周期比例拆分
+    # 3f. DQ 组：块首量化整份归 QUANT；其余按 gml 边归属到消费算子，
+    # 多消费者按消费层直接周期比例拆分
     node_op = {v: k for k, v in op_node.items()}
+
+    def _block_head_quant(dq_node: int) -> Optional[int]:
+        # 块首量化：DQ 组的上游是已映射的块首 RMSNorm，且 IR 中该 RMSNORM
+        # 算子的前一个算子是 QUANT。
+        rms = next((u for u in by_dst.get(dq_node, [])
+                    if u in node_op
+                    and _classify(node_label[u])[0] == "rmsnorm"), None)
+        if rms is None:
+            return None
+        op_id = node_op[rms] - 1
+        if op_id in ir_ops and ir_ops[op_id]["op_type"] == "QUANT":
+            return op_id
+        return None
+
     for node_id in sorted(n for n in node_layers
                           if _classify(node_label[n])[0] == "dq"):
         consumers = [node_op[c] for c in by_src.get(node_id, [])
                      if c in node_op]
+        quant_op = _block_head_quant(node_id)
+        if quant_op is not None:
+            # IR 的 QUANT 与厂商 DQ 是同一次物理量化，整份归 QUANT 不再拆分。
+            consumers = [quant_op]
         if not consumers:
             _gap(None, vendor_phases[node_layers[node_id][0]]["op_type"],
                  f"DQ 组 {node_label[node_id]} 的下游没有可归属的已映射算子")
@@ -638,6 +666,11 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
                     layer["memory_bytes"] * factor)))
                 op_layers[op_id].append((shared, factor))
             claimed_nodes.add(node_id)
+        if quant_op is not None:
+            op_node[quant_op] = node_id
+            op_label[quant_op] = node_label[node_id]
+            op_join[quant_op] = "signature"
+            pending.discard(quant_op)
     for node_id in sorted(node_layers):
         if node_id not in claimed_nodes:
             _gap(None, vendor_phases[node_layers[node_id][0]]["op_type"],
@@ -662,7 +695,41 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
                               aggregate))
         _operators[str(op_id)] = asdict(entry)
 
-    # 5. 实测块内剩余算子与其余算子：absorbed / non_gml / 复制 / gap。
+    def _rule_entry(op_id: int, op_type: str, join: str,
+                    price: Dict[str, Any]) -> Dict[str, Any]:
+        # 无厂商层的算子条目：无档位无引用，计价依据全在 price。
+        return asdict(OperatorPhaseCost(
+            op_id=op_id, op_type=op_type, gml_node_id=None, gml_label="",
+            vendor_layers=(), join=join, stages={}, price=price))
+
+    def _formula_rule(op: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        # 实测块外的算子以同类型同形状的已映射算子为参考：计算周期取参考层
+        # 的计算周期，净字节取参考层输入、输出与权重的字节数。
+        signature = _op_signature(op)
+        reference = next(
+            (entry for raw, entry in sorted(_operators.items(),
+                                            key=lambda kv: int(kv[0]))
+             if int(raw) != op["op_id"]
+             and entry["op_type"] == op["op_type"]
+             and _op_signature(ir_ops[int(raw)]) == signature
+             and entry["vendor_layers"]),
+            None)
+        if reference is None:
+            return None
+        layers = reference["vendor_layers"]
+        weights = sum((vendor_phases[ref["phase"]].get("weights_bytes") or 0)
+                      * ref["share"] for ref in layers)
+        return {
+            "source": "formula",
+            "basis": "实测图外的算子：计算周期取同型同形状厂商层的计算周期，"
+                     "净字节取该层输入、输出与权重字节数",
+            "stages": {
+                stage: {"net_bytes": agg["memory_bytes"] + round(weights),
+                        "compute_cycles": agg["compute_cycles"],
+                        "reference": sorted(ref["phase"] for ref in layers)}
+                for stage, agg in reference["stages"].items()}}
+
+    # 5. 实测块内剩余算子与其余算子：absorbed / 视图类 / 公式 / 复制 / gap。
     # 已在统一验证中进 gaps 的算子（RoPE 归属失败等）不重复记 gap。
     for op_id in sorted(b0_ops):
         if op_id in op_layers or op_id in gapped_ops:
@@ -672,8 +739,9 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
             _operators[str(op_id)] = asdict(OperatorPhaseCost(
                 op_id=op_id, op_type=op["op_type"], gml_node_id=None,
                 gml_label="", vendor_layers=(), join="absorbed", stages={}))
-        elif op["op_type"] in NON_GML_OP_TYPES:
-            continue
+        elif op["op_type"] in VIEW_OP_TYPES:
+            _operators[str(op_id)] = _rule_entry(
+                op_id, op["op_type"], "view", VIEW_PRICE[op["op_type"]])
         else:
             _gap(op_id, op["op_type"],
                  "实测 block 内未能对齐到任何厂商 phase 层")
@@ -687,14 +755,21 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
                 op_id=op_id, op_type=op["op_type"], gml_node_id=None,
                 gml_label="", vendor_layers=(), join="absorbed", stages={}))
             continue
-        if op["op_type"] in NON_GML_OP_TYPES:
+        if op["op_type"] in VIEW_OP_TYPES:
+            _operators[str(op_id)] = _rule_entry(
+                op_id, op["op_type"], "view", VIEW_PRICE[op["op_type"]])
             continue
         position = next((op_id - start for start in quants
                          if start <= op_id < start + block_len), None)
         if position is None:
-            _out_of_domain(op_id, op["op_type"],
-                           "不在实测 decode block 图域内；补编译对应子图"
-                           "（lm_head/末段）可解除")
+            rule = _formula_rule(op) if allow_formula else None
+            if rule is None:
+                _gap(op_id, op["op_type"],
+                     "不在实测 decode block 图域内，且没有同型同形状的已映射"
+                     "算子可作公式参考（或未开 --allow-formula）")
+                continue
+            _operators[str(op_id)] = _rule_entry(
+                op_id, op["op_type"], "formula", rule)
             continue
         source_id = b0_start + position
         source = _operators.get(str(source_id))
@@ -731,9 +806,10 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
         "absorbed_ops": sum(1 for e in _operators.values()
                             if e["join"] == "absorbed"),
         "replicated_ops": replicated,
-        "non_gml_ops": sum(1 for op in ir_ops.values()
-                           if op["op_type"] in NON_GML_OP_TYPES),
+        "view_ops": sum(1 for e in _operators.values()
+                        if e["join"] == "view"),
+        "formula_ops": sum(1 for e in _operators.values()
+                           if e["join"] == "formula"),
         "gaps": gaps,
-        "out_of_domain_ops": out_of_domain,
     }
     return {"operators": _operators, "coverage": coverage}

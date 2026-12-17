@@ -12,7 +12,7 @@ from contracts.exec_plan import Access
 from contracts.mem_layout import align_up
 from contracts.pim_tensor_spec import PIMTensorSpec
 
-_NP_DTYPE = {2: np.dtype(np.float16), 4: np.dtype(np.float32)}
+_NP_DTYPE = {1: np.dtype(np.int8), 2: np.dtype(np.float16), 4: np.dtype(np.float32)}
 
 
 def _check_position(name: str, value: int, upper: int, *, inclusive: bool) -> None:
@@ -40,6 +40,8 @@ class KVRegionSpec:
     num_slots: int = 1        # batch 槽数；每槽一份完整 KV，槽位主序连续。
     kv_off: dict[tuple[int, int, int, str], int] = field(default_factory=dict)
     kv_allocated_bytes: int = 0
+    # int8 专用：层号到本层 (K scale, V scale)，2 与 4 字节时为空。
+    kv_scales: dict[int, tuple[float, float]] = field(default_factory=dict)
 
     def validate(self) -> None:
         if self.dpu_id < 0:
@@ -50,6 +52,7 @@ class KVRegionSpec:
             raise ValueError("max_seq / head_dim 必须为正")
         if self.dtype_bytes not in _NP_DTYPE:
             raise ValueError(f"unsupported dtype_bytes {self.dtype_bytes}")
+        self._validate_scales()
         if self.kv_base < 0:
             raise ValueError("kv_base must be non-negative")
         if self.num_slots <= 0:
@@ -57,6 +60,18 @@ class KVRegionSpec:
         missing = [h for h in self.kv_heads if h not in self.q_heads_by_kv]
         if missing:
             raise ValueError(f"q_heads_by_kv 缺 kv head 映射: {missing}")
+
+    def _validate_scales(self) -> None:
+        """scale 只属于 int8：每一层都要有一对正的有限值。"""
+        if self.dtype_bytes != 1:
+            if self.kv_scales:
+                raise ValueError(f"dtype_bytes={self.dtype_bytes} 的 KV 不量化，不能带 scale")
+            return
+        for layer in self.layers:
+            scale = self.kv_scales.get(layer)
+            if scale is None or any(not np.isfinite(s) or s <= 0 for s in scale):
+                raise ValueError(
+                    f"layer{layer} 的 int8 KV 缺少正的有限 scale，收到 {scale!r}")
 
 
 def kv_bytes(spec: KVRegionSpec) -> int:
@@ -96,8 +111,12 @@ def kv_specs_from_placement(
     dtype_bytes: int,
     kv_base: int,
     num_slots: int = 1,
+    kv_scales: list[tuple[float, float]] | None = None,
 ) -> dict[int, KVRegionSpec]:
-    """从 `k_proj` 分片构造每台 DPU 的 KV 缓存规格。"""
+    """从 `k_proj` 分片构造每台 DPU 的 KV 缓存规格。
+
+    `kv_scales` 按层号排列，每层一对 (K scale, V scale)，int8 时必给。
+    """
     if k_proj_spec.placement.kind != "Shard" or k_proj_spec.placement.dim != 0:
         raise ValueError("KV 按 head 切要求 k_proj 为列切 Shard(0)，got "
                          f"{k_proj_spec.placement}")
@@ -120,6 +139,8 @@ def kv_specs_from_placement(
             dtype_bytes=dtype_bytes,
             kv_base=kv_base,
             num_slots=num_slots,
+            kv_scales=({layer: kv_scales[layer] for layer in layers}
+                       if kv_scales is not None else {}),
         )
     assigned_heads = [head for spec in specs.values() for head in spec.kv_heads]
     expected_heads = set(range(num_kv_heads))
@@ -143,6 +164,7 @@ def kv_specs_from_strategy(
     dtype_bytes: int,
     kv_base: int = 0,
     num_slots: int = 1,
+    kv_scales: list[tuple[float, float]] | None = None,
 ) -> dict[int, KVRegionSpec]:
     """按切分策略为每台 DPU 生成层和 KV head 的缓存规格。"""
     specs: dict[int, KVRegionSpec] = {}
@@ -168,6 +190,7 @@ def kv_specs_from_strategy(
                 dtype_bytes=dtype_bytes,
                 kv_base=kv_base,
                 num_slots=num_slots,
+                kv_scales=kv_scales,
             )
         )
     missing = [dpu_id for dpu_id in strategy.dpu_ids if dpu_id not in specs]
@@ -293,11 +316,18 @@ def format_kv_layout(specs: dict[int, KVRegionSpec]) -> str:
     lines = []
     for dpu_id, spec in sorted(specs.items()):
         heads = spec.kv_heads
+        scales = spec.kv_scales
+        scale_text = (
+            " k_scale=[%.4g..%.4g] v_scale=[%.4g..%.4g]" % (
+                min(s[0] for s in scales.values()), max(s[0] for s in scales.values()),
+                min(s[1] for s in scales.values()), max(s[1] for s in scales.values()))
+            if scales else "")
         lines.append(
             f"dpu{dpu_id}: layers={len(spec.layers)} kv_heads=[{heads[0]}..{heads[-1]}] "
-            f"max_seq={spec.max_seq} head_dim={spec.head_dim} kv_base={spec.kv_base} "
+            f"max_seq={spec.max_seq} head_dim={spec.head_dim} "
+            f"dtype={_NP_DTYPE[spec.dtype_bytes]} kv_base={spec.kv_base} "
             f"slots={spec.num_slots} "
             f"kv_allocated_bytes={spec.kv_allocated_bytes} (kv_bytes 下界={kv_bytes(spec)}) "
-            f"blocks={len(spec.kv_off)}"
+            f"blocks={len(spec.kv_off)}{scale_text}"
         )
     return "KV layout:\n" + "\n".join(lines)

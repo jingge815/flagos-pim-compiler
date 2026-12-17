@@ -156,18 +156,14 @@ def test_greedy_argmax_matches_at_every_position(llama2_executed) -> None:
 # --- B=2：7B 规模的编排器多 batch 路径（L2 层级，与既有 7B 用例同组） ---------
 
 
-@pytest.fixture(scope="module")
-def llama2_b2():
-    """编译真实 7B 的 B=2 图（[2,S] prefill / [2,1] decode）并装载权重。"""
+def _load_7b(model, batch: int, **compile_kwargs):
+    """编译真实 7B 的 B 槽图（[B,S] prefill / [B,1] decode）并装载权重。"""
     from graph.strategy import llama_strategy
     from runtime.compile import causal_mask_of as _causal_mask_of
     from runtime.compile import compile_llama2, load_weights
     from runtime.executor import run_decode_loop as _run_decode_loop
     from runtime.kernels import register_all as _register_all
 
-    torch.set_grad_enabled(False)
-    model = LlamaForCausalLM.from_pretrained(
-        MODEL_DIR, dtype=torch.float16).eval()
     cfg = model.config
     strategy = llama_strategy(
         NUM_DPUS, num_stages=1, num_heads=cfg.num_attention_heads,
@@ -181,13 +177,22 @@ def llama2_b2():
         wram_bytes_per_dpu=65536, dma_align=64)
     compiled = compile_llama2(
         model, strategy, prefill_seq_len=SEQ_LEN, max_seq=MAX_SEQ,
-        hw=hw, hardware=hardware, kv_dtype_bytes=KV_DTYPE_BYTES,
-        batch_size=2)
+        hw=hw, hardware=hardware, batch_size=batch,
+        **{"kv_dtype_bytes": KV_DTYPE_BYTES, **compile_kwargs})
     backend = NumpyBackend(NumpyBackendConfig(
         num_dpus=NUM_DPUS, mram_bytes_per_dpu=hw.mram_bytes))
     _register_all(backend)
     load_weights(compiled, backend)
     return model, compiled, backend, _run_decode_loop, _causal_mask_of
+
+
+@pytest.fixture(scope="module")
+def llama2_b2():
+    """编译真实 7B 的 B=2 图（[2,S] prefill / [2,1] decode）并装载权重。"""
+    torch.set_grad_enabled(False)
+    model = LlamaForCausalLM.from_pretrained(
+        MODEL_DIR, dtype=torch.float16).eval()
+    return _load_7b(model, 2)
 
 
 def test_b2_prefill_and_decode_match_torch(llama2_b2) -> None:
@@ -258,3 +263,84 @@ def test_b2_prefill_and_decode_match_torch(llama2_b2) -> None:
         last = [int(np.argmax(ours[b])) for b in range(2)]
         for seq, token in zip(seqs, last):
             seq.append(token)
+
+
+# --- int8 KV：7B 规模，输出对「同样量化 KV 的单卡 PyTorch」对齐 ---------------------
+
+
+@pytest.fixture(scope="module")
+def llama2_int8():
+    """按 int8 KV 编译真实 7B 的 B=1 图，每层 scale 取固定语料的标定。"""
+    from quant.calibration import kv_scales_for_deployment
+
+    torch.set_grad_enabled(False)
+    model = LlamaForCausalLM.from_pretrained(
+        MODEL_DIR, dtype=torch.float16).eval()
+    return _load_7b(model, 1, kv_dtype_bytes=1,
+                    kv_scales=kv_scales_for_deployment(model, MODEL_DIR, 8))
+
+
+def test_int8_kv_runtime_tracks_the_quantized_reference(llama2_int8) -> None:
+    """7B 的 int8 KV：运行时相对「同样量化 KV 的单卡 PyTorch」的差，远小于量化本身的扰动。
+
+    按张量 scale 的 INT8 KV 让 logits 明显偏离不量化的参考（下称扰动）。运行时做的是
+    同一套量化，它相对量化参考的差在每一步（mean 与 max）都不应超过扰动的四分之一；
+    实测比例是 mean 4% 到 7%、max 2% 到 10%。这里不做逐元素对拍：scale 由少数 outlier
+    决定，普通 K、V 元素只占几个整数码，运行时与 PyTorch 的 fp16 微差落在取整中点附近
+    就让整数码差 1，32 层累积后逐元素容差在 7B 上不成立；量化本身的精确性由小模型
+    用例锁定（落盘的 int8 行等于 fp16 运行时落盘的行按 scale 量化）。
+    """
+    from tests.test_executor_batch import kv_fake_quant
+
+    model, compiled, backend, _, mask_of = llama2_int8
+    spec = next(iter(compiled.kv_specs.values()))
+    assert spec.dtype_bytes == 1 and len(spec.kv_scales) == 32
+    state = compiled.state
+    state.valid_len = 0
+
+    def forward(stage, rows):
+        width = rows.shape[1]
+        events = execute_plan(
+            stage.plan, backend,
+            values={"input_ids": rows, "causal_mask": mask_of(width),
+                    "position_ids": (torch.tensor(state.valid_lens).reshape(-1, 1)
+                                     if width == 1 else
+                                     torch.arange(width, dtype=torch.long))},
+            pos=tuple(state.valid_lens))
+        return np.asarray(backend.wait(events[stage.output_cmd_id]))
+
+    def reference(seq):
+        with torch.no_grad():
+            return model(input_ids=torch.tensor([seq]),
+                         attention_mask=mask_of(len(seq)),
+                         use_cache=False).logits[0]
+
+    seqs, ours = [list(range(SEQ_LEN))], []
+    with kv_fake_quant(model, compiled):
+        logits = forward(compiled.prefill,
+                         torch.arange(SEQ_LEN, dtype=torch.long).unsqueeze(0))
+        state.valid_lens = (SEQ_LEN,)
+        ours.append(logits[0])
+        seq = list(range(SEQ_LEN)) + [int(np.argmax(logits[0, -1]))]
+        for _ in range(2):
+            step = forward(compiled.decode, torch.tensor([[seq[-1]]]))[0, -1]
+            state.commit_one_position()
+            seqs.append(list(seq))  # 参考序列含本步的输入 token
+            ours.append(step)
+            seq.append(int(np.argmax(step)))
+        quantized = [reference(seq) for seq in seqs]
+    plain = [reference(seq) for seq in seqs]
+
+    def gap(left, right):
+        left = np.asarray(left.numpy() if hasattr(left, "numpy") else left, np.float32)
+        right = np.asarray(right.numpy() if hasattr(right, "numpy") else right, np.float32)
+        return np.abs(left - right)
+
+    # prefill 比全部位置，解码步只比最后一个位置。
+    quantized_last = [quantized[0]] + [q[-1] for q in quantized[1:]]
+    plain_last = [plain[0]] + [p[-1] for p in plain[1:]]
+    noise = [gap(ref, base) for ref, base in zip(quantized_last, plain_last)]
+    runtime_gap = [gap(mine, ref) for mine, ref in zip(ours, quantized_last)]
+    ratios = [(runtime.mean() / perturbed.mean(), runtime.max() / perturbed.max())
+              for runtime, perturbed in zip(runtime_gap, noise)]
+    assert all(mean <= 0.25 and top <= 0.25 for mean, top in ratios), ratios

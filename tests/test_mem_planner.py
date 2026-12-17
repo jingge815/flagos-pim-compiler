@@ -650,8 +650,14 @@ def test_shared_kv_tensor_is_counted_once_per_tensor_pu() -> None:
 
 
 @pytest.mark.parametrize("concurrency", [1, 2])
-def test_kv_ledger_matches_genesim_capacity_audit(concurrency) -> None:
-    """同一批 KV 张量在编译侧与 GeneSim 最终容量审计得到相同字节数。"""
+@pytest.mark.parametrize("dtype_bytes, kv_request_scale", [(2, 1.0), (1, 0.5)])
+def test_kv_ledger_matches_genesim_capacity_audit(
+        concurrency, dtype_bytes, kv_request_scale) -> None:
+    """同一批 KV 张量在编译侧与 GeneSim 最终容量审计得到相同字节数。
+
+    int8 那一行：编译侧台账记实物 1 字节，GeneSim 按骨架 IR 的 2 字节系数乘
+    KV 部署位宽折算（`kv_request_scale`），两边相等。
+    """
     from types import SimpleNamespace
 
     from tune._genesim import _ensure_genesim_path
@@ -695,20 +701,55 @@ def test_kv_ledger_matches_genesim_capacity_audit(concurrency) -> None:
         cluster_id=0, tensor_id=0)
     metrics = tensor_pu_capacity_metrics(
         ir, requests, {5: vpu}, limit_bytes=1 << 20,
-        tensors_per_cluster=1, max_concurrent_requests=concurrency)
+        tensors_per_cluster=1, max_concurrent_requests=concurrency,
+        kv_request_scale=kv_request_scale)
     genesim_bytes = metrics["tensor_pus"]["5"]["request_bytes"]
 
     gm, _ = _execution_order_graph()
     hw = HwBudget(mram_bytes=1 << 20, align=64, sys_reserve_bytes=0)
     spec = KVRegionSpec(
         dpu_id=0, layers=[0], kv_heads=[0], q_heads_by_kv={0: [0]},
-        max_seq=13, head_dim=8, dtype_bytes=2, kv_base=0)
+        max_seq=13, head_dim=8, dtype_bytes=dtype_bytes, kv_base=0,
+        kv_scales={0: (0.05, 0.01)} if dtype_bytes == 1 else {})
     plan = plan_dpu(0, list(gm.graph.nodes), list(gm.graph.nodes),
                     {0: spec}, hw, request_kv_tokens=(13, 7))
     usage = tensor_pu_usage(
         plan.resident_allocations, 1, concurrency=concurrency)[0]
-    assert genesim_bytes == (416 if concurrency == 1 else 640)
+    wide = 416 if concurrency == 1 else 640
+    assert genesim_bytes == int(wide * kv_request_scale)
     assert usage["request_bytes"] == genesim_bytes
+
+
+def test_int8_kv_ledger_counts_physical_bytes() -> None:
+    """int8 的 KV 在三区与台账里都按 1 字节登记，容量账不再按位宽二次折算。"""
+    gm, _ = _execution_order_graph()
+    hw = HwBudget(mram_bytes=1 << 20, align=64, sys_reserve_bytes=0)
+
+    def plan(dtype_bytes):
+        spec = KVRegionSpec(
+            dpu_id=0, layers=[0], kv_heads=[0], q_heads_by_kv={0: [0]},
+            max_seq=32, head_dim=8, dtype_bytes=dtype_bytes, kv_base=0,
+            kv_scales={0: (0.05, 0.01)} if dtype_bytes == 1 else {})
+        return plan_dpu(0, list(gm.graph.nodes), list(gm.graph.nodes),
+                        {0: spec}, hw, request_kv_tokens=(10, 20, 5))
+
+    wide, narrow = plan(2), plan(1)
+
+    def kv_ledger(of):
+        return {item.tensor_key: item.request_bytes_by_request
+                for item in of.resident_allocations
+                if item.tensor_key.startswith("kv:")}
+
+    full = {"kv:0:0:k": (160, 320, 80), "kv:0:0:v": (160, 320, 80)}
+    assert kv_ledger(wide) == full
+    assert kv_ledger(narrow) == {key: tuple(n // 2 for n in value)
+                                 for key, value in full.items()}
+    assert (narrow.act_base - narrow.kv_base) * 2 == wide.act_base - wide.kv_base
+    assert narrow.kv_base == wide.kv_base  # 权重区不受影响
+    from memory.mem_planner import tensor_pu_usage
+
+    usage = tensor_pu_usage(narrow.resident_allocations, 1, concurrency=2)[0]
+    assert usage["request_bytes"] == 2 * (160 + 80)
 
 
 def test_kv_owner_uses_the_real_attention_execution_unit() -> None:

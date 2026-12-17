@@ -5,11 +5,11 @@
 64 请求、输入 128 补齐 256、输出 64 的负载。每个算子的时间是算力下限与
 片内带宽下限取大者；主机接口只承载每 token 的嵌入输入、级间 15 次接力与
 logits 输出，与片内计算重叠后取大者；逐请求执行，权重每个请求各读一遍。权重按部署
-位宽取字节，即线性层每元素 4 位、lm_head 每元素 8 位，KV 与激活仍按 FP16。
+位宽取字节，即线性层每元素 4 位、lm_head 每元素 8 位，KV 与激活按 INT8。
 
 三组设计变量都以「每 DIMM」给：主机接口 GB/s、片内带宽 TB/s、FP8 峰值
 TFLOPS，每颗 SMPU 取十六分之一；FP16 峰值按 FP8 的四分之一折算。
-基准档 51.2 GB/s、32 TB/s、1024 TFLOPS 即 16 颗 SMPU 的目标规格之和。
+基准档 51.2 GB/s、12.8 TB/s、786.432 FP8 TFLOPS 即 16 颗 SMPU 在 750 MHz 下的当前条件之和；表中设计变量为假设值，不是当前器件规格。
 
 用法（主仓根目录、已激活环境）：
     python scripts/dimm_roofline_sweep.py \
@@ -30,9 +30,9 @@ BATCH, SEQ_PAD, OUT = 64, 256, 64
 HOP_LATENCY_S = 500e-9          # 每次 Host↔SMPU 传输的启动延迟，同链路模型的 α
 FP16_PER_FP8 = 0.25             # FP16 峰值相对 FP8 峰值的比例
 HOST_LEVELS = (12.8, 25.6, 51.2, 102.4, 204.8)          # GB/s
-INTERNAL_LEVELS = (8, 16, 32, 64, 128, 256)             # TB/s
-FP8_LEVELS = (256, 512, 1024, 2048, 4096, 8192)         # TFLOPS
-BASE = {"host_gbs": 51.2, "internal_tbs": 32.0, "fp8_tflops": 1024.0}
+INTERNAL_LEVELS = (3.2, 6.4, 12.8, 25.6, 51.2, 102.4)  # TB/s
+FP8_LEVELS = (196.608, 393.216, 786.432, 1572.864, 3145.728, 6291.456)  # TFLOPS
+BASE = {"host_gbs": 51.2, "internal_tbs": 12.8, "fp8_tflops": 786.432}
 
 
 def roofline(cfg: dict, *, host_gbs: float, internal_tbs: float, fp8_tflops: float) -> dict:
@@ -52,7 +52,7 @@ def roofline(cfg: dict, *, host_gbs: float, internal_tbs: float, fp8_tflops: flo
     linear_bytes = linear_params // 2
     lm_bytes = vocab * hidden
     kv_len = SEQ_PAD / 2 + OUT / 2                                # 128 起步、每步加一，取均值
-    kv_bytes = kv_len * 2 * kv_heads * head_dim * 2
+    kv_bytes = kv_len * 2 * kv_heads * head_dim * 1
     dec_compute = 2 * linear_params / peak
     dec_read = (linear_bytes + kv_bytes) / bw
     dec_layer = max(dec_compute, dec_read)
@@ -65,7 +65,7 @@ def roofline(cfg: dict, *, host_gbs: float, internal_tbs: float, fp8_tflops: flo
 
     # prefill 每层按补齐后的 256 行算：注意力多一项 2×2×R²×hidden 的算力。
     pre_flops = 2 * SEQ_PAD * linear_params + 4 * SEQ_PAD * SEQ_PAD * hidden
-    pre_bytes = linear_bytes + SEQ_PAD * (hidden * 4 + inter * 3) * 2 + SEQ_PAD * 2 * kv_heads * head_dim * 2
+    pre_bytes = linear_bytes + SEQ_PAD * (hidden * 4 + inter * 3) * 1 + SEQ_PAD * 2 * kv_heads * head_dim * 1
     pre_layer = max(pre_flops / peak, pre_bytes / bw)
     pre_lm = max(2 * SEQ_PAD * vocab * hidden / peak, lm_bytes / bw)
     stage = layers_per_smpu * pre_layer + pre_lm                  # 每请求在每颗 SMPU 上的 prefill 服务时间
@@ -95,7 +95,8 @@ def main() -> None:
     args = ap.parse_args()
     cfg = json.loads(args.model_config.read_text())
 
-    lines = ["| 设计变量 | 档位 | TTFT ms | TPOT ms | 输出tok/s | 解码受限资源 |",
+    lines = ["设计变量为假设值，不是当前器件规格。", "",
+             "| 设计变量 | 档位 | TTFT ms | TPOT ms | 输出tok/s | 解码受限资源 |",
              "|---|---|---|---|---|---|"]
     for host in HOST_LEVELS:
         lines.append(_row("主机接口 GB/s", f"{host:g}", roofline(

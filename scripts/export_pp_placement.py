@@ -49,6 +49,7 @@ from graph.strategy import (
     strategy_from_partition_plan,
 )
 from memory.mem_planner import HwBudget
+from quant.calibration import kv_scales_for_deployment
 
 # 档位解析与 run_full_pipeline 共用一份实现：两个 CLI 的 --batch 口径单点定义。
 from scripts.run_full_pipeline import parse_batch_list
@@ -274,6 +275,9 @@ def main() -> None:
         batch_sizes=args.batch,
         kv_head_pin=args.kv_head_pin,
         per_slot_prefill=args.per_slot_prefill,
+        # KV 按档案的部署位宽落盘：8 位是 int8 加每层标定的 scale。
+        kv_dtype_bytes=profile.kv_bits // 8,
+        kv_scales=kv_scales_for_deployment(model, model_dir, profile.kv_bits),
         # 旧单次链路沿用带策略名的文件名，不能和共享目录里的其他策略相撞。
         file_stem=f"llama2_7b_{strategy.name}",
     )

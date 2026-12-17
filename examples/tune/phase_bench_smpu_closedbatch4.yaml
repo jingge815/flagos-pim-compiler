@@ -1,0 +1,90 @@
+# phase 域单颗 SMPU 真多 batch 组大小 4：32 个等长请求，
+# 1 颗 SMPU 承担全部 32 层；代价走算子编译器逐档产物加 750 MHz 拟合表
+# （线性层INT4、lm_head INT8、激活与KV INT8），不挂厂商相位黑盒（厂商档位按单槽编译）。
+version: 1
+run_name: ceva-phase-bench-smpu-closedbatch4
+model:
+  model_dir: null
+  ir: null
+  prefill_seq_len: 128
+  max_seq: null
+  weight_residency:
+    linear: 4
+    lm_head: 8
+    embedding: 8
+  trace:
+    path: ../../../genesim/traces/phase_bench_32r_in128_pad256_out64.json
+    num_requests: 32
+    synthetic: null
+  batch_size: 4
+profile:
+  path: ../../contracts/profiles/ceva_64core_4e.json
+optimization:
+  constant_fold: true
+  cse: true
+  dce: true
+  loop_tiling: true
+space:
+  strategy:
+    enabled: true
+    num_dpus:
+    - 1
+    num_stages:
+    - 1
+  op:
+    enabled: true
+    num_tasklets:
+    - 4
+  optimization:
+    enabled: false
+    field: cse
+    values:
+    - true
+  hardware:
+    enabled: false
+    fields: {}
+placement:
+  enabled: false
+  algorithm: simulated_annealing
+  evaluation_backend: pipeline
+  validation_backend: pipeline
+  objective_metric: total_time_s
+  objective_weights:
+    compute: 0.5
+    communication: 0.25
+    memory: 0.25
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  seed: 0
+  moves:
+    max_segment_ops: 8
+    max_layer_block_layers: 4
+    weights: {}
+  algorithm_params: {}
+search:
+  algorithm: enumerate
+  seed: 0
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  layer_weights:
+    strategy: 1
+    op: 0
+    hardware: 0
+  algorithm_params: {}
+cache:
+  mode: fast
+simulation:
+  use_cost_sidecar: false
+calibration:
+  validation_report: null
+sweep:
+  fields: {}
+  core_policy: fixed_dpus
+  knee_improvement_threshold: 0.05
+  pareto:
+    resource: total_physical_memory_bytes
+    direction: minimize
+output:
+  dir: ../../test-results/ceva-phase-bench/smpu-closedbatch-4

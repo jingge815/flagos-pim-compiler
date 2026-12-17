@@ -159,6 +159,31 @@ def _dual_stage_sidecar() -> dict:
     }
 
 
+def _view_entry(op_id=5, op_type="SPLIT") -> dict:
+    """视图类条目：无档位无引用，代价依据是 view 规则。"""
+    return {"op_id": op_id, "op_type": op_type, "gml_node_id": None,
+            "gml_label": "", "vendor_layers": [], "join": "view",
+            "stages": {},
+            "price": {"source": "view", "net_bytes": 0,
+                      "evidence": "厂商图按头输出张量，没有独立的拆分层"}}
+
+
+def _formula_entry(op_id=6, op_type="RMSNORM") -> dict:
+    """公式条目：按档位登记净字节、计算周期与参考厂商层。"""
+    return {"op_id": op_id, "op_type": op_type, "gml_node_id": None,
+            "gml_label": "", "vendor_layers": [], "join": "formula",
+            "stages": {},
+            "price": {"source": "formula",
+                      "basis": "以同形状厂商 RMSNorm 层为参考",
+                      "stages": {
+                          "decode": {"net_bytes": 20480,
+                                     "compute_cycles": 60.0,
+                                     "reference": ["decode/RMSNorm_params_20"]},
+                          "prefill": {"net_bytes": 20480,
+                                      "compute_cycles": 480.0,
+                                      "reference": ["prefill/RMSNorm_params_20"]}}}}
+
+
 class TestSidecarSchema:
     """contracts/vendor_phase.py 的 schema 校验与导入期自检。"""
 
@@ -444,6 +469,63 @@ class TestSidecarSchema:
         restored = vp.entry_from_dict(json.loads(json.dumps(vp.asdict(entry))))
         assert restored == entry
 
+    def test_schema_version_is_v3(self):
+        assert vp.SCHEMA_VERSION == "vendor-phase-v3"
+
+    def test_view_entry_accepted(self):
+        sidecar = _dual_stage_sidecar()
+        sidecar["operators"]["5"] = _view_entry()
+        vp.validate_sidecar_schema(sidecar)
+
+    def test_formula_entry_accepted(self):
+        sidecar = _dual_stage_sidecar()
+        sidecar["operators"]["6"] = _formula_entry()
+        vp.validate_sidecar_schema(sidecar)
+
+    def test_view_entry_with_tiers_rejected(self):
+        sidecar = _dual_stage_sidecar()
+        sidecar["operators"]["5"] = _view_entry()
+        sidecar["operators"]["5"]["stages"] = {
+            "decode": dict(sidecar["operators"]["3"]["stages"]["decode"])}
+        with pytest.raises(ValueError, match="档位"):
+            vp.validate_sidecar_schema(sidecar)
+
+    def test_view_entry_without_evidence_rejected(self):
+        sidecar = _dual_stage_sidecar()
+        sidecar["operators"]["5"] = _view_entry()
+        sidecar["operators"]["5"]["price"]["evidence"] = " "
+        with pytest.raises(ValueError, match="evidence"):
+            vp.validate_sidecar_schema(sidecar)
+
+    def test_formula_entry_missing_tier_rejected(self):
+        sidecar = _dual_stage_sidecar()
+        sidecar["operators"]["6"] = _formula_entry()
+        sidecar["operators"]["6"]["price"]["stages"].pop("prefill")
+        with pytest.raises(ValueError, match=r"prefill"):
+            vp.validate_sidecar_schema(sidecar)
+
+    def test_formula_reference_dangling_rejected(self):
+        sidecar = _dual_stage_sidecar()
+        sidecar["operators"]["6"] = _formula_entry()
+        sidecar["operators"]["6"]["price"]["stages"]["decode"][
+            "reference"] = ["decode/missing_layer"]
+        with pytest.raises(ValueError, match="reference"):
+            vp.validate_sidecar_schema(sidecar)
+
+    def test_formula_without_basis_rejected(self):
+        sidecar = _dual_stage_sidecar()
+        sidecar["operators"]["6"] = _formula_entry()
+        sidecar["operators"]["6"]["price"]["basis"] = ""
+        with pytest.raises(ValueError, match="basis"):
+            vp.validate_sidecar_schema(sidecar)
+
+    def test_price_on_vendor_entry_rejected(self):
+        # 厂商周期条目的代价来自 vendor_layers，不得再带 price。
+        sidecar = _dual_stage_sidecar()
+        sidecar["operators"]["3"]["price"] = {"source": "view"}
+        with pytest.raises(ValueError, match="price"):
+            vp.validate_sidecar_schema(sidecar)
+
 
 PROFILE_FIXTURE = _DATA_DIR / "profile_sample.json"
 MAIN_LOG_FIXTURE = _DATA_DIR / "main_log_sample.log"
@@ -471,16 +553,19 @@ def _stage_fixtures(tmp_path, *, log_text=None, profile_mutator=None):
         "  node [\n"
         '    label "dynamic_quantization_params_19"\n'
         '    input_buffer_dtype "float16"\n'
+        '    output_buffer_dtype "int8"\n'
         '    original_shape "[1, 1, 1024, 4096]"\n'
         "  ]\n"
         "  node [\n"
         '    label "dynamic_quantization_params_20"\n'
         '    input_buffer_dtype "float16"\n'
+        '    output_buffer_dtype "int8"\n'
         '    original_shape "[1, 1, 1024, 1024]"\n'
         "  ]\n"
         "  node [\n"
         '    label "dynamic_quantization_params_21"\n'
         '    input_buffer_dtype "float16"\n'
+        '    output_buffer_dtype "int8"\n'
         '    original_shape "[1, 1, 1024, 1024]"\n'
         "  ]\n"
         "]\n")
@@ -577,6 +662,14 @@ class TestCollector:
         assert "self_attn_Reshape_1_qidx17_params_23_mul_cos_params_191" \
             in result["vendor_phases"]
         assert len(result["vendor_phases"]) == 9
+
+    def test_stage_shape_dtype_uses_quantized_output(self, tmp_path):
+        # W4A8：DQ 输入是 float16，量化后的 output_buffer_dtype 才是
+        # 代价表的激活位宽；取输入会把 int8 误标成 float16。
+        from genesim_bridge import vendor_phase_costs as vpc
+        bundle, profile, main_log = _stage_fixtures(tmp_path)
+        result = vpc.collect_phase_costs(bundle, profile, main_log)
+        assert result["provenance"]["shape"]["dtype"] == "int8"
 
     def test_missing_io_bytes_raises_at_collection(self, tmp_path):
         # memory_bytes 派生自 input+output：任一缺失都无法给出非负整数的
@@ -865,6 +958,7 @@ class TestExportCli:
             "  node [\n"
             '    label "dynamic_quantization_params_99"\n'
             '    input_buffer_dtype "float16"\n'
+        '    output_buffer_dtype "int8"\n'
             '    original_shape "[1, 1, 1024, 2048]"\n'
             "  ]\n"))
         mini = TestExportCli._mini_profile(tmp_path)
@@ -888,6 +982,8 @@ class TestExportCli:
                 "--main-log", str(world["main_log"]),
                 "--ir", str(world["ir_path"]),
                 "--placement", str(world["placement_path"]),
+                "--expected-frequency-mhz", "1250",
+                "--allow-formula",
                 "--out", str(out)]
 
     def test_cli_writes_valid_sidecar(self, tmp_path):
@@ -899,9 +995,29 @@ class TestExportCli:
         vp.validate_sidecar_schema(sidecar)
         assert sidecar["schema_version"] == vp.SCHEMA_VERSION
         assert sidecar["coverage"]["vendor_layers"] == 35
-        assert sidecar["coverage"]["mapped_ops"] == 15
+        assert sidecar["coverage"]["mapped_ops"] == 16
         assert sidecar["coverage"]["aggregate_residual"][
             "relative_deviation"] == 0.0
+
+    def test_cli_formula_requires_allow_flag(self, tmp_path):
+        # 实测块外的末尾 RMSNORM：不带开关时没有公式条目、进 gaps 并非零
+        # 退出；带开关时写公式条目，视图类算子同时带 view 条目。
+        from scripts import export_phase_costs as cli
+        world = TestExportCli._cli_world(tmp_path)
+        out = tmp_path / "vendor_phase.json"
+        argv = self._argv(world, out)
+        assert "--allow-formula" in argv
+        assert cli.main([a for a in argv if a != "--allow-formula"]) == 1
+        sidecar = json.loads(out.read_text())
+        assert 38 in {gap["op_id"] for gap in sidecar["coverage"]["gaps"]}
+        assert "38" not in sidecar["operators"]
+        assert cli.main(argv) == 0
+        sidecar = json.loads(out.read_text())
+        vp.validate_sidecar_schema(sidecar)
+        assert sidecar["coverage"]["formula_ops"] == 1
+        assert sidecar["coverage"]["view_ops"] == 2
+        assert sidecar["operators"]["38"]["join"] == "formula"
+        assert sidecar["operators"]["0"]["join"] == "view"
 
     def test_cli_head_subslice_corruption_is_gap(self, tmp_path):
         # round09 问题1 公开入口反例：逐头算子特征维改小一倍（64→32，
@@ -1100,6 +1216,8 @@ class TestExportCli:
                 "--main-log", str(prefill_world["main_log"]),
                 "--ir", str(prefill_world["ir_path"]),
                 "--placement", str(prefill_world["placement_path"]),
+                "--expected-frequency-mhz", "1250",
+                "--allow-formula",
                 "--out", str(out)]
         assert cli.main(argv) == 0
         sidecar = json.loads(out.read_text())
@@ -1144,6 +1262,8 @@ class TestExportCli:
                 "--main-log", str(prefill_world["main_log"]),
                 "--ir", str(prefill_world["ir_path"]),
                 "--placement", str(prefill_world["placement_path"]),
+                "--expected-frequency-mhz", "1250",
+                "--allow-formula",
                 "--out", str(out)]
         assert cli.main(argv) == 0
         sidecar = json.loads(out.read_text())
@@ -1193,16 +1313,25 @@ class TestExportCli:
                 "--main-log", str(prefill_world["main_log"]),
                 "--ir", str(prefill_world["ir_path"]),
                 "--placement", str(prefill_world["placement_path"]),
+                "--expected-frequency-mhz", "1250",
+                "--allow-formula",
                 "--out", str(merged)]
         assert cli.main(argv) == 0
         only = json.loads(single.read_text())
         both = json.loads(merged.read_text())
         assert both["coverage"]["mapped_ops"] >= only["coverage"]["mapped_ops"]
         for op_id, entry in only["operators"].items():
-            if entry["join"] == "absorbed":
+            if entry["join"] in ("absorbed", "view", "formula"):
                 continue
             assert (both["operators"][op_id]["stages"]["prefill"]
                     == entry["stages"]["prefill"]), op_id
+        # 公式条目逐档合并：各档的参考层带档位前缀
+        terms = both["operators"]["38"]["price"]["stages"]
+        assert set(terms) == {"decode", "prefill"}
+        assert terms["decode"]["reference"] == [
+            "decode/RMSNorm_params_20"]
+        assert terms["prefill"]["reference"] == [
+            "prefill/RMSNorm_params_20"]
 
     def test_cli_rejects_mixed_frequency_stages(self, tmp_path):
         # 异频拒绝（评审 round03 问题 1）：混入 750 MHz 档必须显式报错，
@@ -1220,6 +1349,8 @@ class TestExportCli:
                 "--main-log", str(prefill_world["main_log"]),
                 "--ir", str(prefill_world["ir_path"]),
                 "--placement", str(prefill_world["placement_path"]),
+                "--expected-frequency-mhz", "1250",
+                "--allow-formula",
                 "--out", str(out)]
         assert cli.main(argv) == 1
         assert not out.exists()
@@ -1380,3 +1511,29 @@ class TestMultiBundlePairing:
                 [tmp_path / "nope"], [world["profile"]],
                 [world["main_log"]], world["ir_path"],
                 world["placement_path"])
+
+
+def test_expected_frequency_mismatch_rejected(tmp_path):
+    """M1 编译点 1250 MHz 与期望 750 MHz 不一致时，采集端直接拒绝。"""
+    from genesim_bridge import vendor_phase_costs as vpc
+
+    bundle, profile, main_log = _stage_fixtures(tmp_path)
+    with pytest.raises(RuntimeError, match="频率"):
+        vpc.collect_phase_costs(bundle, profile, main_log,
+                                expected_frequency_mhz=750.0)
+
+
+def test_expected_frequency_match_accepted(tmp_path):
+    """M1 编译点 750 MHz 与期望一致时，代价表按 1.3333 ns 生成。"""
+    from genesim_bridge import vendor_phase_costs as vpc
+
+    def to_750(profile):
+        profile["configuration"]["frequency"] = 750.0
+
+    bundle, profile, main_log = _stage_fixtures(
+        tmp_path, profile_mutator=to_750)
+    collected = vpc.collect_phase_costs(
+        bundle, profile, main_log, expected_frequency_mhz=750.0)
+    configuration = collected["provenance"]["configuration"]
+    assert configuration["frequency_mhz"] == 750.0
+    assert configuration["cycle_period_ns"] == pytest.approx(1.3333333333)

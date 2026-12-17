@@ -237,6 +237,33 @@ def test_cli_without_sweep_marks_unverified(tmp_path):
     assert "扫描覆盖" not in text
 
 
+def _section_titles(text):
+    return [line for line in text.splitlines() if line.startswith("## ")]
+
+
+def test_cli_without_bits_keeps_two_precision_sections(tmp_path):
+    """未给部署位宽：沿用 FP16 与 INT8 两节，各自按元素宽度回退。"""
+    out = tmp_path / "roofline.md"
+    assert main(_cli_argv(tmp_path, None, out)) == 0
+    assert _section_titles(out.read_text()) == [
+        "## 百 tokens/s 目标反推（FP16 口径）",
+        "## 百 tokens/s 目标反推（INT8 口径）"]
+
+
+def test_cli_with_deployment_bits_emits_one_section(tmp_path):
+    """给了部署位宽：两节的字节完全相同，只出一节并标明部署位宽。"""
+    out = tmp_path / "roofline.md"
+    argv = _cli_argv(tmp_path, None, out)
+    pos = argv.index("--model-config")
+    argv[pos + 2:pos + 2] = [
+        "--linear-bits", "4", "--lm-head-bits", "8",
+        "--activation-bits", "8", "--kv-bits", "8"]
+    assert main(argv) == 0
+    text = out.read_text()
+    assert _section_titles(text) == ["## 百 tokens/s 目标反推（部署位宽口径）"]
+    assert text.count("每步必需字节") == 1
+
+
 def _evidence_row(**over):
     # 证据齐全的互证行：summary 来源指标 + sim_key + 完整 manifest 负载
     # 身份（request_trace/model_ir/placement_sidecar 均为必要命名字段）。
@@ -305,3 +332,21 @@ def test_cli_bad_digest_or_nonfinite_metric_fails(tmp_path, bad, capsys):
     assert main(_cli_argv(tmp_path, str(sweep), out)) == 1
     assert "证据不完整" in capsys.readouterr().err
     assert not out.exists()
+
+
+def test_w4a8_kv8_byte_split():
+    """权重按线性 4 位/lm_head 8 位、KV 与激活按 8 位分别计量。"""
+    result = roofline_analysis(
+        config=_MODEL_CONFIG, target_tokens_per_s=100.0, concurrency=64,
+        seq_len=384, bytes_per_element=2,
+        per_core_bandwidth_gbs=57.4, per_core_spec_cap_gbs=384.0,
+        intra_core_bandwidth_gbs=800.0, num_cores=64,
+        linear_bits=4, lm_head_bits=8, activation_bits=8, kv_bits=8)
+    linear = 32 * (4 * 4096**2 + 3 * 4096 * 11008) + 2 * 4096
+    lm_head = 32000 * 4096
+    assert result["weights_bytes"] == pytest.approx(
+        (linear * 4 + lm_head * 8) / 8)
+    kv_per_token = 2 * 4096 * 1 * 32
+    assert result["kv_bytes_per_step"] == pytest.approx(
+        64 * 384 * kv_per_token)
+    assert result["allreduce_bytes_per_step"] == 64 * 32 * 2 * 4096 * 1 * 2

@@ -1,0 +1,130 @@
+version: 1
+run_name: ceva-phase-bench-prompt-in2048-out64
+model:
+  model_dir: null
+  ir: null
+  prefill_seq_len: 2048
+  max_seq: null
+  weight_residency:
+    linear: 4
+    lm_head: 8
+    embedding: 8
+  trace:
+    path: ../../../genesim/traces/phase_bench_1r_in2048_pad2048_out64.json
+    num_requests: 1
+    synthetic: null
+profile:
+  path: ../../contracts/profiles/ceva_64core_4e.json
+optimization:
+  constant_fold: true
+  cse: true
+  dce: true
+  loop_tiling: true
+space:
+  strategy:
+    enabled: true
+    num_dpus:
+    - 1
+    num_stages:
+    - 1
+  op:
+    enabled: true
+    num_tasklets:
+    - 4
+  optimization:
+    enabled: false
+    field: cse
+    values:
+    - true
+  hardware:
+    enabled: false
+    fields: {}
+placement:
+  enabled: false
+  algorithm: simulated_annealing
+  evaluation_backend: pipeline
+  validation_backend: pipeline
+  objective_metric: total_time_s
+  objective_weights:
+    compute: 0.5
+    communication: 0.25
+    memory: 0.25
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  seed: 0
+  moves:
+    max_segment_ops: 8
+    max_layer_block_layers: 4
+    weights: {}
+  algorithm_params: {}
+search:
+  algorithm: enumerate
+  seed: 0
+  max_evaluations: 1
+  max_time_s: 0
+  max_proposals: null
+  layer_weights:
+    strategy: 1
+    op: 0
+    hardware: 0
+  algorithm_params: {}
+cache:
+  mode: fast
+simulation:
+  use_cost_sidecar: false
+  vendor_phase_file: ../../../genesim/models/llama2_7b_vendor_phase_in2048_kv2112_pp1.json
+  vendor_device_factors:
+    decode:
+      factor: 0.7474663697939948
+      shape:
+        dtype: int8
+        kv_slots: 2112
+        query_tokens: 1
+      engines_per_dpu: 4
+      engine_spec: 8k
+      workload:
+        stage: decode
+        graph: decode
+        steps: 1
+        measurement: layer_windowed_timer_sum
+      device_cycles: 31569870.0
+      analyzer_cycles: 1319870.0
+      analyzer_replicas: 32
+      m1_sha256: 5630201e801ef5f4706ce096b54f9072a37e3c99d66ab4bf2a5787235ed01686
+      device_counters:
+        path: /data2/jgfeng_data2/ywci/ceva-runs/prompt2048_grouped_20261212/run/segmented_performance_counters.txt
+        sha256: c7acff0404e62a6fc06cbb59bf05f9c9539e77e213734d061ef24cea13d0e061
+        measurement: layer_windowed_not_whole_run
+    prefill:
+      factor: 2.2118629038509074
+      shape:
+        dtype: int8
+        kv_slots: 2048
+        query_tokens: 2048
+      engines_per_dpu: 4
+      engine_spec: 8k
+      workload:
+        stage: prefill
+        graph: prompt
+        steps: 1
+        measurement: layer_windowed_timer_sum
+      device_cycles: 1981509238.0
+      analyzer_cycles: 27995480.0
+      analyzer_replicas: 32
+      m1_sha256: 184379305cf8353e2c2c3ce920777c9a303cd37e7d473b448a8a59bc26a9d4c9
+      device_counters:
+        path: /data2/jgfeng_data2/ywci/ceva-runs/prompt2048_grouped_20261212/run/segmented_performance_counters.txt
+        sha256: c7acff0404e62a6fc06cbb59bf05f9c9539e77e213734d061ef24cea13d0e061
+        measurement: layer_windowed_not_whole_run
+calibration:
+  validation_report: null
+sweep:
+  fields: {}
+  core_policy: fixed_dpus
+  knee_improvement_threshold: 0.05
+  pareto:
+    resource: total_physical_memory_bytes
+    direction: minimize
+output:
+  dir: ../../test-results/ceva-phase-bench/prompt-in2048-out64

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# vendor phase 双档（decode+prefill，schema v2）冻结基准一键重放。
+# vendor phase 双档（decode+prefill，schema v3）冻结基准一键重放。
 # 用法：bash replay.sh [--simulate [输出目录]]
 #   默认：重跑采集+映射并与快照逐字节比对（分钟内）。
 #   --simulate：另以包内 conf 模板 + v4 轨迹重跑 genesim 仿真（分钟级），
 #     输出目录缺省为仓库根 test-results/replay/<包名>/（不进版本库），可用第二个参数指定。
 # 在仓库根目录执行，需先 source 主仓 pytorch 环境。
+# 包内 M1 是 1250 MHz 的编译（期望频率显式给出）；末尾 RMSNORM 在实测块外，按同型参考折算。
 set -euo pipefail
 GT="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(dirname "$(dirname "$(dirname "$GT")")")"
@@ -23,6 +24,7 @@ python scripts/export_phase_costs.py \
   --ir "$GT/inputs/llama2_7b_pimir.ir" \
   --placement "$GT/inputs/llama2_7b_tp16_pp4_placement.json" \
   --out "$GT/snapshot/llama2_7b_vendor_phase.json" \
+  --expected-frequency-mhz 1250 --allow-formula \
   --self-check
 ( cd "$GT" && sha256sum -c SHA256SUMS --ignore-missing )
 echo "重放完成：双档 sidecar 与快照逐字节一致，checksum 全部通过"

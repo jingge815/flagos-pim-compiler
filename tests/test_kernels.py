@@ -272,7 +272,8 @@ def test_sdpa_uses_the_mask_operand_not_a_recomputed_one() -> None:
                     [q.shape, k.shape, v.shape, mask.shape],
                     [q, k, v, mask], q.shape, dtype="float32",
                     extra_payload={"sdpa": {
-                        "np_dtype": "float32", "layer": 0, "max_seq": 4,
+                        "np_dtype": "float32", "kv_dtype": "float32",
+                        "layer": 0, "max_seq": 4,
                         "head_dim": 8, "num_slots": 1,
                         "heads": [{"head": 0, "dpu": 0,
                         "k_off": 1 << 18, "v_off": 1 << 19, "row": 8 * 4,
@@ -282,6 +283,109 @@ def test_sdpa_uses_the_mask_operand_not_a_recomputed_one() -> None:
     blocked_out = run(blocked)
     assert not np.allclose(causal_out, blocked_out), (
         "全遮挡掩码与因果掩码给出了同一个结果：图上的掩码没被用到")
+
+
+def test_kv_quantize_round_trip_is_within_half_a_scale() -> None:
+    """int8 KV 的往返：取整、截到 [-128, 127]，未截断的元素误差不超过 scale 的一半。"""
+    from runtime.kernels import kv_dequantize, kv_quantize
+
+    scale = 0.047
+    row = np.array([0.01, -0.03, 1.0, -30.0, 5.969, 30.0], dtype=np.float16)
+    quantized = kv_quantize(row, scale)
+    assert quantized.dtype == np.int8
+    assert quantized.tolist() == [0, -1, 21, -128, 127, 127]
+    restored = kv_dequantize(quantized, scale, np.float16)
+    assert restored.dtype == np.float16
+    kept = np.array([True, True, True, False, True, False])
+    assert np.abs(restored.astype(np.float32)[kept]
+                  - row.astype(np.float32)[kept]).max() <= scale / 2
+
+
+def test_sdpa_kv_info_takes_the_scale_from_the_layer_holder() -> None:
+    """流水并行时每台 DPU 只持有部分层：scale 取自持有本层的那台。"""
+    from types import SimpleNamespace
+
+    from memory.kv_layout import KVRegionSpec, build_kv_layout
+    from runtime.kernels import sdpa_kv_info
+
+    def spec(dpu_id, layer, scales):
+        return build_kv_layout(KVRegionSpec(
+            dpu_id=dpu_id, layers=[layer], kv_heads=[0], q_heads_by_kv={0: [0]},
+            max_seq=8, head_dim=4, dtype_bytes=1, kv_base=0, kv_scales=scales),
+            align=64)
+
+    specs = {0: spec(0, 0, {0: (0.1, 0.2)}), 1: spec(1, 1, {1: (0.3, 0.4)})}
+    for name, layer in (("sdpa0", 0), ("sdpa1", 1)):
+        info = sdpa_kv_info(SimpleNamespace(name=name), specs, {name: layer},
+                            np.dtype(np.float16))
+        assert (info["layer"], info["kv_dtype"]) == (layer, "int8")
+        assert (info["k_scale"], info["v_scale"]) == specs[layer].kv_scales[layer]
+        assert [entry["dpu"] for entry in info["heads"]] == [layer]
+
+
+def test_sdpa_with_int8_kv_quantizes_cache_rows() -> None:
+    """KV 元素类型为 int8：缓存行按 scale 量化后落盘，读回乘 scale 参与计算。"""
+    from runtime.kernels import kv_dequantize, kv_quantize
+
+    sdpa_name = str(torch.ops.aten.scaled_dot_product_attention.default)
+    heads, hd, max_seq = 2, 8, 4
+    rng = np.random.default_rng(0)
+    k_scale, v_scale = 0.047, 0.0098
+    k_off, v_off = 1 << 18, 1 << 19
+    block = max_seq * hd
+    steps = [(rng.standard_normal((1, heads, 1, hd)).astype(np.float32),
+              (rng.standard_normal((1, heads, 1, hd)) * 0.05).astype(np.float32),
+              (rng.standard_normal((1, heads, 1, hd)) * 0.01).astype(np.float32))
+             for _ in range(2)]
+    backend = NumpyBackend(NumpyBackendConfig(num_dpus=1, mram_bytes_per_dpu=1 << 20))
+    register_all(backend)
+    payload = {"kernel": sdpa_name, "node": "n", "arg_kinds": ["tensor"] * 3,
+               "arg_shapes": [x.shape for x in steps[0]],
+               "dtype": "float32", "out_shape": steps[0][0].shape,
+               "sdpa": {"np_dtype": "float32", "kv_dtype": "int8",
+                        "k_scale": k_scale, "v_scale": v_scale,
+                        "layer": 0, "max_seq": max_seq, "head_dim": hd,
+                        "num_slots": 1,
+                        "heads": [{"head": h, "dpu": 0,
+                                   "k_off": k_off + h * block,
+                                   "v_off": v_off + h * block, "row": hd,
+                                   "slot_stride": 0} for h in range(heads)]}}
+    outs = []
+    for pos, (q, k, v) in enumerate(steps):
+        # 同一块 MRAM 上连跑两步：命令号递增，输入写在低地址，输出互不覆盖。
+        reads, off = [], 0
+        for data in (q, k, v):
+            reads.append(Access(("dpu", 0), off, data.nbytes))
+            backend.write_local(0, off, data)
+            off += 512
+        write_off = (1 << 16) + pos * 512
+        backend.bind_inputs({}, pos=pos)
+        event = backend.submit(Command(
+            id=pos, op="launch", dpu_id=0, payload=payload, reads=reads,
+            writes=[Access(("dpu", 0), write_off, q.nbytes)], waits=[],
+            num_tasklets=4))
+        backend.wait(event)
+        outs.append(backend.read_local(0, write_off, q.shape, np.float32))
+    for h in range(heads):
+        # 1. 缓存里落的是 int8：每行 hd 字节，内容等于新行按 scale 量化。
+        raw_k = backend.read_local(0, k_off + h * block, (max_seq, hd), np.int8)
+        assert raw_k.nbytes == max_seq * hd
+        for pos, (_, k, v) in enumerate(steps):
+            assert np.array_equal(raw_k[pos], kv_quantize(k[0, h, 0], k_scale))
+            assert np.array_equal(
+                backend.read_local(0, v_off + h * block + pos * hd, (hd,), np.int8),
+                kv_quantize(v[0, h, 0], v_scale))
+        # 2. 输出等于用反量化后的 K、V 算出的注意力。
+        k_deq = kv_dequantize(raw_k, k_scale, np.float64)
+        v_deq = kv_dequantize(
+            backend.read_local(0, v_off + h * block, (max_seq, hd), np.int8),
+            v_scale, np.float64)
+        for pos, (q, _, _) in enumerate(steps):
+            scores = k_deq[:pos + 1] @ q[0, h, 0].astype(np.float64) / np.sqrt(hd)
+            weights = np.exp(scores - scores.max())
+            weights /= weights.sum()
+            expect = weights @ v_deq[:pos + 1]
+            np.testing.assert_allclose(outs[pos][0, h, 0], expect, rtol=2e-2, atol=1e-5)
 
 
 def test_view_ops_reach_the_compiler(monkeypatch) -> None:

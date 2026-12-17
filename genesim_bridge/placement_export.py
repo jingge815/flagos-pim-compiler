@@ -998,6 +998,7 @@ def validate_tensor_pu_capacity(profile, compiled,
     按初始放置顺序轮转分组后，同 PU 的张量按身份去重模型常驻，逐请求
     峰值按请求下标相加后取最大的 concurrency 个。两块各自合法但合计
     超限必须在图编译后立即拒绝，不能等 GeneSim 完成执行图构造才发现。
+    台账记的是 KV 的实物字节（int8 按每元素 1 字节），这里不再折算。
     返回本图最大的单 PU 常驻字节数。
     """
     from memory.mem_planner import tensor_pu_usage
@@ -1036,6 +1037,7 @@ def export_placement_for_strategy(
     measure_kernel_tiles: bool = True,
     dtype: str = "float16",
     kv_dtype_bytes: int = 2,
+    kv_scales: list[tuple[float, float]] | None = None,
     file_stem: str | None = None,
     request_kv_tokens: tuple[int, ...] | None = None,
     max_concurrent_requests: int | None = None,
@@ -1076,7 +1078,7 @@ def export_placement_for_strategy(
     compiled = compile_llama2(
         model, strategy, prefill_seq_len=prefill_seq_len, max_seq=max_seq,
         hw=hw, hardware=hardware, kv_dtype_bytes=kv_dtype_bytes,
-        force_compile=force_compile,
+        kv_scales=kv_scales, force_compile=force_compile,
         request_kv_tokens=request_kv_tokens,
         batch_size=max(batch_sizes),
         per_slot_prefill=per_slot_prefill,

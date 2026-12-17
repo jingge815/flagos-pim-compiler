@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
@@ -106,6 +107,24 @@ def calibrate_llama(model, samples) -> LlamaCalibration:
     kv = [(percentile_scale(np.concatenate(k)), percentile_scale(np.concatenate(v)))
           for k, v in zip(keys, values)]
     return LlamaCalibration(kv=kv, head_inputs=head_inputs)
+
+
+def kv_scales_for_deployment(model, model_dir: Path, kv_bits: int) -> list[tuple[float, float]] | None:
+    """按 KV 部署位宽给出编译要的每层 (K, V) scale：8 位用固定语料标定，16 位不量化。
+
+    scale 截到 fp16：厂商的 scale 是一个 fp16 标量，量化与反量化用的是截断后的值。
+    """
+    if kv_bits == 16:
+        return None
+    if kv_bits != 8:
+        raise ValueError(f"KV 部署位宽只支持 8 或 16，收到 {kv_bits!r}")
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
+    samples = [tokenizer(text, return_tensors="pt").input_ids
+               for text in CALIBRATION_PROMPTS]
+    return [(float(np.float16(key)), float(np.float16(value)))
+            for key, value in calibrate_llama(model, samples).kv]
 
 
 def graph_static_scales(gm, names, samples) -> dict[str, float]:

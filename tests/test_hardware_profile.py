@@ -91,6 +91,17 @@ def test_compile_digest_ignores_clock_but_full_digest_tracks_it():
     assert faster.to_pim_hardware_config(8, 4) == profile.to_pim_hardware_config(8, 4)
 
 
+def test_kv_bits_change_updates_compile_digest():
+    """KV 部署位宽决定 KV 布局与执行计划，换了必须重编。"""
+    profile = load_profile(PROFILE_DIR / "ceva_64core_4e.json")
+    assert profile.kv_bits == 8
+    wide = build_profile(
+        profile.to_json(),
+        overrides={"ceva": {**profile.ceva.to_json(), "kv_bits": 16}},
+    )
+    assert wide.compile_profile_sha256() != profile.compile_profile_sha256()
+
+
 def test_capacity_change_updates_compile_digest():
     profile = load_profile(PROFILE_DIR / "ceva_64core_4e.json")
     smaller = build_profile(
@@ -111,9 +122,9 @@ def test_ceva_constraints_reject_wrong_shape(tmp_path):
 
 
 def test_ceva_machine_shape_whitelist(tmp_path):
-    """DIMM 即设备：8×8 与 4×16 是合法形状，2×32 等非物理形状被拒。"""
+    """DIMM 即设备：8×8、4×16 与 4×8 是合法形状，2×32 等非物理形状被拒。"""
     profile = load_profile(PROFILE_DIR / "ceva_64core_4e.json")
-    for devices, clusters in ((8, 8), (4, 16), (1, 64), (1, 128)):
+    for devices, clusters in ((8, 8), (4, 16), (1, 64), (1, 128), (4, 8)):
         raw = profile.to_json()
         raw["num_pim_devices"] = devices
         raw["clusters_per_device"] = clusters
@@ -124,7 +135,7 @@ def test_ceva_machine_shape_whitelist(tmp_path):
     raw["clusters_per_device"] = 32
     path = tmp_path / "bad_shape.json"
     path.write_text(json.dumps(raw))
-    with pytest.raises(ValueError, match="1x1/1x64/1x128/8x8/4x16"):
+    with pytest.raises(ValueError, match="1x1/1x64/1x128/8x8/4x16/4x8"):
         load_profile(path)
 
 
@@ -165,6 +176,96 @@ def test_ceva_profile_and_genesim_conf_stay_synchronized(tier):
     assert conf_links == profile_links
     assert all(not link.is_full_duplex for link in conf_links)
     assert conf["cpu_model"] == dict(profile.cpu_model)
+
+
+# 编译点相关的四个来源键：主频统一后证据里只能写 750 MHz 与 121.5 GB/s。
+_COMPILE_POINT_KEYS = ("pim.clock_period_ns", "vendor_phase_scaling",
+                       "vendor_phase.frequency_mhz",
+                       "vendor_phase.weight_bit_count")
+
+
+@pytest.mark.parametrize("name", [
+    "ceva_64core_4e", "ceva_128core_4e", "ceva_32core_4e", "ceva_64core_1e"])
+def test_ceva_evidence_follows_the_750mhz_compile_point(name):
+    """主频统一到 750 MHz 后，证据不再把 1250 MHz、202.5 GB/s 写成编译点。"""
+    sources = json.loads(
+        (PROFILE_DIR / f"{name}.json").read_text())["parameter_sources"]
+    for key in _COMPILE_POINT_KEYS:
+        entry = sources.get(key)
+        if entry is None:
+            # 1e 分析路径没有 vendor_phase 逐项来源。
+            assert name.endswith("1e") and key.startswith("vendor_phase.")
+            continue
+        text = entry["evidence"] + entry.get("status", "")
+        stale = [word for word in ("1250", "202.5", "两口径") if word in text]
+        assert not stale, (key, stale)
+    assert "121.5" in sources["vendor_phase_scaling"]["evidence"]
+    assert "750 MHz" in sources["pim.clock_period_ns"]["evidence"]
+
+
+@pytest.mark.parametrize("tier", ["4e", "1e"])
+def test_genesim_conf_mirrors_the_compile_point_evidence(tier):
+    """genesim 基配置 ceva.parameter_sources 的编译点四项与画像逐字一致。"""
+    import yaml
+
+    from genesim_bridge.paths import genesim_root
+
+    sources = json.loads(
+        (PROFILE_DIR / f"ceva_64core_{tier}.json").read_text())["parameter_sources"]
+    conf = yaml.safe_load(
+        (genesim_root() / "conf" / f"ceva_64core_{tier}.yaml").read_text()
+    )["ceva"]["parameter_sources"]
+    fields = ("origin", "evidence", "unit", "scope", "status")
+    for key in _COMPILE_POINT_KEYS:
+        # vendor_phase_scaling 的证据只在画像里，基配置用注释指回画像。
+        if key in sources and key in conf:
+            assert {f: conf[key].get(f) for f in fields} == \
+                {f: sources[key].get(f) for f in fields}, key
+
+
+# 设备对齐系数的两个来源键：证据必须指向 750 MHz 设备运行的计数文件，形状是 int8。
+_DEVICE_FACTOR_KEYS = ("vendor_phase.device_factor_decode",
+                       "vendor_phase.device_factor_prefill")
+_DEVICE_RUN = "runs/t7_750_dev_kv1024/run/performance_counters.txt"
+
+
+def _device_factor_problems(sources: dict) -> list:
+    """设备系数证据里的陈旧写法：还写 float16，或不指向 750 MHz 的那次设备运行。"""
+    problems = []
+    for key in _DEVICE_FACTOR_KEYS:
+        text = sources[key]["evidence"] + sources[key].get("status", "")
+        if "float16" in text:
+            problems.append(f"{key} 还写 float16")
+        if _DEVICE_RUN not in text:
+            problems.append(f"{key} 没有指向 {_DEVICE_RUN}")
+    return problems
+
+
+def test_device_factor_evidence_points_at_the_750mhz_device_run():
+    """系数按 750 MHz 设备计数重推后，三份 4e 画像的证据不再引用旧运行的计数。"""
+    for name in ("ceva_64core_4e", "ceva_128core_4e", "ceva_32core_4e"):
+        sources = json.loads(
+            (PROFILE_DIR / f"{name}.json").read_text())["parameter_sources"]
+        assert not _device_factor_problems(sources), name
+
+
+@pytest.mark.parametrize("tier", ["4e"])
+def test_genesim_conf_mirrors_the_device_factor_evidence(tier):
+    """genesim 基配置里设备系数两项的证据与画像逐字一致（1e 档案没有这两项）。"""
+    import yaml
+
+    from genesim_bridge.paths import genesim_root
+
+    sources = json.loads(
+        (PROFILE_DIR / f"ceva_64core_{tier}.json").read_text())["parameter_sources"]
+    conf = yaml.safe_load(
+        (genesim_root() / "conf" / f"ceva_64core_{tier}.yaml").read_text()
+    )["ceva"]["parameter_sources"]
+    fields = ("origin", "evidence", "unit", "scope", "status")
+    for key in _DEVICE_FACTOR_KEYS:
+        assert {f: conf[key].get(f) for f in fields} == \
+            {f: sources[key].get(f) for f in fields}, key
+    assert not _device_factor_problems(conf)
 
 
 @pytest.mark.parametrize("tier", ["4e", "1e"])
@@ -505,3 +606,43 @@ def test_vendor_phase_scaling_rejects_bad_values():
         profile.with_fields(vendor_phase_scaling={"frequency_mhz": 0})
     with pytest.raises(ValueError, match="非空映射"):
         profile.with_fields(vendor_phase_scaling={})
+
+
+def test_ceva_peak_derived_from_tdf():
+    """TDF 的 32K INT8 / 8K FP16 是每 SMPU 总量，750 MHz 下派生四个峰值。"""
+    for tier, engines, int8_per_engine, fp16_per_engine in (
+            ("4e", 4, 8192, 2048), ("1e", 1, 32768, 8192)):
+        profile = load_profile(PROFILE_DIR / f"ceva_64core_{tier}.json")
+        assert profile.ceva.engines_per_core == engines
+        assert profile.ceva.int8_macs_per_engine == int8_per_engine
+        assert profile.ceva.fp16_macs_per_engine == fp16_per_engine
+        assert profile.ceva.int8_macs_per_smpu == 32_768
+        assert profile.ceva.fp16_macs_per_smpu == 8_192
+        assert profile.fp16_peak_tflops == pytest.approx(12.288)
+        assert profile.int8_peak_tops == pytest.approx(49.152)
+        assert profile.int4_peak_tops == pytest.approx(196.608)
+        assert profile.fp8_peak_tflops == pytest.approx(49.152)
+
+
+def test_old_profile_without_new_fields_uses_defaults():
+    """旧档案不带新字段时按 4e 的 TDF 默认值与 16 位激活/KV 加载。"""
+    profile = load_profile(PROFILE_DIR / "ceva_64core_4e.json")
+    raw = profile.to_json()
+    for key in ("int8_macs_per_engine", "fp16_macs_per_engine",
+                "on_die_bandwidth_gbs", "activation_bits", "kv_bits"):
+        raw["ceva"].pop(key)
+    loaded = build_profile(raw)
+    assert loaded.ceva.int8_macs_per_engine == 8192
+    assert loaded.ceva.fp16_macs_per_engine == 2048
+    assert loaded.ceva.on_die_bandwidth_gbs == pytest.approx(800.0)
+    assert loaded.ceva.activation_bits == 16
+    assert loaded.ceva.kv_bits == 16
+    assert loaded.fp16_peak_tflops == pytest.approx(12.288)
+
+
+def test_invalid_activation_bits_rejected():
+    profile = load_profile(PROFILE_DIR / "ceva_64core_4e.json")
+    raw = profile.to_json()
+    raw["ceva"]["activation_bits"] = 12
+    with pytest.raises(ValueError, match="activation_bits"):
+        build_profile(raw)

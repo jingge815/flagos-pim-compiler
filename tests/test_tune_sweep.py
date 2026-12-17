@@ -13,6 +13,7 @@ from tune.candidate import OpKnobs, StrategyChoice, TuneState, model_dims
 from tune.config import load_config
 from tune.report import RoundRecord
 from tune.sweep import run_sweep, write_sweep
+from scripts.tune_sweep import _reuse_best_ir
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROFILE = REPO_ROOT / "contracts" / "profiles" / "ceva_64core_4e.json"
@@ -73,6 +74,18 @@ def _config(tmp_path, *, fields, core_policy="fixed_dpus", profile=PROFILE):
     path = tmp_path / "sweep.yaml"
     path.write_text(yaml.safe_dump(raw, sort_keys=False))
     return load_config(path)
+
+
+def test_sweep_reuses_the_best_ir_snapshot(tmp_path):
+    cfg = _config(tmp_path, fields={})
+    cfg = replace(cfg, model=replace(cfg.model, ir=None))
+    source = tmp_path / "best.ir"
+    source.write_text('{"operators": []}')
+    updated = _reuse_best_ir(cfg, {"inputs": {"ir": str(source)}})
+    assert updated.model.ir == source.resolve()
+    assert _reuse_best_ir(updated, {"inputs": {"ir": str(tmp_path / "other")}}) is updated
+    with pytest.raises(ValueError, match="IR快照不存在"):
+        _reuse_best_ir(cfg, {"inputs": {"ir": str(tmp_path / "missing.ir")}})
 
 
 def _best(cfg):

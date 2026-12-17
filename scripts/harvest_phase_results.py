@@ -18,15 +18,19 @@ from scripts.aggregate_ceva_bench import _find_summary, _selected_attempt
 ROOT = Path("test-results/ceva-phase-bench")
 
 # 策略泳道目录（PP 深度对比 + 单请求参照）：目录名 -> 表内展示名。
-# pp2 与 pp1 各档按部署常驻位宽（线性层 4 位、lm_head 与词嵌入 8 位）过容量门禁。
+# pp2 与 pp1 各档按部署常驻位宽（线性层 4 位、lm_head 与词嵌入 8 位）过容量门禁，
+# KV 按 INT8 核算后 B=32 档放得下；32c 三档固定 32 颗 SMPU，只变流水级数。
 STRATEGY_DIRS = [
     ("single", "single（单请求）"),
     ("strategy-pp16", "pp16"),
     ("strategy-pp8", "pp8"),
     ("strategy-pp4", "pp4"),
     ("strategy-pp2", "pp2"),
+    ("strategy-32c-tp16_pp2", "32c tp16_pp2（32 颗固定，流水 2 级）"),
+    ("strategy-32c-tp8_pp4", "32c tp8_pp4（32 颗固定，流水 4 级）"),
+    ("strategy-32c-tp4_pp8", "32c tp4_pp8（32 颗固定，流水 8 级）"),
     ("strategy-pp1-b16", "pp1（B=16）"),
-    ("strategy-pp1-b32", "pp1（B=32，容量拒绝）"),
+    ("strategy-pp1-b32", "pp1（B=32）"),
     ("strategy-pp1-b1", "pp1（B=1）"),
     ("single-smpu-out128", "pp1（B=1，O=128）"),
     ("strategy-tp2-contrast", "tp2c（对照）"),
