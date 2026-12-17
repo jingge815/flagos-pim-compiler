@@ -1155,6 +1155,10 @@ def concat_kernel(hal, dpu_id: int, cmd) -> None:
     """
     args = _read_tensor_args(hal, dpu_id, cmd)
     tensors, axis = list(args[:-1]), int(args[-1])
+    if len(tensors) == 1:
+        # 对齐拼接时这台只持有一段：拼接是恒等拷贝，编译契约要求至少两段。
+        _write_result(hal, dpu_id, cmd, tensors[0])
+        return
     # `-1` 是末轴：图上的 cat 常写 dim=-1，契约要的是非负轴。
     if axis < 0:
         axis += tensors[0].ndim
@@ -1264,6 +1268,8 @@ def sdpa_kv_info(node, kv_specs, layer_of_node, np_dtype) -> dict | None:
                 "row": int(row),
                 # 槽位主序下槽 s 的偏移 = 槽 0 基址 + s × 槽步长。
                 "slot_stride": int(spec.kv_allocated_bytes // spec.num_slots),
+                # 这个 KV 头服务的查询头编号，内核按它逐个查询头计算。
+                "q_heads": [int(h) for h in spec.q_heads_by_kv[head]],
             })
     if holder is None:
         return None
@@ -1359,6 +1365,8 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
     closed batch 下 q/k/v 形状为 `[B, heads, tq, head_dim]`，每槽读写
     自己的 KV 段（槽位主序，偏移 = 槽 0 基址 + 槽号 × 槽步长）。
     B=1（batch 维为 1、pos 为标量或单元素）时数值路径与单请求版一致。
+    分组查询下 k、v 已按查询头展开成 heads 行，每个 KV 头服务哪些查询头
+    由 payload 的 `q_heads` 给出。
     """
     info = cmd.payload.get("sdpa")
     if info is None:
@@ -1393,51 +1401,56 @@ def sdpa_kernel(hal, dpu_id: int, cmd) -> None:
     # 掩码优先用图上传入的第 4 个实参。按位置重算只是没有这个实参时的兜底：
     # 图上换成滑动窗口或自定义 bias 时，重算会静默给出错误结果。
     graph_mask = args[3] if len(args) > 3 else None
+    # 越界的查询头编号不参与计算，口径同原来按 KV 头下标的判断。
+    kv_groups = [(entry, [h for h in entry["q_heads"] if h < num_heads])
+                 for entry in info["heads"]]
 
     out = np.zeros((batch, num_heads, tq, head_dim), dtype=np.float32)
     for b in range(batch):
         # 1. 写当前行：本槽新 K/V 写进自己的槽位段。
-        for entry in info["heads"]:
-            head, owner = entry["head"], entry["dpu"]
-            if head >= num_heads:
+        for entry, q_heads in kv_groups:
+            if not q_heads:
                 continue
+            owner = entry["dpu"]
             k_off = entry["k_off"] + b * entry["slot_stride"]
             v_off = entry["v_off"] + b * entry["slot_stride"]
             for t in range(tq):
                 row = pos_of[b] + t
+                # 同组查询头的 K/V 行相同，取组内第一行写缓存。
                 _kv_row_write(hal, owner, k_off, row,
-                              store(k[b, head, t], info.get("k_scale")), max_seq,
+                              store(k[b, q_heads[0], t], info.get("k_scale")), max_seq,
                               ctx=_ctx_of(cmd))
                 _kv_row_write(hal, owner, v_off, row,
-                              store(v[b, head, t], info.get("v_scale")), max_seq,
+                              store(v[b, q_heads[0], t], info.get("v_scale")), max_seq,
                               ctx=_ctx_of(cmd))
 
         # 2. 读整段历史并算注意力：三段各自走设备算子（`pim.matmul` 两次、
         #    `pim.mask` 一次、`pim.softmax` 一次），数值口径与单测对拍一致。
         valid_len = pos_of[b] + tq
-        for entry in info["heads"]:
-            head, owner = entry["head"], entry["dpu"]
-            if head >= num_heads:
+        for entry, q_heads in kv_groups:
+            if not q_heads:
                 continue
+            owner = entry["dpu"]
             k_off = entry["k_off"] + b * entry["slot_stride"]
             v_off = entry["v_off"] + b * entry["slot_stride"]
             k_hist = history(owner, k_off, info.get("k_scale"))
             v_hist = history(owner, v_off, info.get("v_scale"))
             for t in range(tq):
-                scores = matmul(k_hist, q[b, head, t][:, None]).reshape(-1)
-                scores = scores.astype(np.float32) * scale
-                # 图上的掩码只有在长度与分数一致时才用得上：分数含 KV 历史
-                # （长 max_seq），而图上的掩码只覆盖当前 query，短一截时补零
-                # 会把历史位置当成可见，结果就错了。长度对不上就退回按位置重算。
-                if graph_mask is not None and graph_mask.shape[-1] == scores.shape[0]:
-                    row = graph_mask.reshape(-1, graph_mask.shape[-1])
-                    mask_row = row[min(t, row.shape[0] - 1)].astype(scores.dtype)
-                else:
-                    mask = (prefill_mask(t + 1, max_seq) if tq > 1
-                            else decode_mask(valid_len - 1, max_seq))
-                    mask_row = mask[t] if tq > 1 else mask
-                weights = softmax(add_mask(scores, mask_row).astype(np.float32))
-                out[b, head, t] = matmul(weights[None, :], v_hist).reshape(-1)
+                for q_head in q_heads:
+                    scores = matmul(k_hist, q[b, q_head, t][:, None]).reshape(-1)
+                    scores = scores.astype(np.float32) * scale
+                    # 图上的掩码只有在长度与分数一致时才用得上：分数含 KV 历史
+                    # （长 max_seq），而图上的掩码只覆盖当前 query，短一截时补零
+                    # 会把历史位置当成可见，结果就错了。长度对不上就退回按位置重算。
+                    if graph_mask is not None and graph_mask.shape[-1] == scores.shape[0]:
+                        row = graph_mask.reshape(-1, graph_mask.shape[-1])
+                        mask_row = row[min(t, row.shape[0] - 1)].astype(scores.dtype)
+                    else:
+                        mask = (prefill_mask(t + 1, max_seq) if tq > 1
+                                else decode_mask(valid_len - 1, max_seq))
+                        mask_row = mask[t] if tq > 1 else mask
+                    weights = softmax(add_mask(scores, mask_row).astype(np.float32))
+                    out[b, q_head, t] = matmul(weights[None, :], v_hist).reshape(-1)
     _write_result(hal, dpu_id, cmd, out.astype(np_dtype))
 
 

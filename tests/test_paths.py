@@ -47,6 +47,29 @@ def test_environment_variable_overrides_paths_json(monkeypatch, tmp_path) -> Non
     assert paths.flagtree_prefix() == Path("/override/flagTree")
 
 
+def test_model_dir_of_resolves_by_name(monkeypatch, tmp_path) -> None:
+    _use_config(
+        monkeypatch,
+        tmp_path,
+        {
+            "llama2_7b_model_dir": "/customer/models/Llama-2-7b-hf",
+            "qwen3_32b_model_dir": "/customer/models/Qwen3-32B",
+        },
+    )
+
+    assert paths.model_dir_of("llama2-7b") == paths.llama2_7b_model_dir()
+    assert paths.model_dir_of("qwen3-32b") == paths.qwen3_32b_model_dir()
+    assert paths.model_dir_of("qwen3-32b") == Path("/customer/models/Qwen3-32B")
+    monkeypatch.setenv("QWEN3_32B_MODEL_DIR", "/override/Qwen3-32B")
+    assert paths.model_dir_of("qwen3-32b") == Path("/override/Qwen3-32B")
+
+    with pytest.raises(ValueError) as exc_info:
+        paths.model_dir_of("qwen3-30b")
+    assert "qwen3-30b" in str(exc_info.value)
+    for name in paths.MODEL_NAMES:
+        assert name in str(exc_info.value)
+
+
 def test_missing_path_reports_configuration_instructions(monkeypatch, tmp_path) -> None:
     config_path = _use_config(monkeypatch, tmp_path, {})
 

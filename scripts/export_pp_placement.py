@@ -9,12 +9,21 @@
 用法（先 source paths.json 里的 pytorch_env_script）：
 
     python scripts/export_pp_placement.py --num-stages 8
+    python scripts/export_pp_placement.py --num-stages 8 --model qwen3-32b --measure-kernel-tiles
+
+`--model` 选模型，缺省 llama2-7b；Qwen3-32B 在 64 台 DPU 上的流水段数合法取值是 8、16、32、64。
+
+CEVA 画像下放置结果必须带逻辑 DPU 到物理核的映射（`dpu_to_cluster`），精化与仿真才肯消费。
+带 `--partition-plan` 时用方案里的映射；不带方案时导出器按“第 k 台 DPU 落在第 k 个核”补出，
+与 GeneSim 的整核方案同一规则。CEVA 整核一对一要求策略用满画像的全部核：带不带方案都
+在装载权重之前核对，不满足就退出。
 
 硬件参数（DPU 数、MRAM 预算、系统预留）缺省从 CEVA 画像推导，不再各自
 内置默认值——曾因脚本写死 NUM_DPUS=8 而画像是 64 核，导出的放置只钉住
 8 个核，仿真静默少用核。显式传参仍可覆盖。
 
-产物默认写到 GeneSim 的 models/ 目录，文件名带策略名，便于并存多种策略：
+产物默认写到 GeneSim 的 models/ 目录，文件名带策略名，便于并存多种策略；
+下面文件名里的 llama2_7b 是缺省模型名，换成 `--model` 所选的模型名（连字符换成下划线）：
 
     models/llama2_7b_<策略名>_placed.ir
     models/llama2_7b_<策略名>_placement.json   ← 填进 GeneSim 配置的就是这个
@@ -38,13 +47,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from contracts.hardware_profile import HardwareProfile, load_profile
 from contracts.op_contract import PIMHardwareConfig
 from contracts.partition_plan import PartitionPlan
-from genesim_bridge.paths import genesim_models_dir, llama2_7b_model_dir
+from genesim_bridge.paths import MODEL_NAMES, genesim_models_dir, model_dir_of
 from genesim_bridge.placement_export import (
+    ceva_dpu_to_cluster,
     count_sidecar_classes,
     export_placement_for_strategy,
 )
 from graph.strategy import (
+    ShardStrategy,
     format_strategy,
+    llama_strategies,
     llama_strategy,
     strategy_from_partition_plan,
 )
@@ -86,6 +98,39 @@ def build_hw_budget(mram_bytes: int, sys_reserve_bytes: int) -> HwBudget:
     )
 
 
+def build_strategy(args: argparse.Namespace, cfg, plan: PartitionPlan | None) -> ShardStrategy:
+    """按命令行或 GeneSim 方案构造切分策略，不合法时带合法取值提示退出。
+
+    只读模型 config 就能完成，所以 `main` 把它放在装载权重与图骨架检查之前：
+    Qwen3-32B 不必先读完 62GB 权重才发现段数不合法。`plan` 给了就由方案
+    决定段数与 DPU 数，否则看 --num-stages 与 --num-dpus。
+    """
+    shard_kwargs = dict(
+        num_heads=cfg.num_attention_heads,
+        num_kv_heads=cfg.num_key_value_heads,
+        intermediate_size=cfg.intermediate_size,
+        vocab_size=cfg.vocab_size,
+        num_layers=cfg.num_hidden_layers,
+    )
+    num_dpus = plan.num_dpus if plan is not None else args.num_dpus
+    try:
+        if plan is not None:
+            return strategy_from_partition_plan(plan, **shard_kwargs)
+        return llama_strategy(num_dpus, num_stages=args.num_stages,
+                              replicas=args.replicas, **shard_kwargs)
+    except ValueError as exc:
+        try:
+            legal = "、".join(
+                strategy.name for strategy in llama_strategies(num_dpus, **shard_kwargs))
+        except ValueError:
+            # llama_strategies 在一个合法策略都没有时抛 ValueError，提示里记作“无”。
+            legal = "无"
+        raise SystemExit(
+            f"切分策略不合法：{exc}\n"
+            f"{args.model} 在 {num_dpus} 台 DPU 上合法的切分策略：{legal}。"
+            "请改用其中的段数与 DPU 数。") from exc
+
+
 def _fuse_for_placement(gm):
     """保留旧的私有入口，内部仍走同一条融合路径。"""
     from graph.fuse_pim import fuse_for_pim
@@ -95,6 +140,13 @@ def _fuse_for_placement(gm):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--model", choices=list(MODEL_NAMES), default="llama2-7b",
+        help=(
+            "模型名，缺省 llama2-7b。产物文件名里的模型名由它把连字符换成"
+            "下划线得到，模型目录按它从 paths.json 取。"
+        ),
+    )
     parser.add_argument(
         "--num-stages", type=int, default=None,
         help=(
@@ -163,7 +215,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--ir", default=None,
-        help="输入 GeneSim 图骨架，默认取 <genesim>/models/llama2_7b.ir",
+        help="输入 GeneSim 图骨架，默认取 <genesim>/models/<模型名>.ir（如 llama2_7b.ir）",
     )
     parser.add_argument(
         "--out-dir", default=None,
@@ -200,29 +252,11 @@ def main() -> None:
         f"硬件画像: {profile.name}（{profile.num_pim_devices} 设备 × "
         f"{profile.clusters_per_device} 核，MRAM {profile.cluster_memory_bytes} B）"
     )
-    models_dir = genesim_models_dir()
-    ir_path = Path(args.ir) if args.ir else models_dir / "llama2_7b.ir"
-    out_dir = Path(args.out_dir) if args.out_dir else models_dir
-    if not ir_path.is_file():
-        raise SystemExit(
-            f"找不到 GeneSim 图骨架 {ir_path}\n"
-            "请先在 GeneSim 仓库跑 scripts/model_parser.py 生成 llama2_7b.ir。"
-        )
+    # 策略校验只读模型 config，放在装载权重与图骨架检查之前。
+    model_dir = model_dir_of(args.model)
+    from transformers import AutoConfig
 
-    model_dir = llama2_7b_model_dir()
-    torch.set_grad_enabled(False)
-    from transformers import LlamaForCausalLM
-
-    model = LlamaForCausalLM.from_pretrained(model_dir, dtype=torch.float16).eval()
-    cfg = model.config
-
-    shard_kwargs = dict(
-        num_heads=cfg.num_attention_heads,
-        num_kv_heads=cfg.num_key_value_heads,
-        intermediate_size=cfg.intermediate_size,
-        vocab_size=cfg.vocab_size,
-        num_layers=cfg.num_hidden_layers,
-    )
+    cfg = AutoConfig.from_pretrained(model_dir)
     plan: PartitionPlan | None = None
     if args.partition_plan:
         # GeneSim 给定切分方案：段数和 DPU 数由方案决定，命令行不再参与。
@@ -237,16 +271,32 @@ def main() -> None:
                 f"--replicas={args.replicas} 与方案声明的 replicas="
                 f"{plan.replicas} 不一致；请重新生成方案或改用方案的副本数"
             )
-        strategy = strategy_from_partition_plan(plan, **shard_kwargs)
-        num_dpus = plan.num_dpus
         print(f"切分方案来自 {args.partition_plan}（source={plan.source or '未标注'}）")
-    else:
-        strategy = llama_strategy(
-            args.num_dpus, num_stages=args.num_stages, replicas=args.replicas,
-            **shard_kwargs,
-        )
-        num_dpus = args.num_dpus
+    strategy = build_strategy(args, cfg, plan)
+    # CEVA 整核一对一要求策略用满画像的全部核：这里先做导出函数里的同一项核对，
+    # 带不带方案都在装载权重之前退出。
+    try:
+        ceva_dpu_to_cluster(profile, strategy)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    num_dpus = plan.num_dpus if plan is not None else args.num_dpus
     print(format_strategy(strategy, cfg.num_hidden_layers))
+
+    models_dir = genesim_models_dir()
+    # 产物文件名里的模型名：把 --model 的连字符换成下划线。
+    stem = args.model.replace("-", "_")
+    ir_path = Path(args.ir) if args.ir else models_dir / f"{stem}.ir"
+    out_dir = Path(args.out_dir) if args.out_dir else models_dir
+    if not ir_path.is_file():
+        raise SystemExit(
+            f"找不到 GeneSim 图骨架 {ir_path}\n"
+            "请先在 GeneSim 仓库跑 scripts/model_parser.py 生成这份图骨架。"
+        )
+
+    torch.set_grad_enabled(False)
+    from runtime.compile import load_causal_lm
+
+    model = load_causal_lm(model_dir)
 
     hw = build_hw_budget(args.mram_bytes, args.sys_reserve_bytes)
     max_seq = MAX_SEQ if args.max_seq is None else int(args.max_seq)
@@ -279,7 +329,7 @@ def main() -> None:
         kv_dtype_bytes=profile.kv_bits // 8,
         kv_scales=kv_scales_for_deployment(model, model_dir, profile.kv_bits),
         # 旧单次链路沿用带策略名的文件名，不能和共享目录里的其他策略相撞。
-        file_stem=f"llama2_7b_{strategy.name}",
+        file_stem=f"{stem}_{strategy.name}",
     )
     # 开关开启时逐槽主机计划必须真实生成（生产链证据，不是只写声明）。
     if args.per_slot_prefill:

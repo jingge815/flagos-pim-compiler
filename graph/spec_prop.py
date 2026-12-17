@@ -272,6 +272,8 @@ def _weight_spec(node: Node, strategy: ShardStrategy, num_layers: int,
         mode = strategy.match(node.target)
         if mode is None:
             raise ValueError(f"权重 {node.target} 被 linear 消费，但策略未指定其切法")
+        if mode == "replicate":
+            raise ValueError(f"权重 {node.target} 登记为 replicate，不能被 linear 消费")
         return _dpu_spec(
             Placement("Shard", 0 if mode == "col" else 1), shape, dpus,
             residency="pinned", dtype=dt, quant=qz, residency_bits=rb,

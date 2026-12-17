@@ -35,7 +35,7 @@ from typing import Any, Dict, Literal
 # 当前只认这一个版本；字段含义变了必须提版本号，让旧文件明确报错而不是被误读。
 PLAN_VERSION = 1
 
-_VALID_MODES = ("col", "row")
+_VALID_MODES = ("col", "row", "replicate")
 
 
 @dataclass(frozen=True)
@@ -48,8 +48,8 @@ class PartitionPlan:
 
     num_dpus: int
     num_stages: int
-    # {权重名片段: "col" | "row"}。省略则用 LLAMA_WEIGHT_RULES 的默认规则。
-    weight_rules: tuple[tuple[str, Literal["col", "row"]], ...] = ()
+    # {权重名片段: "col" | "row" | "replicate"}。省略则用 LLAMA_WEIGHT_RULES 的默认规则。
+    weight_rules: tuple[tuple[str, Literal["col", "row", "replicate"]], ...] = ()
     # 参与切分的物理 DPU 编号；省略则为 range(num_dpus)。
     dpu_ids: tuple[int, ...] | None = None
     # 每台逻辑 DPU 对应哪个 GeneSim ClusterPU，按 dpu_id 顺序给出 (device_id, cluster_id)。

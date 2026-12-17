@@ -62,8 +62,8 @@ from typing import Any, Dict, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from contracts.vendor_phase import verify_phase_results_contract
-from genesim_bridge.paths import (ceva_reference_dir, ceva_workspace, genesim_models_dir,
-                                  genesim_root, llama2_7b_model_dir)
+from genesim_bridge.paths import (MODEL_NAMES, ceva_reference_dir, ceva_workspace,
+                                  genesim_models_dir, genesim_root, model_dir_of)
 from genesim_bridge.refine_identity import (refine_identity,
                                             refine_identity_matches)
 from genesim_bridge.vendor_phase_costs import parse_profile_filename
@@ -79,10 +79,21 @@ _EXPECTED_ROLES = {
     "gate_proj", "up_proj", "down_proj",
 }
 
+# --model 的缺省模型；产物文件名里的模型名是它把连字符换成下划线。
+_DEFAULT_MODEL = "llama2-7b"
+_DEFAULT_STEM = _DEFAULT_MODEL.replace("-", "_")
+# 当前模型的文件名用名：main 里按 --model 改写，步骤函数读它。
+_ACTIVE_STEM = _DEFAULT_STEM
+
 # 仿真配置 `model.ir_path` 指向的精化 IR 文件名（pimir 成本口径），由 (A2) 步产出。
 _PIMIR_IR_NAME = "llama2_7b_pimir.ir"
 # 精化的序列长度口径：与 docs/llama-2.md 第六步、现有产物、仿真 trace 一致。
 _REFINE_SEQ_LEN = "128"
+
+
+def _pimir_ir_name() -> str:
+    """精化 IR 的文件名：缺省模型沿用常量，其他模型按模型名拼出。"""
+    return _PIMIR_IR_NAME if _ACTIVE_STEM == _DEFAULT_STEM else f"{_ACTIVE_STEM}_pimir.ir"
 
 
 def _refine_ir_level() -> str:
@@ -911,10 +922,10 @@ def step_a2_refine_pimir_ir(
     # models_dir 缺省是共享的 genesim/models；主流程传本流程工作目录，
     # 与并行运行的 ./run_all.sh（也精化同名产物）各写各的。
     models_dir = Path(models_dir) if models_dir is not None else genesim / "models"
-    pimir_ir = models_dir / _PIMIR_IR_NAME
+    pimir_ir = models_dir / _pimir_ir_name()
     # sidecar 按实际档位命名：无 GPU 时走 oplevel，不能覆盖 pimir 那份。
     ir_level = _refine_ir_level()
-    sidecar = models_dir / f"llama2_7b_{ir_level}_extensions.json"
+    sidecar = models_dir / f"{_ACTIVE_STEM}_{ir_level}_extensions.json"
     identity = refine_identity(
         ir_path, seq_len=int(_REFINE_SEQ_LEN), ir_level=ir_level,
         profile=_ACTIVE_PROFILE, fusion_from=placement)
@@ -978,9 +989,9 @@ def step_zero_pu_mapping(
     print("\n[0] GeneSim 固定 PU 映射 → PartitionPlan")
     tp_width = num_dpus // num_stages
     physical = num_dpus * replicas
-    stem = f"llama2_7b_tp{tp_width}_pp{num_stages}_plan.json"
+    stem = f"{_ACTIVE_STEM}_tp{tp_width}_pp{num_stages}_plan.json"
     if replicas > 1:
-        stem = f"llama2_7b_tp{tp_width}_pp{num_stages}_dp{replicas}_plan.json"
+        stem = f"{_ACTIVE_STEM}_tp{tp_width}_pp{num_stages}_dp{replicas}_plan.json"
     out_dir = Path(out_dir) if out_dir is not None else genesim / "models"
     plan_path = out_dir / stem
     mapping_args = [] if replicas == 1 else ["--replicas", str(replicas)]
@@ -1123,13 +1134,16 @@ def step_bcd_export(
     replica_args = ([] if replicas == 1 else ["--replicas", str(replicas)])
     pin_args = ["--kv-head-pin"] if kv_head_pin else []
     slot_args = ["--per-slot-prefill"] if per_slot_prefill else []
+    # 缺省模型不下发 --model，命令行与只有 llama2 时相同；其他模型把命令行的名字传下去。
+    model_args = ([] if _ACTIVE_STEM == _DEFAULT_STEM
+                  else ["--model", _ACTIVE_STEM.replace("_", "-")])
     # 展开产物目录缺省是共享的 <genesim>/models；主流程传本流程工作目录，
     # 子进程的输入 IR 与输出 sidecar/placed.ir 都不再落到共享目录。
     path_args = ([] if ir_path is None else ["--ir", str(ir_path)])
     out_args = ([] if models_dir is None else ["--out-dir", str(models_dir)])
     _run(
         ["python", "scripts/export_pp_placement.py",
-         *strategy_args, "--measure-kernel-tiles",
+         *model_args, *strategy_args, "--measure-kernel-tiles",
          "--profile", str(profile),
          *path_args, *out_args,
          *batch_args, *max_seq_args, *replica_args, *pin_args, *slot_args],
@@ -1142,7 +1156,7 @@ def step_bcd_export(
     name = f"tp{tp_width}_pp{num_stages}"
     if replicas > 1:
         name += f"_dp{replicas}"
-    sidecar_path = models_dir / f"llama2_7b_{name}_placement.json"
+    sidecar_path = models_dir / f"{_ACTIVE_STEM}_{name}_placement.json"
     if not sidecar_path.is_file():
         raise StepFailed(f"没找到 sidecar：{sidecar_path}")
 
@@ -2442,6 +2456,11 @@ def parse_args() -> argparse.Namespace:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--backend", choices=("genesim", "ceva"), default="genesim",
                         help="genesim=多 DPU 代价仿真；ceva=我方 GML 走厂商 GC 与 CEVA 仿真")
+    parser.add_argument("--model", choices=list(MODEL_NAMES), default=_DEFAULT_MODEL,
+                        help=("模型名，缺省 llama2-7b。产物文件名与目录由它派生"
+                              "（文件名里把连字符换成下划线），模型目录按它从 "
+                              "paths.json 取；qwen3-32b 要显式给 --num-stages"
+                              "（缺省的 4 对它不合法，64 台 DPU 上合法取值 8、16、32、64）"))
     parser.add_argument("--run-name", default=None,
                         help="CEVA 后端的实验名，包与运行目录都按它命名")
     parser.add_argument("--token-check", choices=("strict", "warn"), default="warn",
@@ -2567,7 +2586,7 @@ def _normalize_input_paths(args: argparse.Namespace) -> None:
 
 
 def main() -> int:
-    global _ACTIVE_PROFILE
+    global _ACTIVE_PROFILE, _ACTIVE_STEM
     args = parse_args()
     _normalize_input_paths(args)
     profile_path = Path(args.profile)
@@ -2575,6 +2594,7 @@ def main() -> int:
         print(f"错误: 画像不存在：{profile_path}", file=sys.stderr)
         return 2
     _ACTIVE_PROFILE = profile_path
+    _ACTIVE_STEM = args.model.replace("-", "_")
     if args.num_dpus is None:
         from contracts.hardware_profile import load_profile
         args.num_dpus = load_profile(profile_path).total_clusters
@@ -2671,7 +2691,10 @@ def main() -> int:
     if sim_config != base_config:
         print(f"DP 副本 ×{args.replicas}：CEVA 场景切换为 {sim_config.name}")
 
-    log_dir = Path(args.log_dir) if args.log_dir else _REPO_ROOT / "test-results" / "full-pipeline"
+    # 不带模型名的默认日志目录只有缺省模型写，其他模型的目录名带上模型名。
+    log_name = ("full-pipeline" if args.model == _DEFAULT_MODEL
+                else f"full-pipeline-{args.model}")
+    log_dir = Path(args.log_dir) if args.log_dir else _REPO_ROOT / "test-results" / log_name
     log_dir = log_dir.resolve()  # 相对路径在下游各拼各的基准，入口统一归一
     log_dir.mkdir(parents=True, exist_ok=True)
     # 本流程的全部 IR/放置/轨迹/仿真产物都放工作目录，不读写 genesim 共享的
@@ -2682,11 +2705,12 @@ def main() -> int:
     sim_results = work_dir / "results"
     sim_traces = work_dir / "pim_traces"
     genesim = genesim_root()
-    model_dir = llama2_7b_model_dir()
+    model_dir = model_dir_of(args.model)
     tp_width = args.num_dpus // args.num_stages
 
     print("=" * 78)
-    print(f"Llama2-7B 全流程：tp{tp_width}_pp{args.num_stages}（{args.num_dpus} 台 DPU）")
+    model_label = "Llama2-7B" if args.model == _DEFAULT_MODEL else args.model
+    print(f"{model_label} 全流程：tp{tp_width}_pp{args.num_stages}（{args.num_dpus} 台 DPU）")
     print(f"  图编译: {_REPO_ROOT}")
     print(f"  GeneSim: {genesim}")
     print(f"  工作目录: {work_dir}")
@@ -2695,7 +2719,7 @@ def main() -> int:
     try:
         ir_path = step_a_model_ir(
             genesim, model_dir, log_dir,
-            out_path=models_dir / "llama2_7b.ir")
+            out_path=models_dir / f"{_ACTIVE_STEM}.ir")
         plan_path = None
         if not args.no_pu_mapping:
             plan_path = step_zero_pu_mapping(
@@ -2786,15 +2810,18 @@ def main() -> int:
             # E'：临时 conf 增设 vendor_phase_file（沿用「临时配置放日志目录」约定）。
             config_path = _phase_sim_config(config_path, log_dir / "ceva-config",
                                             phase_steps[0])
+        # 仿真结果副本目录同样只有缺省模型用不带模型名的那个。
+        results_copy = (Path("/tmp/full_pipeline_pimir") if args.model == _DEFAULT_MODEL
+                        else Path(f"/tmp/full_pipeline_pimir_{_ACTIVE_STEM}"))
         main_summary = step_e_simulate(
             genesim, config_path, log_dir, label="ceva",
-            results_dir=Path("/tmp/full_pipeline_pimir"),
+            results_dir=results_copy,
             max_requests=args.max_requests,
             sim_results=sim_results, trace_dir=sim_traces,
         )
         if phase_steps is not None:
             _verify_phase_eval_results(main_summary,
-                                       Path("/tmp/full_pipeline_pimir"),
+                                       results_copy,
                                        sidecar_path=phase_steps[0])
         # 来源校验在 step_e_simulate 里已经做过，这里不再重扫一遍 trace。
 

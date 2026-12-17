@@ -1021,6 +1021,27 @@ def validate_tensor_pu_capacity(profile, compiled,
     return maximum
 
 
+def ceva_dpu_to_cluster(profile, strategy) -> tuple[tuple[int, int], ...] | None:
+    """CEVA 画像下放置结果必带的核映射：第 k 台物理 DPU 落在按设备数切分后的第 k 个核。
+
+    CEVA 的精化与严格运行清单要求每个逻辑 DPU 显式对应一个物理核。方案没给映射时
+    在这里按 GeneSim 整核方案（export_fixed_pu_mapping.py）的同一规则补出。CEVA 整核
+    一对一要求策略用满画像的全部核，与 GeneSim 生成方案的规则相同：没用满就拒绝，
+    免得下游按一台更小的机器编译。其他画像没有这两项要求，返回 None。
+    """
+    if profile is None or profile.pim_type != "CEVA-NPM":
+        return None
+    physical = strategy.total_dpus
+    if physical != profile.total_clusters:
+        raise ValueError(
+            f"CEVA 画像 {profile.name} 有 {profile.total_clusters} 个物理核，策略 "
+            f"{strategy.name} 只用了 {physical} 台 DPU。CEVA 整核一对一要求策略"
+            "用满全部核：不带方案时请用 --num-dpus 指定全部核；带方案时请先用 "
+            "genesim 的 scripts/export_fixed_pu_mapping.py 按这台机器重新生成方案。")
+    return tuple(
+        divmod(dpu_id, profile.clusters_per_device) for dpu_id in range(physical))
+
+
 def export_placement_for_strategy(
     model,
     ir_path: Path,
@@ -1053,8 +1074,11 @@ def export_placement_for_strategy(
     调用方负责先把 `out_dir` 建成临时目录，校验完整后再原子发布。
 
     `plan` 给了就按方案编译并原样落盘；没给时按 `strategy` 合成一份同源方案，
-    保证产物目录里始终能读到「实际使用的切分」。`batch_sizes` 是 batch 扫参
-    档列表：图按最大档编译（KV/内存按最坏档校验），算子按相位逐档出产物。
+    保证产物目录里始终能读到「实际使用的切分」。方案没带核映射时由
+    `ceva_dpu_to_cluster` 补出，CEVA 的精化与严格清单才消费得了这份产物；
+    CEVA 下它还要求策略用满画像的全部核，直接调用本函数的调优器在这一步被拒。
+    `batch_sizes` 是 batch 扫参档列表：图按最大档编译（KV/内存按最坏档校验），
+    算子按相位逐档出产物。
     """
     from contracts.partition_plan import PartitionPlan
     from graph.fuse_pim import fuse_for_pim
@@ -1062,6 +1086,7 @@ def export_placement_for_strategy(
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    dpu_to_cluster = ceva_dpu_to_cluster(profile, strategy)
     if plan is None:
         plan = PartitionPlan(
             num_dpus=strategy.num_dpus,
@@ -1069,6 +1094,7 @@ def export_placement_for_strategy(
             weight_rules=tuple(strategy.weight_rules),
             dpu_ids=(tuple(strategy.dpu_ids) if strategy.dpu_ids else None),
             replicas=strategy.replicas,
+            dpu_to_cluster=dpu_to_cluster,
             source="tune_strategy",
         )
     plan_path = out_dir / (f"{file_stem}_plan.json" if file_stem
@@ -1157,7 +1183,7 @@ def export_placement_for_strategy(
         hardware=hardware,
         sys_reserve_bytes=hw.sys_reserve_bytes,
         measure_kernel_tiles=measure_kernel_tiles,
-        dpu_to_cluster=plan.dpu_to_cluster,
+        dpu_to_cluster=plan.dpu_to_cluster or dpu_to_cluster,
         strategy=strategy,
         kv_specs=compiled.kv_specs,
         profile=profile,

@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,6 +19,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from genesim_bridge.paths import genesim_root
+from scripts import run_full_pipeline as rfp
 from scripts.run_full_pipeline import limited_config, step_e_simulate
 
 # 与流水线默认配置一致：tp2_pp4，按算子编译器实测的分块算成本。
@@ -146,3 +150,143 @@ def test_ir_op_ids_reads_the_sequence_in_order(tmp_path: Path) -> None:
     b.write_text(json.dumps({"operators": [{"op_id": 0}, {"op_id": 2}, {"op_id": 1}]}))
     assert _ir_op_ids(a) == [0, 1, 2]
     assert _ir_op_ids(a) != _ir_op_ids(b)
+
+
+# ---------------------------------------------------------------------------
+# Qwen3-32B 的仿真冒烟：产物与输出目录全部落在临时目录，不碰 genesim 的共享目录。
+# ---------------------------------------------------------------------------
+
+
+def _scenario_conf(genesim: Path, out_dir: Path, **inputs: Path) -> Path:
+    """在 genesim 目录下起子进程调它的 `write_scenario_conf`，做法同 `resolve_scenario`。
+
+    画像取流水线的缺省画像；放置、精化 IR、轨迹与两个输出目录由 `inputs` 给出。
+    配置落到 `out_dir`，不写 genesim 的 `results/scenario/`。
+    """
+    code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from config_loader import write_scenario_conf\n"
+        "inputs = {k: Path(v) for k, v in json.loads(sys.argv[3]).items()}\n"
+        "print(write_scenario_conf(Path(sys.argv[1]), out_dir=Path(sys.argv[2]), **inputs))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(rfp.DEFAULT_PROFILE), str(out_dir),
+         json.dumps({name: str(path) for name, path in inputs.items()})],
+        cwd=genesim, capture_output=True, text=True,
+        env={**os.environ, "PYTHONPATH": "src"})
+    if result.returncode != 0:
+        raise RuntimeError(f"派生场景配置失败：{result.stderr.strip()}")
+    return Path(result.stdout.strip().splitlines()[-1])
+
+
+def _shared_output_state(genesim: Path) -> dict[str, tuple[int, int]]:
+    """共享产物目录里每个条目的修改时间与大小，仿真前后各取一次作对比。"""
+    state = {}
+    for name in ("results", "pim_traces", "models", "traces"):
+        root = genesim / name
+        if root.is_dir():
+            for path in (root, *sorted(root.rglob("*"))):
+                info = path.stat()
+                state[str(path.relative_to(genesim))] = (info.st_mtime_ns, info.st_size)
+    return state
+
+
+def _save_head_dim_128_qwen3(model_dir: Path) -> None:
+    """落盘一份注意力几何同 Qwen3-32B 的零权重小配置，16 层、tp4_pp16 下有合法切分。
+
+    head_dim 必须是 128：genesim 的严格模式按符号维代表值 128 核对注意力
+    矩阵乘产物的末维。仿真只读形状，权重清零后结果不随随机数变化。
+    """
+    import torch
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    torch.manual_seed(0)
+    config = Qwen3Config(
+        hidden_size=384, num_hidden_layers=16, num_attention_heads=64,
+        num_key_value_heads=8, head_dim=128, intermediate_size=576, vocab_size=512)
+    model = Qwen3ForCausalLM(config).to(torch.float16)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+    model.save_pretrained(model_dir)
+
+
+@pytest.mark.slow
+def test_qwen3_simulation_produces_a_summary(tmp_path: Path) -> None:
+    """Qwen3-32B 真模型的仿真冒烟：读收尾流程留在共享目录的产物，只跑 1 个请求。"""
+    genesim = genesim_root()
+    inputs = {
+        "placement": genesim / "models" / "qwen3_32b_tp8_pp8_placement.json",
+        "trace": genesim / "traces" / "qwen3_32b.trace",
+        "ir_path": genesim / "models" / "qwen3_32b_pimir.ir",
+    }
+    missing = [str(path) for path in inputs.values() if not path.is_file()]
+    if missing:
+        pytest.skip(f"缺 Qwen3-32B 的仿真产物，先跑 run_all.sh --model qwen3-32b：{missing}")
+    before = _shared_output_state(genesim)
+    sim_results, sim_traces = tmp_path / "results", tmp_path / "pim_traces"
+    config = _scenario_conf(genesim, tmp_path / "scenario", **inputs,
+                            results_dir=sim_results, pim_traces_dir=sim_traces)
+
+    summary = step_e_simulate(
+        genesim, config, tmp_path / "logs", label="qwen3",
+        results_dir=tmp_path / "results_copy", max_requests=1,
+        sim_results=sim_results, trace_dir=sim_traces)
+
+    assert summary["completed_requests"] == 1, summary
+    assert _shared_output_state(genesim) == before, "仿真改写了 genesim 的共享产物目录"
+
+
+@pytest.mark.slow
+def test_qwen3_head_dim_128_small_config_simulates_in_genesim(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """head_dim 128 的小配置按 main 的顺序走完图骨架到仿真，只跑 1 个请求。
+
+    放置导出是子进程，模型目录经环境变量传给它；产物、日志与仿真输出都指
+    临时目录。轨迹用冻结的 llama2 轨迹，token 编号只是占位。
+    """
+    genesim = genesim_root()
+    model_dir = tmp_path / "model"
+    _save_head_dim_128_qwen3(model_dir)
+    monkeypatch.setenv("QWEN3_32B_MODEL_DIR", str(model_dir))
+    monkeypatch.setattr(rfp, "_ACTIVE_STEM", "qwen3_32b")
+    num_stages, num_dpus = 16, 64
+    log_dir = tmp_path / "logs"
+    work_dir = log_dir / "work"
+    models_dir = work_dir / "models"
+    models_dir.mkdir(parents=True)
+    before = _shared_output_state(genesim)
+
+    ir_path = rfp.step_a_model_ir(
+        genesim, model_dir, log_dir, out_path=models_dir / "qwen3_32b.ir")
+    plan_path = rfp.step_zero_pu_mapping(
+        genesim, ir_path, num_stages, num_dpus, log_dir,
+        sim_config=rfp.resolve_scenario(genesim, rfp.DEFAULT_PROFILE),
+        out_dir=models_dir)
+    placement = rfp.step_bcd_export(
+        num_stages, num_dpus, log_dir, plan_path=plan_path,
+        profile=rfp.DEFAULT_PROFILE, models_dir=models_dir, ir_path=ir_path)
+    pimir_ir = rfp.step_a2_refine_pimir_ir(
+        genesim, ir_path, log_dir, placement=placement, models_dir=models_dir)
+    sim_results, sim_traces = work_dir / "results", work_dir / "pim_traces"
+    config = _scenario_conf(
+        genesim, log_dir / "scenario", placement=placement,
+        trace=genesim / "traces" / "llama2_7b.trace", ir_path=pimir_ir,
+        results_dir=sim_results, pim_traces_dir=sim_traces)
+
+    summary = rfp.step_e_simulate(
+        genesim, config, log_dir, label="qwen3_small",
+        results_dir=work_dir / "results_copy", max_requests=1,
+        sim_results=sim_results, trace_dir=sim_traces)
+
+    assert summary["completed_requests"] == 1, summary
+    sim_logs = list(log_dir.glob("e_sim_*.log"))
+    assert len(sim_logs) == 1, sim_logs
+    # 逐头归一化夹在 q、k 投影与下游视图算子之间，张量并行下必须被当作整层算子展开。
+    expanded = re.findall(
+        r"Expanded (\d+) tensor-parallel operators", sim_logs[0].read_text())
+    assert expanded and sum(map(int, expanded)) > 0, sim_logs[0].read_text()[-2000:]
+    rfp.verify_trace_provenance(genesim, trace_dir=sim_traces)
+    assert _shared_output_state(genesim) == before, "仿真改写了 genesim 的共享产物目录"

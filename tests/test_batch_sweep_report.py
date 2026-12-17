@@ -1616,7 +1616,7 @@ def test_main_export_includes_per_slot_for_overlap_and_reuse(
         return placement
 
     monkeypatch.setattr(fp, "genesim_root", lambda: tmp_path / "genesim")
-    monkeypatch.setattr(fp, "llama2_7b_model_dir", lambda: tmp_path / "model")
+    monkeypatch.setattr(fp, "model_dir_of", lambda name: tmp_path / "model")
     monkeypatch.setattr(
         fp, "step_a_model_ir",
         lambda genesim, model_dir, log_dir, **kwargs: tmp_path / "m.ir")

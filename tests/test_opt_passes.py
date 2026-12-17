@@ -2218,6 +2218,31 @@ def test_tile_respects_block_cap() -> None:
         assert total <= 65536, (sub.name, total)
 
 
+def test_tile_plan_honors_dma_align() -> None:
+    """三块缓冲不整除 DMA 对齐量的切法不选：算子编译器 A 路编不出这种块。"""
+    from graph.opt_passes import _tile_plan
+
+    gm = _real_linear_graph(1, 8, 5120)
+    (lin,) = [n for n in gm.graph.nodes if n.target is torch.ops.aten.linear.default]
+    # 整块 184352 字节超预算 65536：输入 1×5120、权重 8×5120 都整除 64，
+    # 但输出块 1×N 只有 4N 字节，N 取到 16 才对齐，而 N 一共只有 8。
+    plan = _tile_plan(lin, 65536, 1, 0)
+    _, _, bias, m, n, k, _, _, n_extent = plan
+    assert (m, n, k, bias) == (1, 2, 5120, None)
+    assert n_extent // n == 4
+    assert _tile_plan(lin, 65536, 1) == plan, "默认的 dma_align=0 必须等价于不约束"
+    assert _tile_plan(lin, 65536, 1, 8)[3:] == plan[3:], "对齐量 8 下这个切法本来就合法"
+    assert _tile_plan(lin, 65536, 1, 64) is None
+
+    assert tile_graph(_real_linear_graph(1, 8, 5120), wram_bytes=65536,
+                      tp_width=1, dma_align=64) == 0
+    report = optimize_graph(_real_linear_graph(1, 8, 5120), wram_bytes=65536,
+                            tp_width=1, dma_align=64)
+    assert report.tiled == 0
+    assert tile_graph(_real_linear_graph(1, 8, 5120), wram_bytes=65536,
+                      tp_width=1) == 1
+
+
 def _matmul_graph(a_shape, b_shape):
     graph = Graph()
     a = graph.placeholder("a")

@@ -77,6 +77,23 @@ def _restore_grad_mode():
     torch.set_grad_enabled(enabled)
 
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+
+
+@pytest.fixture(autouse=True)
+def _drop_paths_inserted_ahead_of_repo():
+    """每条用例结束后，把本仓根目录之前的 sys.path 恢复成用例开始前的样子。
+
+    同进程调用 GeneSim 代码的用例会把它的 src 插到最前面，而 GeneSim 也有一个 backend 包；
+    不恢复的话，后面首次导入 backend.dpu_sdk 的用例会解析到另一个包，成败取决于用例顺序。
+    追加在末尾的路径（tune/_genesim.py 的做法，本仓优先）不动。
+    """
+    before = list(sys.path)
+    yield
+    if _REPO_ROOT in before and _REPO_ROOT in sys.path:
+        sys.path[:sys.path.index(_REPO_ROOT)] = before[:before.index(_REPO_ROOT)]
+
+
 @dataclass
 class TestResult:
     nodeid: str
