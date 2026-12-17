@@ -195,6 +195,10 @@ def _cli_export_under_one_core_ceva(monkeypatch, tmp_path, *strategy_argv):
         pad_token_id=0,
     )).eval().save_pretrained(model_dir)
     monkeypatch.setenv("LLAMA2_7B_MODEL_DIR", str(model_dir))
+    # 小模型只存权重、没存 tokenizer：int8 KV 的标定改用固定 scale。
+    monkeypatch.setattr(
+        _module, "kv_scales_for_deployment",
+        lambda model, model_dir, kv_bits: [(0.047, 0.0098)] if kv_bits == 8 else None)
     profile = load_profile(_module.DEFAULT_PROFILE).with_fields(
         name="ceva_1core_test", num_pim_devices=1, clusters_per_device=1)
     profile_path = tmp_path / "ceva_1core.json"
