@@ -34,7 +34,15 @@ def _tune_dir(root: Path, name: str, *, sim_key="k1", with_summary=True,
     if with_summary:
         sim.joinpath("summary.json").write_text(json.dumps({
             "total_time_s": 10.0, "throughput_tokens_per_s": 30.0,
+            "average_mean_tpot_s": 0.5, "average_ttft_s": 1.0,
+            "throughput_output_tokens_per_s": 5.0,
+            "pipeline_utilization": 0.5, "communication_time_s": 1.0,
+            "memory_service_time_s": 1.0,
+            "pim_capacity_max_resident_bytes": 1_000_000_000,
             "result_maturity": "model_prediction"}))
+        sim.joinpath("batch_metrics.json").write_text(
+            json.dumps({"group_size": 1, "group_count": 1,
+                        "groups": [{"decode_tokens": 9}]}))
     if with_manifest:
         sim.joinpath("run_manifest.json").write_text(json.dumps({
             "schema_version": "2",
@@ -98,7 +106,15 @@ def _sweep_dir(root: Path, name: str, rows: list[dict], *, manifest=True):
             "throughput_tokens_per_s":
                 row["metrics"]["throughput_tokens_per_s"],
             "total_time_s": 10.0,
+            "average_mean_tpot_s": 0.5, "average_ttft_s": 1.0,
+            "throughput_output_tokens_per_s": 5.0,
+            "pipeline_utilization": 0.5, "communication_time_s": 1.0,
+            "memory_service_time_s": 1.0,
+            "pim_capacity_max_resident_bytes": 1_000_000_000,
             "result_maturity": "model_prediction"}))
+        sim.joinpath("batch_metrics.json").write_text(
+            json.dumps({"group_size": 1, "group_count": 1,
+                        "groups": [{"decode_tokens": 9}]}))
         if manifest:
             sim.joinpath("run_manifest.json").write_text(json.dumps({
                 "schema_version": "2",
@@ -171,7 +187,15 @@ def test_roofline_input_drops_evidence_less_success_points(tmp_path, capsys):
     ok_sim.mkdir(parents=True)
     ok_sim.joinpath("summary.json").write_text(json.dumps({
         "throughput_tokens_per_s": 17.5, "total_time_s": 10.0,
+        "average_mean_tpot_s": 0.5, "average_ttft_s": 1.0,
+        "throughput_output_tokens_per_s": 5.0,
+        "pipeline_utilization": 0.5, "communication_time_s": 1.0,
+        "memory_service_time_s": 1.0,
+        "pim_capacity_max_resident_bytes": 1_000_000_000,
         "result_maturity": "model_prediction"}))
+    ok_sim.joinpath("batch_metrics.json").write_text(
+        json.dumps({"group_size": 1, "group_count": 1,
+                    "groups": [{"decode_tokens": 9}]}))
     ok_sim.joinpath("run_manifest.json").write_text(json.dumps({
         "schema_version": "2",
         "inputs": {
@@ -181,7 +205,15 @@ def test_roofline_input_drops_evidence_less_success_points(tmp_path, capsys):
     no_manifest_sim = lane / "sim" / "nm1" / "attempt-a1" / "results"
     no_manifest_sim.mkdir(parents=True)
     no_manifest_sim.joinpath("summary.json").write_text(json.dumps({
-        "throughput_tokens_per_s": 42.0, "total_time_s": 9.0}))
+        "throughput_tokens_per_s": 42.0, "total_time_s": 9.0,
+        "average_mean_tpot_s": 0.5, "average_ttft_s": 1.0,
+        "throughput_output_tokens_per_s": 5.0,
+        "pipeline_utilization": 0.5, "communication_time_s": 1.0,
+        "memory_service_time_s": 1.0,
+        "pim_capacity_max_resident_bytes": 1_000_000_000}))
+    no_manifest_sim.joinpath("batch_metrics.json").write_text(
+        json.dumps({"group_size": 1, "group_count": 1,
+                    "groups": [{"decode_tokens": 9}]}))
     lane.joinpath("sweep.jsonl").write_text("".join(
         json.dumps(row) + "\n" for row in (
             {"values": {}, "status": "success", "sim_key": "ok1",
@@ -250,7 +282,15 @@ def test_roofline_input_drops_partial_manifest_row(tmp_path, capsys):
         sim = lane / "sim" / key / "attempt-a1" / "results"
         sim.mkdir(parents=True)
         sim.joinpath("summary.json").write_text(json.dumps({
-            "throughput_tokens_per_s": 20.0, "total_time_s": 10.0}))
+            "throughput_tokens_per_s": 20.0, "total_time_s": 10.0,
+            "average_mean_tpot_s": 0.5, "average_ttft_s": 1.0,
+            "throughput_output_tokens_per_s": 5.0,
+            "pipeline_utilization": 0.5, "communication_time_s": 1.0,
+            "memory_service_time_s": 1.0,
+            "pim_capacity_max_resident_bytes": 1_000_000_000}))
+        sim.joinpath("batch_metrics.json").write_text(
+            json.dumps({"group_size": 1, "group_count": 1,
+                        "groups": [{"decode_tokens": 9}]}))
         manifest = {"schema_version": "2", "inputs": {
             "model_ir": {"path": "m.ir", "sha256": "ab" * 32},
             "placement_sidecar": {"path": "p.json", "sha256": "cd" * 32}}}
@@ -285,7 +325,15 @@ def _multi_attempt_lane(root: Path, *, declared: bool):
         sim.mkdir(parents=True)
         sim.joinpath("summary.json").write_text(json.dumps({
             "throughput_tokens_per_s": throughput, "total_time_s": total,
+            "average_mean_tpot_s": 0.5, "average_ttft_s": 1.0,
+            "throughput_output_tokens_per_s": 5.0,
+            "pipeline_utilization": 0.5, "communication_time_s": 1.0,
+            "memory_service_time_s": 1.0,
+            "pim_capacity_max_resident_bytes": 1_000_000_000,
             "result_maturity": "model_prediction"}))
+        sim.joinpath("batch_metrics.json").write_text(
+            json.dumps({"group_size": 1, "group_count": 1,
+                        "groups": [{"decode_tokens": 9}]}))
         sim.joinpath("run_manifest.json").write_text(json.dumps({
             "schema_version": "2",
             "inputs": {
@@ -450,9 +498,14 @@ def test_harvest_lane_summary_uses_declared_identity(tmp_path):
             "throughput_tokens_per_s": marker,
             "total_time_s": marker * 10.0,
             "average_mean_tpot_s": 0.5, "average_ttft_s": 1.0,
+            "throughput_output_tokens_per_s": 5.0,
             "pipeline_utilization": 0.5,
             "communication_time_s": 1.0, "memory_service_time_s": 1.0,
+            "pim_capacity_max_resident_bytes": 1_000_000_000,
         }))
+        sim.joinpath("batch_metrics.json").write_text(
+            json.dumps({"group_size": 1, "group_count": 1,
+                        "groups": [{"decode_tokens": 9}]}))
     lane.joinpath("best.json").write_text(json.dumps({
         "status": "success", "score": 1.0, "candidate_id": "c1",
         "sim_key": "mk",
@@ -463,11 +516,18 @@ def test_harvest_lane_summary_uses_declared_identity(tmp_path):
     summary = harvest_phase_results.lane_summary(lane)
     assert summary["throughput_tokens_per_s"] == 10.0
 
-    # 互相锁定：与聚合器的选中结果同源。
-    from scripts.aggregate_ceva_bench import _find_summary, _selected_attempt
+    # 互相锁定：与聚合器使用同一公共单泳道记录。
+    from scripts.aggregate_ceva_bench import (
+        _find_summary, _selected_attempt, lane_report)
     selected = _selected_attempt(sim_root, "mk",
                                  str(sim_root / "attempt-10"))
-    assert summary == _find_summary(selected)
+    assert summary == lane_report(selected, lane)
+    raw = _find_summary(selected)
+    for key, value in raw.items():
+        assert summary[key] == value
+    assert summary["decode_aggregate_tokens_per_s"] == pytest.approx(
+        9 / (100.0 - 1.0))
+    assert summary["capacity_bytes"] == 1_000_000_000
 
 
 def test_harvest_lane_summary_indeterminate_without_declaration(tmp_path):

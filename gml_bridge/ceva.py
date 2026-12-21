@@ -386,6 +386,47 @@ def shard_ceva_spec(stage: str, layer_id: int | None, shard_kind: str, *,
                          shard_kind=shard_kind)
 
 
+def batched_decode_spec(stage: str, layer_id: int | None, *, rows: int,
+                        slots: CompileSlots,
+                        version: str = "26.8.0") -> CevaGraphSpec:
+    """构造 G 行合批解码图的契约（设计 4.8）：组大小 G 放帧轴首维，头数不变。
+
+    只支持 decode 层图；输出头不计入本厂商相位代价，不单独导出或编译。
+    """
+    if stage != "decode":
+        raise ValueError(f"G行合批只支持 decode，收到 {stage!r}")
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+        raise ValueError(f"合批解码行数必须是正整数，收到 {rows!r}")
+    hd, S = slots.head_dim, slots.seq
+    f16 = "float16"
+
+    def bind(direction, index, name, shape, dtype=f16, label=None):
+        return CevaIoBinding(direction=direction, index=index, name=name,
+                             label=label, shape=shape, dtype=dtype, sf=1.0)
+
+    def out(index, label, shape, dtype=f16):
+        return bind("output", index, f"tvmgen_default_nprm_main_0_output_{index}",
+                    shape, dtype=dtype, label=label)
+
+    kv = (rows, slots.heads, S, hd)
+    io = [
+        bind("input", 0, "nprm_0_i0", (rows, 1, slots.hidden)),
+        bind("input", 1, "nprm_0_i9", (rows, 1, 1, hd)),
+        bind("input", 2, "nprm_0_i10", (rows, 1, 1, hd)),
+        bind("input", 3, "nprm_0_i3", kv, "int8"),
+        bind("input", 4, "nprm_0_i4", (3, 1, slots.heads, 1), "int16"),
+        bind("input", 5, "nprm_0_i15", (rows, 1, 1, S)),
+        bind("input", 6, "nprm_0_i1", kv, "int8"),
+        out(0, "output", (rows, 1, slots.hidden)),
+        out(1, "key_cache_out", kv, "int8"),
+        out(2, "value_cache_out", kv, "int8"),
+    ]
+    slots = dataclasses.replace(slots, tokens=1, batch_rows=rows)
+    return CevaGraphSpec(
+        stage=stage, layer_id=layer_id, query_tokens=rows, slots=slots,
+        version=version, io=tuple(io), runtime_dir=Path(__file__).resolve().parent)
+
+
 # ---- 三类包装器 ----
 #
 # 包装真实的 HF 层，张量签名与厂商 runner 的绑定一致。cos/sin 用厂商编码：
@@ -424,23 +465,23 @@ class _LayerBody(torch.nn.Module):
         self.register_buffer("sign_half", _sign_half(self.head_dim), persistent=False)
 
     def project(self, hidden, cos, sin):
-        """返回 RoPE 后的 Q/K（[1,T,nh,hd]）与 V（[1,nh,T,hd]）。"""
+        """返回 RoPE 后的 Q/K（[B,T,nh,hd]）与 V（换轴为 [B,nh,T,hd]）。"""
         attn = self.layer.self_attn
-        T, H = hidden.shape[1], hidden.shape[2]
+        B, T, H = hidden.shape
         nh = H // self.head_dim
         x = self.layer.input_layernorm(hidden)
         sin_hf = sin * self.sign_half
-        q = _rope(attn.q_proj(x).view(1, T, nh, self.head_dim), cos, sin_hf)
-        k = _rope(attn.k_proj(x).view(1, T, nh, self.head_dim), cos, sin_hf)
-        v = attn.v_proj(x).view(1, T, nh, self.head_dim).transpose(1, 2)
+        q = _rope(attn.q_proj(x).view(B, T, nh, self.head_dim), cos, sin_hf)
+        k = _rope(attn.k_proj(x).view(B, T, nh, self.head_dim), cos, sin_hf)
+        v = attn.v_proj(x).view(B, T, nh, self.head_dim).transpose(1, 2)
         return q, k, v
 
     def finish(self, hidden, q, key, value, mask):
         attn = self.layer.self_attn
-        T, H = hidden.shape[1], hidden.shape[2]
+        B, T, H = hidden.shape
         out = torch.nn.functional.scaled_dot_product_attention(
             q, key, value, attn_mask=mask, scale=self.head_dim ** -0.5)
-        out = attn.o_proj(out.transpose(1, 2).reshape(1, T, H))
+        out = attn.o_proj(out.transpose(1, 2).reshape(B, T, H))
         h = hidden + out
         return h + self.layer.mlp(self.layer.post_attention_layernorm(h))
 
@@ -462,7 +503,8 @@ class PrefillLayer(_LayerBody):
 class DecodeLayer(_LayerBody):
     """decode：`(hidden, cos, sin, key, position, mask, value) -> (hidden_out, key_out, value_out)`。
 
-    K/V cache 原地更新：只改写 `position[2,0,0,0]` 那一行。
+    K/V cache 原地更新：只改写 `position[2,0,0,0]` 那一行；合批解码时
+    hidden 为 [G,1,H]、缓存为 [G,nh,S,hd]，组大小走帧轴首维。
     """
 
     def forward(self, hidden, cos, sin, key, position, mask, value):
@@ -1004,13 +1046,16 @@ def _stage_module(model, spec: CevaGraphSpec):
             return HeadShardLayer(model), (torch.zeros(1, 1, slots.hidden),)
         raise ValueError(f"未知分片类型 {kind!r}")
     if spec.stage == "lm_head":
-        return HeadLayer(model), (torch.zeros(1, 1, slots.hidden),)
+        return HeadLayer(model), (
+            torch.zeros(slots.batch_rows, slots.tokens, slots.hidden),)
     layer = model.model.layers[spec.layer_id]
     if spec.stage == "decode":
-        args = (torch.zeros(1, 1, slots.hidden), torch.zeros(1, 1, 1, hd),
-                torch.zeros(1, 1, 1, hd), torch.zeros(1, nh, S, hd),
+        rows = spec.query_tokens
+        rope = (rows, 1, 1, hd)
+        args = (torch.zeros(rows, 1, slots.hidden), torch.zeros(*rope),
+                torch.zeros(*rope), torch.zeros(rows, nh, S, hd),
                 torch.zeros(3, 1, nh, 1, dtype=torch.int16),
-                torch.zeros(1, 1, 1, S), torch.zeros(1, nh, S, hd))
+                torch.zeros(rows, 1, 1, S), torch.zeros(rows, nh, S, hd))
         return DecodeLayer(layer), args
     T = spec.query_tokens
     cos, sin = _prefill_rope(model, T)
@@ -1089,7 +1134,8 @@ def export_ceva_graph(model, spec: CevaGraphSpec, out_dir: Path, *,
         artifact.nodes, artifact.edges, sources=sources, sinks=sinks,
         weight_params=artifact.weight_params, dq_specs=artifact.dq_specs)
     # 要在重编号之后：入口的「第一个读者」按厂商编号定。
-    apply_vendor_conventions(nodes, edges, stage=spec.stage, heads=spec.slots.heads)
+    apply_vendor_conventions(nodes, edges, stage=spec.stage,
+                             heads=spec.slots.heads)
     if vendor_align:
         # 非参考窗口的档位（如补编 prefill=128）：形状按位允许序列维差异。
         seq_pair = (spec.slots.seq, 1024) if spec.slots.seq != 1024 else None
@@ -1348,14 +1394,17 @@ def opcompiler_revision() -> str:
 
 
 def generation_digest(model, calibration, *, revision: str, opcompiler: str,
-                      use_opcompiler: bool, max_seq: int = 1024) -> str:
-    """影响生成结果的输入摘要：checkpoint、整模型标定、两端编译器版本、是否接算子编译器与编译窗口。
+                      use_opcompiler: bool, max_seq: int = 1024,
+                      decode_rows: int = 1) -> str:
+    """影响生成结果的输入摘要：checkpoint、整模型标定、编译器版本、窗口与解码行数。
 
     同一个包里的图必须同一口径：prefill 写 cache 与 decode 读 cache 用的是同一个 scale，
-    编译窗口（max_seq）决定图的形状身份，不同窗口的图不能混在一个包里。
+    编译窗口（max_seq）与合批解码行数（decode_rows）共同决定图的形状身份，不同窗口或
+    不同行数的图不能混在一个包里。
     """
     digest = hashlib.sha256(
-        f"{revision}|{opcompiler}|{use_opcompiler}|{max_seq}|{calibration.kv}".encode())
+        f"{revision}|{opcompiler}|{use_opcompiler}|{max_seq}|{decode_rows}|"
+        f"{calibration.kv}".encode())
     tensors = [t for _, t in sorted(model.state_dict().items())] + list(calibration.head_inputs)
     for tensor in tensors:
         digest.update(tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
@@ -1365,7 +1414,7 @@ def generation_digest(model, calibration, *, revision: str, opcompiler: str,
 def export_ceva_bundle(model, reference_root: Path, out_dir: Path,
                        targets, *, use_opcompiler: bool = True, log=print,
                        calibration=None, strategy: str | None = None,
-                       max_seq: int = 1024) -> Path:
+                       max_seq: int = 1024, decode_rows: int = 1) -> Path:
     """逐图导出并写 `bundle.json`。已完成的图在清单里登记，中断后重跑会覆盖。
 
     `calibration`（`quant.calibration.LlamaCalibration`）是整模型标定结果：每张层子图取
@@ -1374,12 +1423,20 @@ def export_ceva_bundle(model, reference_root: Path, out_dir: Path,
     lm_head 归末核），65 图本身不变。`max_seq` 是编译窗口（prefill Tq=decode KV 窗口），
     非 1024 的窗口用于补编其他形状档位，一个包内只允许一种窗口。
     """
+    if isinstance(decode_rows, bool) or not isinstance(decode_rows, int) or decode_rows < 1:
+        raise ValueError(f"合批解码行数必须是正整数，收到 {decode_rows!r}")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if strategy == "tp2":
+        if decode_rows != 1:
+            raise ValueError("tp2 分片图不支持 G 行合批解码")
         return _export_tp2_bundle(model, out_dir, targets,
                                   use_opcompiler=use_opcompiler, log=log,
                                   calibration=calibration)
+    if decode_rows > 1 and any(stage == "lm_head" for stage, _ in targets):
+        raise ValueError(
+            "G行合批只导出decode层图；输出头不计入本厂商相位代价，"
+            "请勿在G行包中包含lm_head")
     manifest_path = out_dir / "bundle.json"
     manifest = (json.loads(manifest_path.read_text()) if manifest_path.is_file()
                 else {"graphs": []})
@@ -1393,7 +1450,7 @@ def export_ceva_bundle(model, reference_root: Path, out_dir: Path,
     opcompiler = opcompiler_revision() if use_opcompiler else "not-used"
     digest = generation_digest(model, calibration, revision=revision,
                                opcompiler=opcompiler, use_opcompiler=use_opcompiler,
-                               max_seq=max_seq)
+                               max_seq=max_seq, decode_rows=decode_rows)
     # 口径变了只能整包重导：保留下来的旧图会和新图用不同的 scale 读写同一块 cache。
     kept_graphs = [g for g in manifest["graphs"]
                    if (g["stage"], g["layer_id"]) not in set(targets)]
@@ -1406,8 +1463,13 @@ def export_ceva_bundle(model, reference_root: Path, out_dir: Path,
         raise ValueError(f"{out_dir} 已有图的生成口径（checkpoint、标定或编译版本）与本次不同，"
                          f"不能只重导部分图；未覆盖的有 "
                          f"{sorted((g['stage'], g['layer_id']) for g in kept_graphs)[:3]}")
+    if any(g.get("decode_rows", 1) != decode_rows for g in kept_graphs):
+        raise ValueError(
+            f"{out_dir} 已有图的合批解码行数（decode_rows）与本次 {decode_rows} "
+            f"不同，不能只重导部分图；未覆盖的有 "
+            f"{sorted((g['stage'], g['layer_id']) for g in kept_graphs)[:3]}")
     manifest.update(compiler_revision=revision, opcompiler_revision=opcompiler,
-                    generation_digest=digest,
+                    generation_digest=digest, decode_rows=decode_rows,
                     calibration={"kv": [list(pair) for pair in calibration.kv]})
     if strategy in ("pp2",):
         num_layers = int(model.config.num_hidden_layers)
@@ -1420,14 +1482,21 @@ def export_ceva_bundle(model, reference_root: Path, out_dir: Path,
     elif strategy not in (None, "single"):
         raise ValueError(f"未知导出策略 {strategy!r}")
     for stage, layer_id in targets:
-        spec = load_ceva_spec(reference_root, stage, layer_id, slots)
+        batched = decode_rows > 1 and stage == "decode"
+        if batched:
+            spec = batched_decode_spec(
+                stage, layer_id, rows=decode_rows, slots=slots)
+        else:
+            spec = load_ceva_spec(reference_root, stage, layer_id, slots)
         directory = bundle_subdir(stage, layer_id)
         entry = export_ceva_graph(
             model, spec, out_dir / directory, use_opcompiler=use_opcompiler,
             scales=calibration.scales_for(layer_id),
-            calibration_inputs=calibration.head_inputs if stage == "lm_head" else None)
+            calibration_inputs=calibration.head_inputs if stage == "lm_head" else None,
+            **({"vendor_align": False} if batched else {}))
         entry["directory"] = str(directory)
         entry["generation_digest"] = digest
+        entry["decode_rows"] = decode_rows
         manifest["graphs"] = [g for g in manifest["graphs"]
                               if (g["stage"], g["layer_id"]) != (stage, layer_id)]
         manifest["graphs"].append(entry)
@@ -1468,11 +1537,11 @@ def _export_tp2_bundle(model, out_dir: Path, targets, *, use_opcompiler: bool,
         _write_manifest(manifest_path, manifest)
         digest = generation_digest(sharded, calibration, revision=revision,
                                    opcompiler=opcompiler,
-                                   use_opcompiler=use_opcompiler)
+                                   use_opcompiler=use_opcompiler, decode_rows=1)
         if any(g.get("generation_digest") != digest for g in manifest["graphs"]):
             raise ValueError(f"{core_dir} 已有图的生成口径与本次不同，不能部分重导")
         manifest.update(compiler_revision=revision, opcompiler_revision=opcompiler,
-                        generation_digest=digest,
+                        generation_digest=digest, decode_rows=1,
                         calibration={"kv": [list(pair) for pair in calibration.kv]},
                         cascade={"strategy": "tp2", "num_cores": 2, "tp_width": 2,
                                  "core_layers": [[0, cfg.num_hidden_layers]] * 2,
@@ -1488,6 +1557,7 @@ def _export_tp2_bundle(model, out_dir: Path, targets, *, use_opcompiler: bool,
                 calibration_inputs=calibration.head_inputs if kind == "head" else None)
             entry["directory"] = str(directory)
             entry["generation_digest"] = digest
+            entry["decode_rows"] = 1
             entry["shard_range"] = shard_range(cfg, kind, core)
             manifest["graphs"] = [g for g in manifest["graphs"]
                                   if (g["stage"], g["layer_id"], g["shard_kind"])

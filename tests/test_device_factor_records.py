@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import json
 import sys
 from pathlib import Path
@@ -252,8 +253,10 @@ def test_lane_configs_share_the_baseline_records():
     """in256全档共用基线记录；其他prompt窗口另按各自sidecar标定。"""
     records = {name: factors for name, factors in _lane_configs(TUNE_DIR).items()
                if "_in256_" in str(yaml.safe_load(
-                   (TUNE_DIR / name).read_text())["simulation"]["vendor_phase_file"])}
-    assert len(records) == 54
+                   (TUNE_DIR / name).read_text())["simulation"]["vendor_phase_file"])
+               and not re.search(r"_pp1_b\d+\.json$", str(yaml.safe_load(
+                   (TUNE_DIR / name).read_text())["simulation"]["vendor_phase_file"]))}
+    assert len(records) == 53
     baseline = records["phase_bench_baseline.yaml"]
     for name, factors in records.items():
         assert factors == baseline, name
@@ -270,3 +273,45 @@ def test_baseline_records_are_self_consistent():
         assert record["factor"] == pytest.approx(
             record["device_cycles"] / (record["analyzer_replicas"]
                                        * record["analyzer_cycles"]))
+
+
+def test_every_vendor_lane_covers_active_stages_of_its_table():
+    """每条挂厂商代价表的泳道都要给代价表的全部活跃档位登记匹配记录。
+
+    派生合批表同时有 decode 与 prefill 两档；漏掉哪一档，模拟器都会静默
+    按 1.0 缩放，合批泳道的预填充时延因此失真。
+    """
+    for name, factors in _lane_configs(TUNE_DIR).items():
+        simulation = yaml.safe_load(
+            (TUNE_DIR / name).read_text())["simulation"]
+        table_path = (TUNE_DIR / simulation["vendor_phase_file"]).resolve()
+        table = json.loads(table_path.read_text())
+        staged = {
+            item["stage"]: item
+            for item in table["provenance"]["staged_profiles"]
+            if item.get("stage") in ("decode", "prefill")
+        }
+        totals = {}
+        for phase in table["vendor_phases"].values():
+            stage = phase.get("stage")
+            totals[stage] = totals.get(stage, 0.0) + float(
+                phase.get("engine_cycles") or 0.0)
+        active = sorted(stage for stage in staged if stage in totals)
+        assert active, name
+        for stage in active:
+            assert stage in factors, f"{name} 缺少 {stage} 档记录"
+            record = factors[stage]
+            assert record["shape"] == staged[stage]["shape"], (
+                name, stage, record["shape"], staged[stage]["shape"])
+            assert record["analyzer_cycles"] == pytest.approx(
+                totals[stage]), (name, stage)
+            assert record["m1_sha256"] == staged[stage]["profile_json"][
+                "sha256"], (name, stage)
+            source = record.get("calibration_source")
+            if source is not None:
+                assert source["factor"] == pytest.approx(record["factor"]), (
+                    name, stage)
+                assert source["factor"] == pytest.approx(
+                    source["device_cycles"]
+                    / (source["analyzer_replicas"]
+                       * source["analyzer_cycles"])), (name, stage)

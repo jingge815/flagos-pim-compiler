@@ -395,6 +395,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "一个包内只允许一种窗口")
     parser.add_argument("--strategy", choices=("single", "pp2", "tp2"),
                         default="single", help="级联切分策略")
+    parser.add_argument("--ceva-decode-rows", type=int, default=1,
+                        help="合批解码图的查询行数 G，默认 1（单行行为不变）；"
+                             "大于 1 时仅解码层改用 G 行契约并跳过厂商对齐，"
+                             "输出头不支持 G 行导出")
     # 旧的自研 prepare_out 支线已删除，net.ini 由厂商 GC/L2A 生成。
     parser.add_argument("--orchestrate", action="store_true",
                         help=argparse.SUPPRESS)
@@ -423,6 +427,10 @@ def main() -> int:
                          "多核用 pp2/tp2")
         if args.strategy == "tp2" and args.ceva_max_seq != 1024:
             parser.error("--strategy tp2 只支持 --ceva-max-seq 1024 编译窗口")
+        if args.ceva_decode_rows < 1:
+            parser.error("--ceva-decode-rows 必须是正整数")
+        if args.strategy == "tp2" and args.ceva_decode_rows != 1:
+            parser.error("--strategy tp2 不支持 --ceva-decode-rows")
         return _main_ceva(args)
 
     from contracts.compile_slots import CompileSlots
@@ -535,7 +543,8 @@ def _main_ceva(args) -> int:
                                        use_opcompiler=args.use_opcompiler,
                                        strategy=None if args.strategy == "single"
                                        else args.strategy,
-                                       max_seq=args.ceva_max_seq)
+                                       max_seq=args.ceva_max_seq,
+                                       decode_rows=args.ceva_decode_rows)
     print(f"清单: {manifest}")
     return 0
 

@@ -269,8 +269,10 @@ def _dq_specs(gm: GraphModule, nodes: list[Node], extra: dict | None = None,
             numel, group = slots.dq_layout(
                 last, is_attention_scores=spec.is_attention_scores,
                 group_size=spec.group_size)
-            # 一行是一个 token；prefill 一张图量化 `tokens` 行（与 GML 的 original_shape 同源）。
-            spec = replace(spec, numel=numel * slots.tokens, group_size=group)
+            # 每帧 tokens 行、共 batch_rows 帧（与 GML 的 original_shape 同源）。
+            spec = replace(
+                spec, numel=numel * slots.tokens * slots.batch_rows,
+                group_size=group)
         specs[node_id] = spec
     if extra:
         specs.update(extra)
@@ -311,6 +313,25 @@ def _exit_slot_key(exits: list[Node]) -> Callable[[Node], tuple]:
     return lambda n: (*role(n), n.node_id)
 
 
+def _io_shape_from_edge(dims: str, rank) -> list[int]:
+    """把四维边形状按原始 rank 还原；三维激活去掉 maps 维，保留帧轴。"""
+    parts = [int(p) for p in dims.split("x")]
+    if rank is not None and int(rank) == 3 and len(parts) == 4:
+        if parts[1] != 1:
+            raise ValueError(
+                f"三维输入边形状 {dims} 的 maps 维不是 1，无法还原")
+        return [parts[0], parts[2], parts[3]]
+    if rank is not None and len(parts) > int(rank):
+        extra = len(parts) - int(rank)
+        if all(p == 1 for p in parts[:extra]):
+            parts = parts[extra:]
+        else:
+            raise ValueError(
+                f"边形状 {dims} 去不掉 {extra} 维：被去掉的维不是 1，"
+                "说明 pim_io_rank 与边不是同一个张量")
+    return parts
+
+
 def write_io_info(artifact: GmlArtifact, out_dir: Path) -> Path:
     """按参考口径写 `IO_info.txt`：图级入口/出口的 node_id、dtype、shape、size。
 
@@ -337,17 +358,7 @@ def write_io_info(artifact: GmlArtifact, out_dir: Path) -> Path:
         if not dims:
             raise ValueError(
                 f"缓冲节点 {node.node_id} 没有边，写不出 IO_info 的 shape")
-        parts = [int(p) for p in dims.split("x")]
-        # 边被左补过维，这里按原始 rank 去掉多补的那几个 1。
-        rank = node.fields.get("pim_io_rank")
-        if rank is not None and len(parts) > int(rank):
-            extra = len(parts) - int(rank)
-            if any(p != 1 for p in parts[:extra]):
-                raise ValueError(
-                    f"缓冲节点 {node.node_id} 的边形状 {dims} 去不掉 {extra} 维："
-                    f"被去掉的维不是 1，说明 pim_io_rank 与边不是同一个张量")
-            parts = parts[extra:]
-        return parts
+        return _io_shape_from_edge(dims, node.fields.get("pim_io_rank"))
 
     def scale_of(node: Node, side: str) -> "np.float32":
         """这个 I/O 缓冲的 sf：等于它对应节点的 `output_sf`。
@@ -577,8 +588,9 @@ def write_runtime_files(
         # 变 -0.0、phase1 全 1.0、phase2 = 组长，那是「没算」而不是算出来的，
         # 与 `_dq_source` 同一类问题（设计 3.3 的判定原则）。
         if node.fields.get("op_type") == "Softmax":
-            softmax_numel = slots.seq * slots.tokens if rewrite else elements_between.get(
-                (sources.get(0), node.node_id), 1)
+            softmax_numel = (slots.seq * slots.tokens * slots.batch_rows
+                             if rewrite else elements_between.get(
+                                 (sources.get(0), node.node_id), 1))
             # prefill 一张图有 tokens 行，每行 seq 宽，逐行归约（与 rewrite 时的槽位同源）。
             write_softmax_phases(
                 files, node.node_id,
@@ -748,7 +760,7 @@ def write_runtime_files(
                     elif slot == 2:
                         count = slots.kv_new_elems
                 elif op == "Mask" and slot == 1 and rewrite:
-                    count = slots.seq * slots.tokens
+                    count = slots.seq * slots.tokens * slots.batch_rows
                 declared = node.fields.get(
                     f"{key}_dtype" if slot is None
                     else f"input_buffer_{slot}_dtype",

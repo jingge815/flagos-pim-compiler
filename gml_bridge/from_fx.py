@@ -425,17 +425,18 @@ def _split_out_dims(producer: FxNode, consumer: FxNode, emittable: set,
 
     三个 Split（Q/K/V）在 GML 里都叫 Split，只能靠消费者的角色和槽位区分。
     Q 是 QKᵀ 的左操作数，K 是右操作数（走权重通路，形状是转置后的），
-    V 是 PV 的右操作数。
+    V 是 PV 的右操作数；合批解码把组大小放首维帧轴。
     """
     HD, S, T = slots.head_dim, slots.seq, slots.tokens
+    F = slots.batch_rows
     role = consumer.meta.get(HEAD_ROLE_META_KEY)
     inputs = _tensor_inputs(consumer, emittable)
     left = bool(inputs) and inputs[0] is producer
     if role == ROLE_MATMUL_QK:
-        return f"1x1x{T}x{HD}" if left else f"1x1x{HD}x{S}"
+        return f"{F}x1x{T}x{HD}" if left else f"{F}x1x{HD}x{S}"
     if role == ROLE_MATMUL_PV:
-        return f"1x1x{T}x{HD}" if left else f"1x1x{S}x{HD}"
-    return f"1x1x{T}x{HD}"
+        return f"{F}x1x{T}x{HD}" if left else f"{F}x1x{S}x{HD}"
+    return f"{F}x1x{T}x{HD}"
 
 
 def _slot_dims(op_type: str | None, role, slots: CompileSlots,
@@ -447,22 +448,22 @@ def _slot_dims(op_type: str | None, role, slots: CompileSlots,
 
     decode 参考里 **token 轴恒为 1**，1024 只属于 KV 长度轴：hidden 是
     `1x1x1x4096`，单头 Q 是 `1x1x1x128`，K/V cache 才是 `1x32x1024x128`。
-    把导出 seq_len 换成 `slots.seq` 会让激活边按 1024 个 token 分配缓冲
-    （实测 `input_buffer_*` 一族 270MB vs 参考 21.6MB）。
+    合批解码把组大小 G 放首维帧轴，头数保持 nh。
     """
     HD, S, nh, T = slots.head_dim, slots.seq, slots.heads, slots.tokens
+    F = slots.batch_rows
     if rewrite:
         if role == ROLE_MATMUL_QK:
-            return f"1x1x{T}x{S}"
+            return f"{F}x1x{T}x{S}"
         if role in (ROLE_MASK, ROLE_SOFTMAX):
-            return f"1x1x{T}x{S}"
+            return f"{F}x1x{T}x{S}"
         if role == ROLE_MATMUL_PV:
-            return f"1x1x{T}x{HD}"
+            return f"{F}x1x{T}x{HD}"
         if op_type == "KV_Cache_DMA":
-            return f"1x{nh}x{S}x{HD}"
+            return f"{F}x{nh}x{S}x{HD}"
         # K 路 RoPE 参考是 `1x1x32x128`（头轴在倒数第二），不是 `1x32x1x128`。
         if op_type == "Llama2Activation":
-            return f"1x{T}x{nh}x{HD}"
+            return f"{F}x{slots.tokens}x{nh}x{HD}"
         if fallback:
             return _decode_dims(fallback, export_seq, slots)
     if not fallback:
@@ -482,7 +483,8 @@ def _decode_dims(dims: str, export_seq: int | None,
     token 轴，下标 1 若等于 heads 也不是。排除后仍剩多于一处就只做补维：
     换错一维得到的是形状对、语义错的声明，不如留着让参考对比发现。
 
-    补四维是参考口径：`1x4096` / `1x1x4096` 都写成 `1x1x1x4096`。
+    三维激活 `[B,T,H]` 按 GML 帧轴口径写成 `B x 1 x T x H`：合批解码的
+    `[G,1,H]` 变成 `Gx1x1xH`，prefill 的 `[1,T,H]` 变成 `1x1xTxH`。
     """
     parts = [int(p) for p in dims.split("x")]
     if export_seq is not None:
@@ -496,9 +498,21 @@ def _decode_dims(dims: str, export_seq: int | None,
         if len(hits) == 1:
             # prefill 的查询轴就是导出长度（`slots.tokens`），保留不压成 1。
             parts[hits[0]] = slots.tokens if slots.tokens == export_seq else 1
+    if len(parts) == 3:
+        return f"{parts[0]}x1x{parts[1]}x{parts[2]}"
     while len(parts) < 4:
         parts.insert(0, 1)
     return "x".join(str(p) for p in parts)
+
+
+def _dq_rewrite_shapes(slots: CompileSlots, dq_numel: int, dq_group: int
+                       ) -> tuple[str, str, str]:
+    """DQ 落盘尺寸的三个声明：首维是帧数，第三维是每帧查询行数。"""
+    lead = (slots.batch_rows, 1, slots.tokens)
+    original = _shape_literal(lead + (dq_numel,))
+    grouped = _shape_literal(lead + (dq_numel // dq_group, dq_group))
+    out_dims = "x".join(str(x) for x in lead + (dq_numel,))
+    return original, grouped, out_dims
 
 
 def _rewrite_seq_axis(dims: str, export_seq: int | None,
@@ -1353,7 +1367,7 @@ def convert(
                 names.port_node_id_key("output", 0): reader_id,
             }
             gml_nodes.append(Node(cache_id, cache_fields))
-            cache_dims = (f"1x{slots.heads}x{slots.seq}x{slots.head_dim}"
+            cache_dims = (f"{slots.batch_rows}x{slots.heads}x{slots.seq}x{slots.head_dim}"
                           if rewrite_dims else "1x1x1x1")
             edges.append(Edge(cache_id, reader_id, cache_dims))
             kv_cache_of[dma] = (cache_id, pos_id)
@@ -1389,7 +1403,7 @@ def convert(
                 names.port_node_id_key("input", 0): dma_id,
                 "input_count": 1,
             }))
-            cache_dims = (f"1x{slots.heads}x{slots.seq}x{slots.head_dim}"
+            cache_dims = (f"{slots.batch_rows}x{slots.heads}x{slots.seq}x{slots.head_dim}"
                           if rewrite_dims else "1x1x1x1")
             edges.append(Edge(dma_id, out_id, cache_dims))
 
@@ -1886,11 +1900,8 @@ def convert(
                 dq_numel, dq_group = slots.dq_layout(
                     last, is_attention_scores=dq_spec.is_attention_scores,
                     group_size=dq_spec.group_size)
-                T = slots.tokens
-                fields["original_shape"] = _shape_literal((1, 1, T, dq_numel))
-                fields["output_shape_by_group"] = _shape_literal(
-                    (1, 1, T, dq_numel // dq_group, dq_group))
-                dq_out_shape = f"1x1x{T}x{dq_numel}"
+                fields["original_shape"], fields["output_shape_by_group"], \
+                    dq_out_shape = _dq_rewrite_shapes(slots, dq_numel, dq_group)
             else:
                 shape = _shape_tuple_of(node.args[0]) if node.args else None
                 if shape is not None:
@@ -2011,7 +2022,8 @@ def convert(
         if rope is not None:
             is_dq = op_type == "Llama2ActivationDQ"
             fields.update(hw_table.rope_fields(dq=is_dq))
-            fields["num_heads"] = str(_head_count_of(node))
+            fields["num_heads"] = str(
+                slots.heads if rewrite_dims else _head_count_of(node))
             if is_dq:
                 fields["rtl_version"] = rtl_version
                 fields["dq_contraction"] = 1
@@ -2047,8 +2059,8 @@ def convert(
                 # `output_sf` 等字段跟着变）。收集到局部 dict 里返回，序列化就是
                 # 纯函数。
                 from graph.quant_pass import DynamicScalingSpec
-                numel = (slots.hidden * slots.tokens if rewrite_dims
-                         else (_numel_of_fx(node) or 128))
+                numel = (slots.hidden * slots.tokens * slots.batch_rows
+                         if rewrite_dims else (_numel_of_fx(node) or 128))
                 extra_dq_specs[node_id] = DynamicScalingSpec(
                     group_size=128, numel=numel,
                     is_attention_scores=False)
@@ -2217,7 +2229,7 @@ def convert(
         if ROPE_META_KEY in node.meta:
             out_node = next((u for u in node.users
                              if u.meta.get(ABSORBED_META_KEY)
-                             and u.target is torch.ops.aten.transpose.int), node)
+                             and u.target in _LAYOUT_TARGETS), node)
         shape = dq_out_shape or _slot_dims(
             op_type, role, slots, _shape_of(out_node), rewrite=rewrite_dims,
             export_seq=export_seq)
@@ -2226,7 +2238,7 @@ def convert(
             # KV 写回的**新值槽**（槽 2）落盘的是 1 个 token 的 nh×hd
             # （参考 `input_buffer_2` 边是 `1x32x1x128`、文件 4096 字节）。
             if rewrite_dims and KV_DMA_META_KEY in consumer.meta:
-                dims = f"1x{slots.heads}x1x{slots.head_dim}"
+                dims = f"{slots.batch_rows}x{slots.heads}x1x{slots.head_dim}"
             # K 路：参考在 KV DMA 与 Split 之间有一个 Transpose，把
             # `1x32x1024x128` 转成 `1x32x128x1024` 再切。我方把转置折进了
             # Split，入边仍是未转置的缓存平面。元素数相同，尺寸检查看不见。
@@ -2235,7 +2247,7 @@ def convert(
                   and consumer.meta.get(SPLIT_META_KEY) is not None
                   and node.meta.get(KV_DMA_META_KEY) is not None
                   and node.meta[KV_DMA_META_KEY].is_key):
-                dims = f"1x{slots.heads}x{slots.head_dim}x{slots.seq}"
+                dims = f"{slots.batch_rows}x{slots.heads}x{slots.head_dim}x{slots.seq}"
             # Split 的 32 路出边按消费者角色分三份：Q / Kᵀ / V。
             # 三个 Split 共用一个 op_type，按生产者形状改写会把 96 条边
             # 全写成 KV cache 全量（`1x32x1024x128`），参考是
@@ -2267,7 +2279,7 @@ def convert(
 
 
 _LAYOUT_TARGETS = (torch.ops.aten.transpose.int, torch.ops.aten.permute.default,
-                   torch.ops.aten.view.default)
+                   torch.ops.aten.view.default, torch.ops.aten.reshape.default)
 
 
 def _layout_chain(node) -> list:
@@ -2627,7 +2639,7 @@ def _semantic_gml_name(op_type, fx_node, node_id, weight_param, role) -> str | N
     # 不改最终产物；TP 分片路径跳过 vendor 对齐，缺后缀会让 GC 的 test_app
     # 认不出 params 绑定（实测 attn 分片 GC 失败、补后缀口径与厂商一致）。
     import re as _re
-    if _re.fullmatch(r"mha_(batch_matmul1|batch_matmul2|mask|softmax)_head\d+",
+    if _re.fullmatch(r"mha_(batch_matmul1|batch_matmul2|masking|softmax)_head\d+",
                      fx_node.name):
         return f"{fx_node.name}_qidx{qidx}_params_{node_id}"
     if role in _ROLE_OP_TYPES:

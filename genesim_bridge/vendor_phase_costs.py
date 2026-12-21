@@ -69,10 +69,11 @@ def extract_stage_shape(gml_text: str) -> Dict[str, Any]:
     """从实测子图 gml 提取该档的编译形状身份（round04 问题1）。
 
     锚点是 dynamic_quantization 节点：它们携带 original_shape 与输入精度。
-    query_tokens 取各 DQ 形状第 3 维的公共值（decode=1、prompt=编译长度）；
-    kv_slots 取出现次数最多的形状族末维（逐头注意力张量按窗口容量取形，
-    32 头使它成为多数族）；dtype 取 DQ 的 output_buffer_dtype，即量化后的
-    激活类型，W4A8 为 int8。提不出唯一身份直接抛——无形状的代价不允许进入消费链。
+    query_tokens 取各 DQ 形状查询轴的最大值：单行与预填充查询轴在第 3 维
+    （dims[2]），合批解码的帧轴在第 1 维（dims[0]），逐头注意力 DQ 仍按
+    单行 1 记；kv_slots 取出现次数最多的形状族末维（逐头注意力张量按窗口容量
+    取形，32 头使它成为多数族）；dtype 取 DQ 的 output_buffer_dtype，即量化后
+    的激活类型，W4A8 为 int8。提不出唯一身份直接抛——无形状的代价不允许进入消费链。
     """
     families: Dict[Tuple[int, ...], int] = {}
     query_values: set = set()
@@ -96,14 +97,15 @@ def extract_stage_shape(gml_text: str) -> Dict[str, Any]:
                     f"DQ 节点 original_shape {value!r} 不是 4 维，无法提取"
                     "形状身份")
             families[dims] = families.get(dims, 0) + 1
-            query_values.add(dims[2])
+            query_values.add(max(dims[0], dims[2]))
         elif in_dq and key == "output_buffer_dtype" and dtype is None:
             dtype = value
     if not families or not query_values or dtype is None:
         raise RuntimeError(
             "gml 里找不到带 original_shape 的 dynamic_quantization 节点，"
             "无法提取编译形状身份（query_tokens/kv_slots/dtype）。")
-    if len(query_values) != 1:
+    nontrivial = {value for value in query_values if value > 1}
+    if len(nontrivial) > 1:
         raise RuntimeError(
             f"DQ 节点的查询长度不一致 {sorted(query_values)}：同一子图只能"
             "有一个编译 Tq，形状身份有歧义。")
@@ -113,7 +115,7 @@ def extract_stage_shape(gml_text: str) -> Dict[str, Any]:
             f"DQ 形状族出现次数并列 {families}：无法唯一定位逐头注意力族"
             "（kv_slots），形状身份有歧义。")
     kv_slots = max(families, key=lambda dims: families[dims])[3]
-    return {"query_tokens": query_values.pop(), "kv_slots": kv_slots,
+    return {"query_tokens": max(query_values), "kv_slots": kv_slots,
             "dtype": dtype}
 
 

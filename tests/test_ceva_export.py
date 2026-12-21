@@ -2360,6 +2360,8 @@ def test_tp2_bundle_flow(tmp_path, monkeypatch) -> None:
         assert len(manifest["graphs"]) == 9 and len(keys) == 9
         assert ("lm_head", None, "head") in keys
         assert manifest["complete"] is True
+        assert manifest["decode_rows"] == 1
+        assert {g["decode_rows"] for g in manifest["graphs"]} == {1}
         assert manifest["cascade"]["strategy"] == "tp2"
         # 分片区间随核号互补（round03 问题5）：校验层据此核对宽度之和等于全宽
         for g in manifest["graphs"]:
@@ -2637,3 +2639,438 @@ def test_tp2_attn_shard_decode_matches_full() -> None:
     # 两核各写自己头组的 cache 行，拼接等于整层 decode 的 cache 更新
     torch.testing.assert_close(torch.cat(k_outs, dim=1), ref_k, rtol=1e-4, atol=1e-5)
     del full_out
+
+
+# ---- G 行合批解码（设计 4.8） ----
+
+
+def test_batched_decode_layer_matches_per_request_decode() -> None:
+    """G 行合批解码与逐条 DecodeLayer 等价：组大小走标准 batch 维。"""
+    import torch
+
+    from gml_bridge.ceva import DecodeLayer
+
+    model = _small_llama()
+    layer = model.model.layers[0]
+    S, nh, hd, G = 16, 4, 16, 3
+    torch.manual_seed(4)
+    hidden = torch.randn(G, 1, 64)
+    cos0, sin0 = _vendor_rope(model, [5])
+    cos = cos0.expand(G, 1, 1, hd).contiguous()
+    sin = sin0.expand(G, 1, 1, hd).contiguous()
+    key = torch.randn(G, nh, S, hd)
+    value = torch.randn(G, nh, S, hd)
+    position = torch.full((3, 1, nh, 1), 5, dtype=torch.int16)
+    mask = torch.full((G, 1, 1, S), torch.finfo(torch.float32).min)
+    mask[..., :6] = 0
+
+    batched = DecodeLayer(layer)
+    h_out, key_out, value_out = batched(
+        hidden, cos, sin, key.clone(), position, mask, value.clone())
+    single = DecodeLayer(layer)
+    for row in range(G):
+        h1, k1, v1 = single(
+            hidden[row:row + 1], cos[row:row + 1], sin[row:row + 1],
+            key[row:row + 1].clone(), position, mask[row:row + 1],
+            value[row:row + 1].clone())
+        torch.testing.assert_close(
+            h_out[row:row + 1], h1, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(
+            key_out[row:row + 1], k1, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(
+            value_out[row:row + 1], v1, rtol=1e-4, atol=1e-5)
+
+
+def test_batched_decode_spec_io() -> None:
+    """G 行契约：帧轴是首维，注意力缓存为 G×nh×S×hd，头数保持 nh。"""
+    from contracts.compile_slots import CompileSlots
+    from gml_bridge.ceva import BOUNDARY_NAMES, batched_decode_spec
+
+    model = _small_llama()
+    slots = CompileSlots.from_config(model.config, max_seq=16)
+    spec = batched_decode_spec("decode", 0, rows=3, slots=slots)
+    assert spec.stage == "decode" and spec.layer_id == 0
+    assert spec.query_tokens == 3
+    assert spec.slots.tokens == 1 and spec.slots.batch_rows == 3
+    assert spec.shard_kind is None
+    assert spec.runtime_dir == Path(__file__).resolve().parent.parent / "gml_bridge"
+    inputs = {b.name: b for b in spec.io if b.direction == "input"}
+    assert set(inputs) == set(BOUNDARY_NAMES["decode"].values())
+    assert inputs["nprm_0_i0"].shape == (3, 1, slots.hidden)
+    assert inputs["nprm_0_i3"].shape == (
+        3, slots.heads, slots.seq, slots.head_dim)
+    assert inputs["nprm_0_i1"].shape == inputs["nprm_0_i3"].shape
+    assert inputs["nprm_0_i4"].shape == (3, 1, slots.heads, 1)
+    assert inputs["nprm_0_i4"].dtype == "int16"
+    assert inputs["nprm_0_i3"].dtype == "int8"
+    assert inputs["nprm_0_i1"].dtype == "int8"
+    assert inputs["nprm_0_i15"].shape == (3, 1, 1, slots.seq)
+    assert inputs["nprm_0_i9"].shape == (3, 1, 1, slots.head_dim)
+    outs = {b.label: b for b in spec.io if b.direction == "output"}
+    assert outs["output"].shape == (3, 1, slots.hidden)
+    assert outs["key_cache_out"].shape == (
+        3, slots.heads, slots.seq, slots.head_dim)
+    assert outs["key_cache_out"].dtype == "int8"
+    assert outs["value_cache_out"].dtype == "int8"
+
+    with pytest.raises(ValueError):
+        batched_decode_spec("lm_head", None, rows=3, slots=slots)
+    with pytest.raises(ValueError):
+        batched_decode_spec("decode", 0, rows=0, slots=slots)
+    with pytest.raises(ValueError):
+        batched_decode_spec("prefill", 0, rows=2, slots=slots)
+
+
+def test_stage_module_batched_decode_export() -> None:
+    """_stage_module 按查询行数选合批层，G 行解码图能导出且数值不变。"""
+    import torch
+
+    from contracts.compile_slots import CompileSlots
+    from gml_bridge.ceva import (
+        DecodeLayer, _stage_module, batched_decode_spec,
+    )
+
+    model = _small_llama()
+    slots = CompileSlots.from_config(model.config, max_seq=16)
+    spec = batched_decode_spec("decode", 0, rows=2, slots=slots)
+    module, args = _stage_module(model, spec)
+    assert isinstance(module, DecodeLayer)
+    assert args[0].shape == (2, 1, slots.hidden)
+    gm, _ = _fused(module, args)
+    expected = module(*args)
+    for got, want in zip(gm(*args), expected):
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+
+
+def test_cli_ceva_decode_rows_default() -> None:
+    """--ceva-decode-rows 缺省 1，显式给出时原样进入参数表。"""
+    from scripts.export_gml import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(["--ceva-reference", "/r", "--stage", "decode",
+                              "--layer-index", "0", "--out-dir", "/tmp/x"])
+    assert args.ceva_decode_rows == 1
+    args = parser.parse_args(["--ceva-reference", "/r", "--stage", "decode",
+                              "--layer-index", "0", "--out-dir", "/tmp/x",
+                              "--ceva-decode-rows", "16"])
+    assert args.ceva_decode_rows == 16
+
+
+def test_cli_ceva_decode_rows_help_states_decode_only() -> None:
+    """--ceva-decode-rows 帮助文本说明只改解码层且不支持输出头 G 行导出。"""
+    from scripts.export_gml import build_parser
+
+    action = next(item for item in build_parser()._actions
+                  if item.dest == "ceva_decode_rows")
+    assert "仅解码层" in action.help
+    assert "输出头不支持" in action.help
+    assert "解码与输出头" not in action.help
+
+
+def test_export_ceva_bundle_decode_rows_uses_batched_spec(
+    monkeypatch, tmp_path,
+) -> None:
+    """decode_rows 大于 1 时解码改用 G 行契约并跳过厂商对齐。"""
+    from gml_bridge import ceva
+
+    model = _small_llama()
+    recorded = []
+
+    def fake_export(model, spec, out_dir, **kwargs):
+        recorded.append((spec.stage, spec.layer_id, spec.query_tokens,
+                         kwargs.get("vendor_align", True)))
+        return {"stage": spec.stage, "layer_id": spec.layer_id,
+                "shard_kind": spec.shard_kind, "files": []}
+
+    class _Calibration:
+        kv = ()
+        head_inputs = ()
+
+        def scales_for(self, layer_id):
+            return None
+
+    from contracts.ceva import CevaGraphSpec
+
+    monkeypatch.setattr(ceva, "export_ceva_graph", fake_export)
+    monkeypatch.setattr(ceva, "bundle_complete", lambda *a, **k: True)
+    monkeypatch.setattr(
+        ceva, "load_ceva_spec",
+        lambda ref, stage, layer_id, slots: CevaGraphSpec(
+            stage=stage, layer_id=layer_id,
+            query_tokens=slots.seq if stage == "prefill" else 1,
+            slots=slots, version="test", io=(), runtime_dir=Path(".")))
+    ceva.export_ceva_bundle(
+        model, tmp_path / "ref", tmp_path / "out",
+        [("decode", 0), ("prefill", 0)],
+        use_opcompiler=False, calibration=_Calibration(), decode_rows=2,
+        max_seq=16, log=lambda *_: None,
+    )
+    assert recorded == [
+        ("decode", 0, 2, False),
+        ("prefill", 0, 16, True),
+    ]
+
+
+def test_export_ceva_bundle_rejects_batched_lm_head(tmp_path) -> None:
+    """输出头不计入厂商相位代价，G行合批包拒绝包含 lm_head。"""
+    from gml_bridge import ceva
+
+    model = _small_llama()
+    with pytest.raises(ValueError, match="lm_head"):
+        ceva.export_ceva_bundle(
+            model, tmp_path / "ref", tmp_path / "out",
+            [("decode", 0), ("lm_head", None)],
+            use_opcompiler=False, decode_rows=2, max_seq=16,
+            log=lambda *_: None,
+        )
+
+
+def test_bundle_generation_identity_includes_decode_rows(monkeypatch, tmp_path) -> None:
+    """合批解码行数属于包级身份：混行数部分重导必须拒绝，同组大小可续导。"""
+    import json
+
+    from gml_bridge import ceva
+    from contracts.ceva import CevaGraphSpec
+
+    model = _small_llama()
+
+    class _Calibration:
+        kv = ()
+        head_inputs = ()
+
+        def scales_for(self, layer_id):
+            return None
+
+    def fake_export(model, spec, out_dir, **kwargs):
+        return {"stage": spec.stage, "layer_id": spec.layer_id,
+                "shard_kind": spec.shard_kind, "files": []}
+
+    def fake_load(ref, stage, layer_id, slots):
+        return CevaGraphSpec(
+            stage=stage, layer_id=layer_id,
+            query_tokens=slots.seq if stage == "prefill" else 1,
+            slots=slots, version="test", io=(), runtime_dir=Path("."))
+
+    monkeypatch.setattr(ceva, "export_ceva_graph", fake_export)
+    monkeypatch.setattr(ceva, "bundle_complete", lambda *a, **k: True)
+    monkeypatch.setattr(ceva, "load_ceva_spec", fake_load)
+    out = tmp_path / "out"
+    ref = tmp_path / "ref"
+    cal = _Calibration()
+
+    ceva.export_ceva_bundle(
+        model, ref, out, [("decode", 0)], use_opcompiler=False,
+        calibration=cal, decode_rows=2, max_seq=16, log=lambda *_: None)
+    manifest = json.loads((out / "bundle.json").read_text())
+    assert manifest["decode_rows"] == 2
+    assert manifest["graphs"][0]["decode_rows"] == 2
+
+    # 同一目录再导 1 行图：不同组大小的图不能混进同一个包。
+    with pytest.raises(ValueError, match="生成口径|decode_rows|行数"):
+        ceva.export_ceva_bundle(
+            model, ref, out, [("prefill", 0)], use_opcompiler=False,
+            calibration=cal, decode_rows=1, max_seq=16, log=lambda *_: None)
+
+    # 同组大小可局部续导，清单顶层与逐图都显式记录行数。
+    ceva.export_ceva_bundle(
+        model, ref, out, [("prefill", 0)], use_opcompiler=False,
+        calibration=cal, decode_rows=2, max_seq=16, log=lambda *_: None)
+    manifest = json.loads((out / "bundle.json").read_text())
+    assert manifest["decode_rows"] == 2
+    assert {g["decode_rows"] for g in manifest["graphs"]} == {2}
+
+    # 摘要必须区分组大小；缺省 decode_rows 等价于单行。
+    d1 = ceva.generation_digest(
+        model, cal, revision="r", opcompiler="o", use_opcompiler=False,
+        max_seq=16, decode_rows=1)
+    assert d1 == ceva.generation_digest(
+        model, cal, revision="r", opcompiler="o", use_opcompiler=False,
+        max_seq=16)
+    assert d1 != ceva.generation_digest(
+        model, cal, revision="r", opcompiler="o", use_opcompiler=False,
+        max_seq=16, decode_rows=2)
+
+    # 旧图记录与本次行数不一致时，即使摘要被手改成相同也必须拒绝。
+    prefill_graph = next(g for g in manifest["graphs"]
+                         if g["stage"] == "prefill")
+    prefill_graph["decode_rows"] = 1
+    (out / "bundle.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="decode_rows|行数"):
+        ceva.export_ceva_bundle(
+            model, ref, out, [("decode", 0)], use_opcompiler=False,
+            calibration=cal, decode_rows=2, max_seq=16, log=lambda *_: None)
+
+
+def test_batched_decode_export_keeps_key_and_value_dma() -> None:
+    """G 行解码图的 K 经 reshape 进 cache 更新，仍要认出 key 侧 DMA 与 key 出口。"""
+    import torch
+
+    from contracts.compile_slots import CompileSlots
+    from contracts.graph_meta import KV_DMA_META_KEY
+    from gml_bridge.ceva import _stage_module, batched_decode_spec
+    from gml_bridge.export import serialize_gml
+
+    model = _small_llama()
+    slots = CompileSlots.from_config(model.config, max_seq=16)
+    spec = batched_decode_spec("decode", 0, rows=2, slots=slots)
+    module, args = _stage_module(model, spec)
+    gm, report = _fused(module, args)
+    keys = sorted(bool(n.meta[KV_DMA_META_KEY].is_key)
+                  for n in gm.graph.nodes if KV_DMA_META_KEY in n.meta)
+    assert keys == [False, True]
+    artifact = serialize_gml(gm, report)
+    labels = {n.fields.get("label") for n in artifact.nodes}
+    assert {"in_key_cache", "in_value_cache",
+            "key_cache_out", "value_cache_out"} <= labels
+
+
+def test_batched_decode_keeps_head_nodes_and_frames_batch() -> None:
+    """合批解码保持 nh 个逐头节点，组大小只在帧轴，缓存为 G×nh×S×hd。"""
+    import torch
+
+    from contracts.compile_slots import CompileSlots
+    from gml_bridge.ceva import (
+        _stage_module, apply_vendor_conventions, batched_decode_spec,
+    )
+    from gml_bridge.export import serialize_gml
+
+    model = _small_llama()
+    slots = CompileSlots.from_config(model.config, max_seq=16)
+    spec = batched_decode_spec("decode", 0, rows=2, slots=slots)
+    module, args = _stage_module(model, spec)
+    gm, report = _fused(module, args)
+    artifact = serialize_gml(gm, report)
+    heads = slots.heads
+    apply_vendor_conventions(artifact.nodes, artifact.edges,
+                             stage="decode", heads=heads)
+    mha = [n for n in artifact.nodes
+           if str(n.fields.get("label", "")).startswith("mha_batch_matmul1_head")]
+    assert len(mha) == heads
+    assert all(n.fields.get("group_attention_data_num") == str(heads)
+               for n in mha)
+    assert max(int(str(n.fields.get("label")).split("_head")[1].split("_")[0])
+               for n in mha) == heads - 1
+
+
+def test_batched_decode_dims_put_group_on_frames_axis() -> None:
+    """合批解码把组大小放 GML 帧轴：激活 Gx1x1xD，四维张量首维是帧数。"""
+    import torch
+
+    from contracts.compile_slots import CompileSlots
+    from gml_bridge.from_fx import _boundary_dims, _decode_dims
+    from torch.fx import Graph
+
+    slots = CompileSlots(hidden=4096, intermediate=11008, head_dim=128,
+                         seq=1024, heads=32, tokens=1, batch_rows=2)
+    assert _decode_dims("2x1x4096", 1, slots) == "2x1x1x4096"
+    assert _decode_dims("2x1x11008", 1, slots) == "2x1x1x11008"
+    assert _decode_dims("2x1x32x128", 1, slots) == "2x1x32x128"
+    assert _decode_dims("2x1x1x128", 1, slots) == "2x1x1x128"
+    single = CompileSlots(hidden=4096, intermediate=11008, head_dim=128,
+                          seq=1024, heads=32, tokens=1)
+    assert _decode_dims("1x1x4096", 1, single) == "1x1x1x4096"
+    graph = Graph()
+    cos = graph.placeholder("cos")
+    cos.meta["val"] = torch.zeros(2, 1, 1, 128)
+    assert _boundary_dims(cos, slots, True, 1) == "2x1x1x128"
+
+
+def test_batched_decode_dq_shape_attrs_use_frames_axis() -> None:
+    """合批解码的 DQ 落盘形状把组大小写到帧轴，查询行数仍是 1。"""
+    from contracts.compile_slots import CompileSlots
+    from gml_bridge.from_fx import _dq_rewrite_shapes
+
+    slots = CompileSlots(hidden=4096, intermediate=11008, head_dim=128,
+                         seq=1024, heads=32, tokens=1, batch_rows=2)
+    assert _dq_rewrite_shapes(slots, 4096, 128) == (
+        "[2, 1, 1, 4096]", "[2, 1, 1, 32, 128]", "2x1x1x4096")
+    assert _dq_rewrite_shapes(slots, 1024, 1024) == (
+        "[2, 1, 1, 1024]", "[2, 1, 1, 1, 1024]", "2x1x1x1024")
+    single = CompileSlots(hidden=4096, intermediate=11008, head_dim=128,
+                          seq=1024, heads=32, tokens=1)
+    assert _dq_rewrite_shapes(single, 4096, 128) == (
+        "[1, 1, 1, 4096]", "[1, 1, 1, 32, 128]", "1x1x1x4096")
+
+
+def test_batched_decode_q_reshape_is_absorbed_into_rope() -> None:
+    """合批 Q 路的 reshape 折进 RoPE 节点，Q Split 直接吃 Llama2ActivationDQ 且带 DQ。"""
+    from contracts.compile_slots import CompileSlots
+    from gml_bridge.ceva import _stage_module, batched_decode_spec
+    from gml_bridge.export import serialize_gml
+
+    model = _small_llama()
+    slots = CompileSlots.from_config(model.config, max_seq=16)
+    spec = batched_decode_spec("decode", 0, rows=2, slots=slots)
+    module, args = _stage_module(model, spec)
+    gm, report = _fused(module, args)
+    artifact = serialize_gml(gm, report)
+    nodes = {node.node_id: node for node in artifact.nodes}
+    q_splits = [
+        (nodes[edge.source], edge.dims) for edge in artifact.edges
+        if nodes[edge.target].fields.get("op_type") == "Split"
+        and nodes[edge.target].fields.get("use_dynamic_quantization") == 1
+    ]
+    assert len(q_splits) == 1
+    source, dims = q_splits[0]
+    assert source.fields.get("op_type") == "Llama2ActivationDQ"
+    assert dims == "2x4x1x16"
+
+
+def test_batched_decode_mask_uses_vendor_label() -> None:
+    """合批导出不走厂商标签对齐，Mask 节点仍须用厂商可识别的 mha_masking 名。"""
+    from contracts.compile_slots import CompileSlots
+    from gml_bridge.ceva import _stage_module, batched_decode_spec
+    from gml_bridge.export import serialize_gml
+
+    model = _small_llama()
+    slots = CompileSlots.from_config(model.config, max_seq=16)
+    spec = batched_decode_spec("decode", 0, rows=2, slots=slots)
+    module, args = _stage_module(model, spec)
+    gm, report = _fused(module, args)
+    artifact = serialize_gml(gm, report)
+    labels = [str(node.fields.get("label", "")) for node in artifact.nodes]
+    assert any(label.startswith("mha_masking_head0") for label in labels)
+    assert not any(label.startswith("mha_mask_head") for label in labels)
+
+
+def test_batched_io_shape_maps_frames_back_to_activation_shape() -> None:
+    """IO_info 的形状按原始 rank：帧轴 Gx1x1xD 还原成 [G,1,D]。"""
+    from gml_bridge.export import _io_shape_from_edge
+
+    assert _io_shape_from_edge("2x1x1x4096", 3) == [2, 1, 4096]
+    assert _io_shape_from_edge("1x1x1x4096", 3) == [1, 1, 4096]
+    assert _io_shape_from_edge("2x32x1x128", 4) == [2, 32, 1, 128]
+    with pytest.raises(ValueError):
+        _io_shape_from_edge("2x32x1x128", 3)
+
+
+def test_batched_decode_slots_put_group_on_frames() -> None:
+    """合批解码：每帧 1 个查询行、共 G 帧，缓存形状 G×nh×S×hd。"""
+    from contracts.compile_slots import CompileSlots
+    from gml_bridge.from_fx import _slot_dims
+
+    slots = CompileSlots(hidden=4096, intermediate=11008, head_dim=128,
+                         seq=1024, heads=32, tokens=1, batch_rows=4)
+    assert slots.tokens == 1 and slots.batch_rows == 4
+    assert slots.kv_cache_elems == 4 * 32 * 1024 * 128
+    assert slots.kv_new_elems == 4 * 32 * 128
+    assert _slot_dims(None, "matmul1", slots, "1x1x1x1024",
+                      rewrite=True) == "4x1x1x1024"
+    assert _slot_dims(None, "matmul2", slots, "1x1x1x128",
+                      rewrite=True) == "4x1x1x128"
+    assert _slot_dims(None, "mask", slots, "1x1x1x1024",
+                      rewrite=True) == "4x1x1x1024"
+    assert _slot_dims("KV_Cache_DMA", None, slots, "1x128x1024x128",
+                      rewrite=True) == "4x32x1024x128"
+    assert _slot_dims("Llama2Activation", None, slots, "1x4x32x128",
+                      rewrite=True) == "4x1x32x128"
+    single = CompileSlots(hidden=4096, intermediate=11008, head_dim=128,
+                          seq=1024, heads=32, tokens=1)
+    assert single.kv_cache_elems == 32 * 1024 * 128
+    assert single.kv_new_elems == 32 * 128
+    prompt = CompileSlots(hidden=4096, intermediate=11008, head_dim=128,
+                          seq=1024, heads=32, tokens=1024)
+    assert _slot_dims(None, "matmul1", prompt, "1x1x1024x1024",
+                      rewrite=True) == "1x1x1024x1024"
+    assert _slot_dims("Llama2Activation", None, prompt, "1x1024x32x128",
+                      rewrite=True) == "1x1024x32x128"

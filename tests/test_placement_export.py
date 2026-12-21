@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,25 @@ HIDDEN_SIZE = 64
 INTERMEDIATE_SIZE = 176
 NUM_HEADS = 4
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@contextlib.contextmanager
+def _genesim_src():
+    """临时把 genesim 的 src 插到搜索路径最前，退出时还原并卸下装入的模块。"""
+    from genesim_bridge.paths import genesim_root
+
+    root = (genesim_root() / "src").resolve()
+    saved_path = list(sys.path)
+    saved_modules = set(sys.modules)
+    sys.path.insert(0, str(root))
+    try:
+        yield
+    finally:
+        sys.path[:] = saved_path
+        for name in set(sys.modules) - saved_modules:
+            module_file = getattr(sys.modules[name], "__file__", None)
+            if module_file and Path(module_file).resolve().is_relative_to(root):
+                sys.modules.pop(name, None)
 
 
 def _tiny_llama_at_batch(batch: int) -> GraphModule:
@@ -258,6 +279,30 @@ def _write_fixture_ir(path: Path, *, roles: dict[int, str] | None = None) -> Non
     path.write_text(json.dumps(ir))
 
 
+def _append_mlp_chain(ir: dict) -> dict:
+    """给 fixture IR 补上 MLP 的 gate→SILU→VECTOR_MUL→down_proj 链。"""
+    ir["operators"].extend([
+        {"op_id": 11, "op_type": "SILU", "device_hint": "pim",
+         "input_shapes": [["Tq", INTERMEDIATE_SIZE]],
+         "output_shapes": [["Tq", INTERMEDIATE_SIZE]],
+         "semantic_role": ""},
+        {"op_id": 12, "op_type": "VECTOR_MUL", "device_hint": "pim",
+         "input_shapes": [["Tq", INTERMEDIATE_SIZE],
+                          ["Tq", INTERMEDIATE_SIZE]],
+         "output_shapes": [["Tq", INTERMEDIATE_SIZE]],
+         "semantic_role": ""},
+    ])
+    ir["dependencies"].extend([
+        {"src_op_id": 5, "dst_op_id": 11, "tensor_id": "layer.0.mlp.silu"},
+        {"src_op_id": 11, "dst_op_id": 12, "tensor_id": "layer.0.mlp.mul"},
+        {"src_op_id": 4, "dst_op_id": 12, "tensor_id": "layer.0.mlp.up"},
+        {"src_op_id": 12, "dst_op_id": 0, "tensor_id": "layer.0.mlp.out"},
+    ])
+    layer = [op_id for op_id in ir["subgraphs"][0] if op_id != 0]
+    ir["subgraphs"][0] = [*layer, 11, 12, 0]
+    return ir
+
+
 def test_gemm_device_hint_overwritten_to_pim(annotated_tiny_llama, tmp_path) -> None:
     ir_path = tmp_path / "base.ir"
     out_ir_path = tmp_path / "placed.ir"
@@ -371,13 +416,87 @@ def test_only_sequence_shaped_edges_carry_the_export_length(
     for entry in with_seq:
         assert entry["nbytes"] % entry["seq_len"] == 0, entry
         assert entry["seq_len"] == 16, entry
-    # token id 是整型、attention mask 的序列维出现两次，两者都不随 token 数
-    # 线性变化，必须被排除。tiny 模型上是 3 条 token id 加 3 条 mask。
-    # 排除靠显式写 null，不是省略键：调度器把缺键当成旧 sidecar 直接报错，
-    # 省略键的边重新导出后仿真仍会在第一条 token id 边上报错。
-    assert len(without_seq) == 6, without_seq
+    # 常量组是 3 条 token id 加 1 条 attention mask；RoPE 表不进集合边。
+    # mask 不随 token 数线性变化，仍显式写 null。
+    assert len(without_seq) == 4, without_seq
     assert all(e["seq_len"] is None for e in without_seq), without_seq
-    assert sum(e["nbytes"] for e in without_seq) == 128 * 3 + 1024 * 3
+    assert sum(e["nbytes"] for e in without_seq) == 128 * 3 + 1024
+    # token id 与 attention mask 都是主机常量，不在任何层内，不能误挂层末算子。
+    assert all(e["src_op_id"] is None for e in without_seq), without_seq
+
+
+def test_rope_tables_are_not_exported(
+    annotated_tiny_llama, tmp_path
+) -> None:
+    """RoPE 表是模型常量，源节点属于表的重分布边不进集合通信记录。"""
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+    from genesim_bridge.placement_export import _rope_table_names
+
+    rope_names = _rope_table_names(annotated_tiny_llama)
+    assert rope_names, "夹具图上应有 RoPE 表"
+    exported = []
+    skipped = []
+    seen = set()
+    for node in annotated_tiny_llama.graph.nodes:
+        for edge in node.meta.get(REDISTRIBUTE_META_KEY, []):
+            if edge.edge_id in seen or edge.type not in (
+                    "all_gather", "scatter"):
+                continue
+            seen.add(edge.edge_id)
+            (skipped if edge.src in rope_names else exported).append(edge)
+    assert skipped, "夹具图上应有 RoPE 表的重分布边"
+
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    sidecar = export_placement_to_genesim(
+        annotated_tiny_llama, ir_path, tmp_path / "placed.ir",
+        tmp_path / "sc.json",
+    )
+    assert sidecar["collectives"], "其余集合边仍应导出"
+    assert len(sidecar["collectives"]) == len(exported)
+
+
+def test_skipped_rope_edges_are_recorded_by_identity(
+    annotated_tiny_llama, tmp_path
+) -> None:
+    """导出侧登记被跳过的 RoPE 边身份，供小图门禁按结构核对而不是猜形状。"""
+    from collections import Counter
+
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+    from genesim_bridge.placement_export import (
+        _export_seq_len, _rope_table_names)
+
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    sidecar = export_placement_to_genesim(
+        annotated_tiny_llama, ir_path, tmp_path / "placed.ir",
+        tmp_path / "sc.json",
+    )
+    rope_names = _rope_table_names(annotated_tiny_llama)
+    expected = []
+    seen = set()
+    for node in annotated_tiny_llama.graph.nodes:
+        for edge in node.meta.get(REDISTRIBUTE_META_KEY, []):
+            if (edge.edge_id in seen or edge.type not in (
+                    "all_gather", "scatter") or edge.src not in rope_names):
+                continue
+            seen.add(edge.edge_id)
+            expected.append((
+                edge.type, int(edge.nbytes), _export_seq_len(edge, 16),
+                tuple(sorted(edge.src_loc.get("dpus", ()))),
+                tuple(sorted(edge.dst_loc.get("dpus", ()))),
+                edge.from_placement.kind, edge.to_placement.kind))
+    assert expected
+    skipped = sidecar["skipped_rope_edges"]
+
+    def identity(entry):
+        return (
+            entry.get("type"), entry.get("nbytes"), entry.get("seq_len"),
+            tuple(entry.get("src_dpu_ids") or ()),
+            tuple(entry.get("dst_dpu_ids") or ()),
+            entry.get("from_placement"), entry.get("to_placement"))
+
+    assert Counter(identity(entry) for entry in skipped) == Counter(expected)
 
 
 def test_kv_writeback_never_enters_the_communication_account(
@@ -389,6 +508,7 @@ def test_kv_writeback_never_enters_the_communication_account(
     真正跨 DPU 的那两类边，逐类与图上的 redistribute 边对账。
     """
     from contracts.graph_meta import REDISTRIBUTE_META_KEY
+    from genesim_bridge.placement_export import _rope_table_names
 
     ir_path = tmp_path / "base.ir"
     _write_fixture_ir(ir_path)
@@ -398,11 +518,13 @@ def test_kv_writeback_never_enters_the_communication_account(
         tmp_path / "placed.ir", tmp_path / "sc.json",
     )
 
+    # RoPE 表是常量，不进通信账，对账时同样排除。
+    rope_names = _rope_table_names(annotated_tiny_llama)
     on_graph: dict[str, int] = {}
     seen = set()
     for node in annotated_tiny_llama.graph.nodes:
         for edge in node.meta.get(REDISTRIBUTE_META_KEY, []):
-            if edge.edge_id in seen:
+            if edge.edge_id in seen or edge.src in rope_names:
                 continue
             seen.add(edge.edge_id)
             on_graph[edge.type] = on_graph.get(edge.type, 0) + int(edge.nbytes)
@@ -417,6 +539,118 @@ def test_kv_writeback_never_enters_the_communication_account(
     for kind, total in account.items():
         assert total == on_graph.get(kind), (kind, total, on_graph.get(kind))
     assert "local_slice" not in account
+
+
+def test_producer_ids_survive_optimized_graph_rewrites() -> None:
+    """优化 pass 切块后生产节点不再直接读权重，生产算子编号仍要能定位。
+
+    生产编译链先 optimize_graph 再 propagate_specs：linear 会被拆成逐块
+    拷贝与拼接，节点也丢了模块栈。这里按同样顺序构造图，验证 q/k/v 的
+    聚合边仍指向各自的 IR 算子。
+    """
+    from graph.opt_passes import optimize_graph
+
+    sequence_length = 16
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=32000, hidden_size=256,
+            intermediate_size=512, num_hidden_layers=1,
+            num_attention_heads=2, num_key_value_heads=2,
+            max_position_embeddings=sequence_length,
+            bos_token_id=1, eos_token_id=2, pad_token_id=0,
+        )
+    ).eval()
+    input_ids = torch.arange(sequence_length, dtype=torch.long).unsqueeze(0)
+    blocked = torch.triu(
+        torch.ones(sequence_length, sequence_length, dtype=torch.bool),
+        diagonal=1)
+    causal_mask = torch.zeros(
+        (1, 1, sequence_length, sequence_length), dtype=torch.float32)
+    causal_mask.masked_fill_(blocked, torch.finfo(causal_mask.dtype).min)
+    gm = torch.export.export(
+        _FixedMaskLlama(model), (input_ids, causal_mask), strict=True
+    ).module()
+    partition_graph(gm)
+    optimize_graph(
+        gm, wram_bytes=65536, tp_width=2, merge_shape_ops=True,
+        dma_align=64)
+    shard_config = llama_shard_config(
+        2, num_heads=2, num_kv_heads=2,
+        intermediate_size=512, vocab_size=32000)
+    propagate_specs(gm, shard_config)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        ir_path = tmp_path / "base.ir"
+        _write_fixture_ir(ir_path)
+        ir_path.write_text(json.dumps(_append_mlp_chain(
+            json.loads(ir_path.read_text()))))
+        sidecar = export_placement_to_genesim(
+            gm, ir_path, tmp_path / "placed.ir", tmp_path / "sidecar.json")
+    shard_edges = [
+        entry for entry in sidecar["collectives"]
+        if entry["from_placement"] == "Shard"
+        and len(entry["src_dpu_ids"]) > 1
+    ]
+    assert shard_edges
+    by_op = {entry["src_op_id"]: entry for entry in shard_edges}
+    for op_id in (8, 9, 10):
+        assert op_id in by_op
+        assert sum(by_op[op_id]["src_bytes"]) == by_op[op_id]["nbytes"]
+
+
+def test_producer_weight_lookup_ignores_previous_layers() -> None:
+    """多层优化图里 q/k/v 块的权重要沿线性层权重支路找，不能被上一层权重污染。"""
+    from graph.opt_passes import optimize_graph
+    from genesim_bridge.placement_export import _upstream_operator_weights
+
+    sequence_length = 16
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=32000, hidden_size=256,
+            intermediate_size=512, num_hidden_layers=2,
+            num_attention_heads=2, num_key_value_heads=2,
+            max_position_embeddings=sequence_length,
+            bos_token_id=1, eos_token_id=2, pad_token_id=0,
+        )
+    ).eval()
+    input_ids = torch.arange(sequence_length, dtype=torch.long).unsqueeze(0)
+    blocked = torch.triu(
+        torch.ones(sequence_length, sequence_length, dtype=torch.bool),
+        diagonal=1)
+    causal_mask = torch.zeros(
+        (1, 1, sequence_length, sequence_length), dtype=torch.float32)
+    causal_mask.masked_fill_(blocked, torch.finfo(causal_mask.dtype).min)
+    gm = torch.export.export(
+        _FixedMaskLlama(model), (input_ids, causal_mask), strict=True
+    ).module()
+    partition_graph(gm)
+    optimize_graph(
+        gm, wram_bytes=65536, tp_width=2, merge_shape_ops=True,
+        dma_align=64)
+    weight_to_op = {}
+    next_op = 100
+    for layer in range(2):
+        for role in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"):
+            weight_to_op[f"model.model.layers.{layer}.{role}.weight"] = next_op
+            next_op += 1
+    get_attr = next(
+        node for node in gm.graph.nodes
+        if node.op == "get_attr"
+        and str(node.target) == "model.model.layers.1.self_attn.q_proj.weight")
+    # 权重 get_attr -> slice -> linear chunks -> cat，cat 就是该投影的输出块。
+    cat_nodes = {
+        user
+        for slice_node in get_attr.users
+        for linear in slice_node.users
+        for user in linear.users
+        if user.op == "call_function"
+        and user.target is torch.ops.aten.cat.default
+    }
+    assert len(cat_nodes) == 1
+    node = next(iter(cat_nodes))
+    assert _upstream_operator_weights(node, weight_to_op) == {103}
 
 
 def _export_with_one_collective(
@@ -436,12 +670,15 @@ def _export_with_one_collective(
         node for node in gm.graph.nodes if node.op == "call_function")
     edge = SimpleNamespace(
         edge_id=9001,
+        src="linear",
         type="all_gather",
         nbytes=4096,
         src_loc={"device": "DPU", "dpus": [0, 1]},
         dst_loc={"device": "DPU", "dpus": [0, 1]},
         dtype="float16",
         shape=(16, 64),
+        from_placement=SimpleNamespace(kind="Replicate"),
+        to_placement=SimpleNamespace(kind="Replicate"),
     )
     for name, value in overrides.items():
         setattr(edge, name, value)
@@ -511,6 +748,13 @@ def test_export_accepts_large_representable_collective_numbers(
         "nbytes": big,
         "dpu_ids": [0, 1],
         "seq_len": 16,
+        "src_dpu_ids": [0, 1],
+        "dst_dpu_ids": [0, 1],
+        "from_placement": "Replicate",
+        "to_placement": "Replicate",
+        "src_op_id": 10,
+        "src_bytes": [big, big],
+        "dst_bytes": [big, big],
     }]
 
 
@@ -524,6 +768,13 @@ def test_export_writes_legal_collective_fields_exactly(
         "nbytes": 4096,
         "dpu_ids": [0, 1],
         "seq_len": 16,
+        "src_dpu_ids": [0, 1],
+        "dst_dpu_ids": [0, 1],
+        "from_placement": "Replicate",
+        "to_placement": "Replicate",
+        "src_op_id": 10,
+        "src_bytes": [4096, 4096],
+        "dst_bytes": [4096, 4096],
     }]
 
 
@@ -583,10 +834,83 @@ def _real_collective_edges(gm: GraphModule):
     return edges
 
 
-def test_sidecar_version_declares_per_row_collectives_contract(tmp_path) -> None:
+def test_collective_preserves_replica_direction() -> None:
+    """完整副本换 DPU 是有方向的搬运，不能退化成参与者集合。"""
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+    from genesim_bridge.placement_export import _collective_entry
+
+    gm = _two_layer_graph()
+    edge = next(
+        edge
+        for node in gm.graph.nodes
+        for edge in node.meta[REDISTRIBUTE_META_KEY]
+        if edge.src_loc.get("dpus") == [0, 1]
+        and edge.dst_loc.get("dpus") == [2, 3]
+    )
+    entry = _collective_entry(
+        edge, 16, 1, {node.name: node for node in gm.graph.nodes},
+        {"subgraphs": [[0], [1]]}, {})
+    assert entry["src_dpu_ids"] == [0, 1]
+    assert entry["dst_dpu_ids"] == [2, 3]
+    assert entry["from_placement"] == "Replicate"
+    assert entry["to_placement"] == "Replicate"
+    assert entry["src_op_id"] == 0
+    assert entry["src_bytes"] == [4096, 4096]
+    assert entry["dst_bytes"] == [4096, 4096]
+
+
+def test_collective_entry_carries_producer_and_bytes(
+    annotated_tiny_llama, tmp_path
+) -> None:
+    """集合边带生产算子编号与逐 DPU 字节：分片聚合按分片比例分摊上传。"""
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    sidecar = export_placement_to_genesim(
+        annotated_tiny_llama, ir_path,
+        tmp_path / "placed.ir", tmp_path / "sidecar.json",
+    )
+    shard_edges = [
+        entry for entry in sidecar["collectives"]
+        if entry["from_placement"] == "Shard" and entry["src_dpu_ids"]
+    ]
+    assert shard_edges
+    by_op = {entry["src_op_id"]: entry for entry in shard_edges}
+    # q/k/v 投影的聚合边指向各自权重的 GEMM（编号见 fixture 角色表）。
+    for op_id in (8, 9, 10):
+        entry = by_op[op_id]
+        assert entry["nbytes"] == 4096
+        assert entry["src_bytes"] == [1024] * 4
+        assert sum(entry["src_bytes"]) == entry["nbytes"]
+        assert entry["dst_bytes"] == [4096] * 4
+    # 生产节点不在任何一层（lm_head）时没有对应的 IR 算子。
+    head = next(
+        entry for entry in sidecar["collectives"]
+        if entry["from_placement"] == "Shard" and entry["nbytes"] == 2048000)
+    assert head["src_op_id"] is None
+    assert head["src_bytes"] == [512000] * 4
+    assert head["dst_bytes"] == []
+
+
+def test_rope_table_names_cover_the_producer_chain() -> None:
+    """重分布边的源可以是 RoPE 表的生产节点，识别集包含整条单输入链。"""
+    from genesim_bridge.placement_export import _rope_table_names
+    from graph.fuse_rope import _match
+
+    gm = _two_layer_graph()
+    match = next(_match(node) for node in gm.graph.nodes if _match(node))
+    producer = match.cos.all_input_nodes[0]
+    names = _rope_table_names(gm)
+    assert producer.name != match.cos.name
+    assert match.cos.name in names
+    assert match.sin.name in names
+    assert producer.name in names
+
+
+def test_sidecar_version_declares_directed_collectives_contract(tmp_path) -> None:
     """sidecar 版本必须钉住单行通信口径的契约代（round15 问题 2）。
 
-    v6 起 collectives[].nbytes 语义为单行口径；口径变更不递增版本会让
+    v6 起 collectives[].nbytes 为单行口径，v7 起保留方向与布局，v8 起带生产算子编号与
+    逐 DPU 字节；口径变更不递增版本会让
     旧口径产物与新计价公式静默混用（K6 的隐蔽形态）。导出侧版本必须与
     消费侧契约常量一致（refine_profile.SIDECAR_SCHEMA_VERSION 与 genesim
     的 PLACEMENT_SCHEMA_VERSION），口径变更 = 显式递增版本并同步两侧。
@@ -596,7 +920,7 @@ def test_sidecar_version_declares_per_row_collectives_contract(tmp_path) -> None
     gm = _tiny_llama_at_batch(4)
     sidecar = _export_with_collectives(
         gm, tmp_path, _real_collective_edges(gm))
-    assert sidecar["version"] == SIDECAR_SCHEMA_VERSION == 6
+    assert sidecar["version"] == SIDECAR_SCHEMA_VERSION == 8
 
 
 def test_collective_batch_dim_division_rule(tmp_path) -> None:
@@ -605,10 +929,12 @@ def test_collective_batch_dim_division_rule(tmp_path) -> None:
 
     def edge(edge_id, type_, nbytes, dtype, shape):
         return SimpleNamespace(
-            edge_id=edge_id, type=type_, nbytes=nbytes,
+            edge_id=edge_id, type=type_, nbytes=nbytes, src="linear",
             src_loc={"device": "DPU", "dpus": [0, 1]},
             dst_loc={"device": "DPU", "dpus": [0, 1]},
             dtype=dtype, shape=shape,
+            from_placement=SimpleNamespace(kind="Replicate"),
+            to_placement=SimpleNamespace(kind="Replicate"),
         )
 
     activation = edge(9001, "all_gather", 8 * 16 * 64 * 2, "float16", (8, 16, 64))
@@ -871,7 +1197,7 @@ def test_local_shard_widths_follow_each_projection(
             assert shard["local_in_features"] == want_in, (op_id, entry)
             assert shard["local_out_features"] == want_out, (op_id, entry)
 
-    assert sidecar["version"] == 6
+    assert sidecar["version"] == 8
     assert sidecar["ir_num_operators"] == 11
 
 
@@ -904,7 +1230,7 @@ def test_sidecar_exports_the_same_byte_budget(
         sys_reserve_bytes=reserve,
     )
 
-    assert sidecar["version"] == 6
+    assert sidecar["version"] == 8
     assert sidecar["hardware"] == {
         "mram_bytes_per_dpu": 8000000000,
         "sys_reserve_bytes": reserve,
@@ -1705,18 +2031,14 @@ def test_fused_gate_kernel_carries_the_activation(annotated_tiny_llama, tmp_path
     # 融合只加激活，不得把分块 GEMM 换成相位链：那样计算项归零、字节口径也变。
     assert "tt.dot" in gate_text, "折了激活的投影丢掉了分块 GEMM"
     assert "tt.dot" in up_text
-    import sys
-    from genesim_bridge.paths import genesim_root
-    root = str(genesim_root() / "src")
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    from pim.pim_isa import OPCODE_LUT, OPCODE_MAC, decode_instruction
-    from pim.pimir_trace import compile_from_pimir
+    with _genesim_src():
+        from pim.pim_isa import OPCODE_LUT, OPCODE_MAC, decode_instruction
+        from pim.pimir_trace import compile_from_pimir
 
-    gate_ops = [decode_instruction(raw)["opcode"]
-                for raw in compile_from_pimir(gate_text)]
-    up_ops = [decode_instruction(raw)["opcode"]
-              for raw in compile_from_pimir(up_text)]
+        gate_ops = [decode_instruction(raw)["opcode"]
+                    for raw in compile_from_pimir(gate_text)]
+        up_ops = [decode_instruction(raw)["opcode"]
+                  for raw in compile_from_pimir(up_text)]
     assert gate_ops.count(OPCODE_MAC) == up_ops.count(OPCODE_MAC) > 0
     assert gate_ops.count(OPCODE_LUT) == 1
     assert up_ops.count(OPCODE_LUT) == 0
@@ -1780,6 +2102,190 @@ def _tiny_llama_model() -> LlamaForCausalLM:
     return model
 
 
+def _layered_fixture_ir(
+    path: Path, layers: int, *, hidden_size: int, num_heads: int,
+    intermediate_size: int, vocab_size: int = 32000,
+) -> None:
+    """按层复制最小 IR 结构；每层七个投影各一枚 GEMM 加四个注意力算子。"""
+    global_features = {
+        "q_proj": (hidden_size, hidden_size),
+        "k_proj": (hidden_size, hidden_size),
+        "v_proj": (hidden_size, hidden_size),
+        "o_proj": (hidden_size, hidden_size),
+        "gate_proj": (hidden_size, intermediate_size),
+        "up_proj": (hidden_size, intermediate_size),
+        "down_proj": (intermediate_size, hidden_size),
+    }
+    role_by_local = dict(_FIXTURE_GEMM_ROLES)
+    operators = []
+    subgraphs = []
+    for layer in range(layers):
+        base = layer * 11
+        layer_ops = []
+        for local in range(11):
+            op_id = base + local
+            layer_ops.append(op_id)
+            if local in role_by_local:
+                role = role_by_local[local]
+                in_features, out_features = global_features[role]
+                operators.append({
+                    "op_id": op_id, "op_type": "GEMM",
+                    "device_hint": "gpu",
+                    "input_shapes": [["Tq", in_features]],
+                    "output_shapes": [["Tq", out_features]],
+                    "semantic_role": role,
+                })
+            elif local in (1, 2, 3):
+                op_type, hint = {
+                    1: ("GEMV_SCORE", "pim"),
+                    2: ("SOFTMAX", "pim"),
+                    3: ("GEMV_CONTEXT", "pim"),
+                }[local]
+                operators.append({
+                    "op_id": op_id, "op_type": op_type,
+                    "device_hint": hint,
+                    "input_shapes": [["Tq", hidden_size]],
+                    "output_shapes": [["Tq", hidden_size]],
+                    "semantic_role": "",
+                })
+            else:
+                operators.append({
+                    "op_id": op_id, "op_type": "GELU",
+                    "device_hint": "cpu",
+                    "input_shapes": [], "output_shapes": [],
+                    "semantic_role": "",
+                })
+        subgraphs.append(layer_ops)
+    path.write_text(json.dumps({
+        "model_id": "layered-tiny-llama-fixture",
+        "num_layers": layers,
+        "num_heads": num_heads,
+        "head_dim": hidden_size // num_heads,
+        "hidden_size": hidden_size,
+        "operators": operators,
+        "dependencies": [],
+        "subgraphs": subgraphs,
+    }))
+
+
+def _layered_tiny_model(
+    layers: int, *, hidden_size: int, num_heads: int,
+    intermediate_size: int, vocab_size: int = 32000,
+) -> LlamaForCausalLM:
+    """按给定层数与宽度构造 fp16 小模型，供多核导出用例使用。"""
+    torch.manual_seed(0)
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float16)
+    try:
+        return LlamaForCausalLM(LlamaConfig(
+            vocab_size=vocab_size, hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_hidden_layers=layers,
+            num_attention_heads=num_heads,
+            num_key_value_heads=num_heads,
+            max_position_embeddings=16, bos_token_id=1, eos_token_id=2,
+            pad_token_id=0,
+        )).eval()
+    finally:
+        torch.set_default_dtype(previous)
+
+
+@pytest.mark.xdist_group("placement-export-cross-repo")
+def test_exported_pp32_and_tp16_pp2_mappings_pass_strict_one_to_one(
+        tmp_path) -> None:
+    """pp32 与 tp16_pp2 的显式映射产物经严格清单一对一核对通过。"""
+    from contracts.hardware_profile import load_profile
+    from contracts.partition_plan import PartitionPlan
+    from genesim_bridge.placement_export import export_placement_for_strategy
+
+    cases = (
+        ("pp32", "ceva_64core_4e.json", 32, 32, 64, 4, 176, 512, 8, 8),
+        ("tp16_pp2", "ceva_32core_4e.json", 32, 2, 128, 16, 256, 512, 4, 8),
+    )
+    for (label, profile_name, num_dpus, num_stages, hidden_size,
+         num_heads, intermediate, vocab_size, num_devices, clusters) in cases:
+        profile = load_profile(
+            REPO_ROOT / "contracts" / "profiles" / profile_name)
+        strategy = llama_strategy(
+            num_dpus, num_stages=num_stages, num_heads=num_heads,
+            num_kv_heads=num_heads, intermediate_size=intermediate,
+            vocab_size=vocab_size, num_layers=num_stages)
+        mapping = tuple(
+            divmod(dpu_id, profile.clusters_per_device)
+            for dpu_id in range(num_dpus))
+        assert len(mapping) == len(set(mapping)) == num_dpus
+        ir_path = tmp_path / f"{label}.ir"
+        _layered_fixture_ir(
+            ir_path, num_stages, hidden_size=hidden_size,
+            num_heads=num_heads, intermediate_size=intermediate,
+            vocab_size=vocab_size)
+        plan = PartitionPlan(
+            num_dpus=num_dpus, num_stages=num_stages,
+            weight_rules=strategy.weight_rules, dpu_to_cluster=mapping)
+        result = export_placement_for_strategy(
+            _layered_tiny_model(
+                num_stages, hidden_size=hidden_size, num_heads=num_heads,
+                intermediate_size=intermediate, vocab_size=vocab_size),
+            ir_path, tmp_path / label, strategy=strategy, plan=plan,
+            hw=profile.to_hw_budget(),
+            hardware=profile.to_pim_hardware_config(num_dpus, 4),
+            prefill_seq_len=8, max_seq=8, profile=profile,
+            measure_kernel_tiles=False)
+        sidecar = json.loads(result.sidecar.read_text())
+        carried = [tuple(pair) for pair in sidecar["dpu_to_cluster"]]
+        assert carried == list(mapping)
+        assert len(carried) == len(set(carried)) == num_dpus
+        with _genesim_src():
+            from run_manifest import _verify_strict_compile_request
+
+            _verify_strict_compile_request(
+                sidecar, None, require_one_to_one=True, strict=True,
+                num_devices=num_devices, clusters_per_device=clusters)
+
+
+def test_ceva_mapping_validation_rejects_bad_explicit_mappings(
+        tmp_path) -> None:
+    """显式映射的重复核、长度不符与越界在导出函数入口直接拒绝。"""
+    from contracts.hardware_profile import load_profile
+    from contracts.partition_plan import PartitionPlan
+    from genesim_bridge.placement_export import (
+        ceva_dpu_to_cluster, export_placement_for_strategy)
+
+    ceva = load_profile(
+        REPO_ROOT / "contracts" / "profiles" / "ceva_64core_4e.json")
+    strategy = llama_strategy(
+        2, num_stages=1, num_heads=NUM_HEADS, num_kv_heads=NUM_HEADS,
+        intermediate_size=INTERMEDIATE_SIZE, vocab_size=32000, num_layers=1)
+    for mapping, pattern in (
+            (((0, 0), (0, 0)), "一对一|同一个物理核"),
+            (((0, 0),), "数量|不一致"),
+            (((0, 8), (0, 9)), "越界")):
+        with pytest.raises(ValueError, match=pattern):
+            ceva_dpu_to_cluster(ceva, strategy, mapping)
+
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    model = _tiny_llama_model()
+    kwargs = dict(
+        strategy=strategy, hw=ceva.to_hw_budget(),
+        hardware=ceva.to_pim_hardware_config(2, 4),
+        prefill_seq_len=16, max_seq=32, profile=ceva,
+        measure_kernel_tiles=False)
+    duplicate = PartitionPlan(
+        num_dpus=2, num_stages=1, weight_rules=strategy.weight_rules,
+        dpu_to_cluster=((0, 0), (0, 0)))
+    with pytest.raises(ValueError, match="一对一|同一个物理核"):
+        export_placement_for_strategy(
+            model, ir_path, tmp_path / "duplicate", plan=duplicate,
+            **kwargs)
+    short = PartitionPlan(
+        num_dpus=1, num_stages=1, weight_rules=strategy.weight_rules,
+        dpu_to_cluster=((0, 0),))
+    with pytest.raises(ValueError, match="数量|不一致"):
+        export_placement_for_strategy(
+            model, ir_path, tmp_path / "short", plan=short, **kwargs)
+
+
 @pytest.mark.xdist_group("placement-export-cross-repo")
 def test_ceva_dpu_to_cluster_follows_the_genesim_one_to_one_plan() -> None:
     """不带方案时的核映射与 GeneSim 整核方案同一规则；其他画像不要求映射；没用满核就拒绝。"""
@@ -1798,14 +2304,16 @@ def test_ceva_dpu_to_cluster_follows_the_genesim_one_to_one_plan() -> None:
         divmod(dpu_id, 8) for dpu_id in range(64))
 
     # 与 GeneSim 整核方案（export_fixed_pu_mapping.py）产出的映射逐项相同。
-    spec = importlib.util.spec_from_file_location(
-        "genesim_export_fixed_pu_mapping",
-        genesim_root() / "scripts" / "export_fixed_pu_mapping.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    plan_mapping, _ = module.build_mapping(
-        64, 8, (8, 8, 1), None, ceva.cluster_memory_bytes,
-        ceva.tensor_pu_memory_bytes, one_to_one=True)
+    # 该脚本导入时会把 genesim 的 src 插到搜索路径最前，同样放进上下文管理。
+    with _genesim_src():
+        spec = importlib.util.spec_from_file_location(
+            "genesim_export_fixed_pu_mapping",
+            genesim_root() / "scripts" / "export_fixed_pu_mapping.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        plan_mapping, _ = module.build_mapping(
+            64, 8, (8, 8, 1), None, ceva.cluster_memory_bytes,
+            ceva.tensor_pu_memory_bytes, one_to_one=True)
     assert [list(pair) for pair in ceva_dpu_to_cluster(ceva, strategy)] == [
         list(pair) for pair in plan_mapping]
 
@@ -1849,14 +2357,12 @@ def test_standalone_export_under_ceva_carries_a_consumable_mapping(tmp_path) -> 
     # CEVA 精化测量之前跑的就是这一道校验。
     verify_placement_contract(profile, sidecar)
     # 严格运行清单对映射的校验与精化相同。
-    root = str(genesim_root() / "src")
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    from run_manifest import _verify_strict_compile_request
+    with _genesim_src():
+        from run_manifest import _verify_strict_compile_request
 
-    _verify_strict_compile_request(
-        sidecar, None, require_one_to_one=True, strict=True,
-        num_devices=1, clusters_per_device=1)
+        _verify_strict_compile_request(
+            sidecar, None, require_one_to_one=True, strict=True,
+            num_devices=1, clusters_per_device=1)
 
     # 方案文件没带映射时同样补出：CEVA 产物是否带映射不取决于方案的新旧。
     from contracts.partition_plan import PartitionPlan
@@ -1870,19 +2376,76 @@ def test_standalone_export_under_ceva_carries_a_consumable_mapping(tmp_path) -> 
         measure_kernel_tiles=False)
     assert json.loads(result.sidecar.read_text())["dpu_to_cluster"] == [[0, 0]]
 
-    # 调优器自带核映射：策略没用满画像的全部核时，导出函数同样拒绝，不因方案带了映射而跳过。
+    # 调优器自带核映射时允许只启用部分物理核，pp32 基线依赖这条路径。
     from contracts.hardware_profile import load_profile
 
     ceva = load_profile(REPO_ROOT / "contracts" / "profiles" / "ceva_64core_4e.json")
+    result = export_placement_for_strategy(
+        _tiny_llama_model(), ir_path, tmp_path / "tuner-partial",
+        strategy=strategy, plan=PartitionPlan(
+            num_dpus=1, num_stages=1, weight_rules=(),
+            dpu_to_cluster=((0, 0),)),
+        hw=ceva.to_hw_budget(), hardware=ceva.to_pim_hardware_config(1, 4),
+        prefill_seq_len=16, max_seq=32, profile=ceva,
+        measure_kernel_tiles=False)
+    assert json.loads(result.sidecar.read_text())["dpu_to_cluster"] == [[0, 0]]
+
+
+@pytest.mark.xdist_group("placement-export-cross-repo")
+def test_both_export_entries_share_the_mapping_rule(monkeypatch, tmp_path) -> None:
+    """两个导出入口同一条规则：方案自带映射时优先用映射，否则要求用满全部核。"""
+    from contracts.hardware_profile import load_profile
+    from contracts.partition_plan import PartitionPlan
+    from genesim_bridge.placement_export import export_placement_for_strategy
+    from tests.test_export_pp_placement_budget import _main_with_small_qwen3
+
+    ceva = load_profile(
+        REPO_ROOT / "contracts" / "profiles" / "ceva_64core_4e.json")
+    strategy = llama_strategy(
+        1, num_stages=1, num_heads=NUM_HEADS, num_kv_heads=NUM_HEADS,
+        intermediate_size=INTERMEDIATE_SIZE, vocab_size=32000, num_layers=1)
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    export_kwargs = dict(
+        strategy=strategy, hw=ceva.to_hw_budget(),
+        hardware=ceva.to_pim_hardware_config(1, 4),
+        prefill_seq_len=16, max_seq=32, profile=ceva,
+        measure_kernel_tiles=False)
+
+    # 导出函数：方案自带映射（只启用 1 颗核）接受，不带映射且没用满 64 颗核拒绝。
+    mapped = PartitionPlan(num_dpus=1, num_stages=1, weight_rules=(),
+                           dpu_to_cluster=((0, 0),))
+    result = export_placement_for_strategy(
+        _tiny_llama_model(), ir_path, tmp_path / "mapped", plan=mapped,
+        **export_kwargs)
+    assert json.loads(result.sidecar.read_text())["dpu_to_cluster"] == [[0, 0]]
+    unmapped = PartitionPlan(num_dpus=1, num_stages=1, weight_rules=())
     with pytest.raises(ValueError, match="用满全部核"):
         export_placement_for_strategy(
-            _tiny_llama_model(), ir_path, tmp_path / "tuner-partial",
-            strategy=strategy, plan=PartitionPlan(
-                num_dpus=1, num_stages=1, weight_rules=(),
-                dpu_to_cluster=((0, 0),)),
-            hw=ceva.to_hw_budget(), hardware=ceva.to_pim_hardware_config(1, 4),
-            prefill_seq_len=16, max_seq=32, profile=ceva,
-            measure_kernel_tiles=False)
+            _tiny_llama_model(), ir_path, tmp_path / "unmapped",
+            plan=unmapped, **export_kwargs)
+
+    # 独立入口：同样带映射的方案放行到图骨架检查，不用满核且没有映射时退出。
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps({
+        "version": 1, "num_dpus": 8, "num_stages": 2,
+        "source": "fixed_tp4_pp2",
+        "dpu_to_cluster": [[0, dpu_id] for dpu_id in range(8)]}))
+    with_map = tmp_path / "with-map"
+    with_map.mkdir()
+    message, loads = _main_with_small_qwen3(
+        monkeypatch, with_map, "--partition-plan", str(plan_path),
+        "--model", "qwen3-32b")
+    assert loads == []
+    assert "图骨架" in message, message
+    assert "用满全部核" not in message, message
+    without_map = tmp_path / "without-map"
+    without_map.mkdir()
+    message, loads = _main_with_small_qwen3(
+        monkeypatch, without_map, "--num-dpus", "8", "--num-stages", "2",
+        "--model", "qwen3-32b")
+    assert loads == []
+    assert "用满全部核" in message, message
 
 
 @pytest.mark.xdist_group("placement-export-cross-repo")
@@ -2200,3 +2763,648 @@ def test_capacity_gate_counts_physical_kv_bytes() -> None:
             validate_tensor_pu_capacity(profile, compiled(wide), concurrency=2)
         assert validate_tensor_pu_capacity(
             profile, compiled(wide // 2), concurrency=2) == wide
+
+
+def test_shard_edge_requires_unique_gemm_producer(annotated_tiny_llama) -> None:
+    """分片边的生产节点定位不到唯一 GEMM 时直接抛错，不得退回层末算子。"""
+    from types import SimpleNamespace
+
+    from graph.spec_prop import _layer_of_node
+    from genesim_bridge.placement_export import _producer_op_id
+
+    node = next(
+        node for node in annotated_tiny_llama.graph.nodes
+        if _layer_of_node(node) is not None)
+    edge = SimpleNamespace(
+        edge_id=77, src=node.name,
+        from_placement=SimpleNamespace(kind="Shard"),
+        src_loc={"device": "dpu", "dpus": [0]},
+        dst_loc={"device": "dpu", "dpus": [0]})
+    with pytest.raises(ValueError, match="分片"):
+        _producer_op_id(
+            edge, {n.name: n for n in annotated_tiny_llama.graph.nodes},
+            {"subgraphs": [[0]]}, {})
+
+
+def test_shard_edge_producer_must_be_multi_shard_gemm(
+        annotated_tiny_llama, tmp_path) -> None:
+    """分片边生产算子必须是放置产物里登记的多分片 GEMM。"""
+    from types import SimpleNamespace
+
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+    from genesim_bridge.placement_export import _producer_op_id
+
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    ir = json.loads(ir_path.read_text())
+    sidecar = export_placement_to_genesim(
+        annotated_tiny_llama, ir_path,
+        tmp_path / "placed.ir", tmp_path / "sidecar.json",
+    )
+    nodes = {node.name: node for node in annotated_tiny_llama.graph.nodes}
+    edge_producers = [
+        (edge, _producer_op_id(edge, nodes, ir, sidecar["operators"]))
+        for node in annotated_tiny_llama.graph.nodes
+        for edge in node.meta.get(REDISTRIBUTE_META_KEY, [])
+        if edge.from_placement.kind == "Shard"
+    ]
+    edge, producer = next(
+        (edge, producer) for edge, producer in edge_producers
+        if producer is not None
+        and sidecar["operators"].get(str(producer), {}).get("op_type") == "GEMM")
+    assert sidecar["operators"][str(producer)]["op_type"] == "GEMM"
+    assert len(sidecar["operators"][str(producer)]["shards"]) > 1
+    broken = json.loads(json.dumps(sidecar["operators"]))
+    broken[str(producer)]["shards"] = broken[str(producer)]["shards"][:1]
+    with pytest.raises(ValueError, match="分片"):
+        _producer_op_id(edge, nodes, ir, broken)
+    broken[str(producer)]["op_type"] = "GELU"
+    with pytest.raises(ValueError, match="分片"):
+        _producer_op_id(edge, nodes, ir, broken)
+
+
+def _run_exported_collectives_in_gene_sim(sidecar_path, placed_ir_path):
+    """把导出的 sidecar 依次送入模拟器装载校验、展开与补边。"""
+    from copy import deepcopy
+    from unittest.mock import MagicMock
+
+    saved = {
+        name: module for name, module in sys.modules.items()
+        if name == "backend" or name.startswith("backend.")
+    }
+    for name in saved:
+        sys.modules.pop(name, None)
+    try:
+        with _genesim_src():
+            from config_loader import GeneSimConfig, collective_edge_errors
+            from genesim_bridge.paths import genesim_root
+            from ir.model_ir import ModelIR
+            from scheduler.gene_sim_scheduler import GeneSimScheduler
+            from vpu.vpu import GPUPU, PIMVPU
+
+            sidecar = json.loads(Path(sidecar_path).read_text())
+            assert collective_edge_errors(sidecar) == []
+            model_ir = ModelIR.from_dict(json.loads(
+                Path(placed_ir_path).read_text()))
+            config = GeneSimConfig(
+                genesim_root() / "conf" / "sim.yaml").override(
+                compute_config={
+                    "cpu_compute": False, "gpu_compute": True,
+                    "pim_compute": True,
+                },
+                scheduler={"compiler_placement_file": str(sidecar_path)},
+                pim={"clusters_per_device": NUM_DPUS,
+                     "tensors_per_cluster": 1},
+            )
+            scheduler = GeneSimScheduler(config)
+            scheduler.model_ir = model_ir
+            vpus = [GPUPU(vpu_id=0, node_id=0, model=MagicMock())] + [
+                PIMVPU(vpu_id=1 + index, node_id=0, backend=MagicMock(),
+                       pu_id=index)
+                for index in range(NUM_DPUS)
+            ]
+            scheduler.set_vpus_and_topology(vpus, None)
+            placed = deepcopy(model_ir)
+            pinned = scheduler._expand_multi_shard_operators(placed)
+            scheduler._expanded_shard_dpu_ids = pinned
+            for op in placed.operators:
+                op.node_id = 0
+                op.vpu_id = 1 + pinned.get(op.op_id, 0)
+            scheduler._attach_collective_edges(placed)
+            return scheduler, placed, pinned, sidecar
+    finally:
+        sys.modules.update(saved)
+
+
+def test_real_export_shard_edges_resolve_expanded_suboperators(
+        annotated_tiny_llama, tmp_path) -> None:
+    """真实导出的分片边在模拟器里都能解析到展开子算子并完成补边。"""
+    ir_path = tmp_path / "base.ir"
+    placed_ir_path = tmp_path / "placed.ir"
+    sidecar_path = tmp_path / "sidecar.json"
+    _write_fixture_ir(ir_path)
+    ir_path.write_text(json.dumps(_append_mlp_chain(
+        json.loads(ir_path.read_text()))))
+    sidecar = export_placement_to_genesim(
+        annotated_tiny_llama, ir_path, placed_ir_path, sidecar_path)
+    shard_edges = [
+        entry for entry in sidecar["collectives"]
+        if entry["from_placement"] == "Shard" and entry["src_op_id"] is not None
+    ]
+    assert shard_edges
+    scheduler, placed, pinned, _ = _run_exported_collectives_in_gene_sim(
+        sidecar_path, placed_ir_path)
+    assert pinned
+    for entry in shard_edges:
+        assert entry["src_op_id"] in scheduler._expanded_op_mapping
+        for dpu_id in entry["src_dpu_ids"]:
+            child = scheduler._shard_operator_on(
+                placed, entry["src_op_id"], dpu_id)
+            assert child.op_id in pinned
+    assert any(
+        op.op_type == "COLLECTIVE_RELAY" for op in placed.operators)
+
+
+def _optimized_export(tmp_path):
+    """导出优化后的单层图，返回图、IR、产物路径与 sidecar。"""
+    from graph.opt_passes import optimize_graph
+    from graph.partition import partition_graph
+    from graph.spec_prop import llama_shard_config, propagate_specs
+    from tests.test_partition import _FixedMaskLlama
+
+    sequence_length = 16
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=32000, hidden_size=256,
+            intermediate_size=512, num_hidden_layers=1,
+            num_attention_heads=2, num_key_value_heads=2,
+            max_position_embeddings=sequence_length,
+            bos_token_id=1, eos_token_id=2, pad_token_id=0,
+        )
+    ).eval()
+    input_ids = torch.arange(sequence_length, dtype=torch.long).unsqueeze(0)
+    blocked = torch.triu(
+        torch.ones(sequence_length, sequence_length, dtype=torch.bool),
+        diagonal=1)
+    causal_mask = torch.zeros(
+        (1, 1, sequence_length, sequence_length), dtype=torch.float32)
+    causal_mask.masked_fill_(blocked, torch.finfo(causal_mask.dtype).min)
+    gm = torch.export.export(
+        _FixedMaskLlama(model), (input_ids, causal_mask), strict=True
+    ).module()
+    partition_graph(gm)
+    optimize_graph(
+        gm, wram_bytes=65536, tp_width=2, merge_shape_ops=True,
+        dma_align=64)
+    shard_config = llama_shard_config(
+        2, num_heads=2, num_kv_heads=2,
+        intermediate_size=512, vocab_size=32000)
+    propagate_specs(gm, shard_config)
+    ir_path = tmp_path / "base.ir"
+    placed_ir_path = tmp_path / "placed.ir"
+    sidecar_path = tmp_path / "sidecar.json"
+    _write_fixture_ir(ir_path)
+    ir = _append_mlp_chain(json.loads(ir_path.read_text()))
+    ir_path.write_text(json.dumps(ir))
+    sidecar = export_placement_to_genesim(
+        gm, ir_path, placed_ir_path, sidecar_path)
+    return gm, ir, placed_ir_path, sidecar_path, sidecar
+
+
+def test_optimized_export_passes_simulator_validation_and_attachment(
+        tmp_path) -> None:
+    """优化图导出的激活分片边有基础条目，主机边为 null，并通过装载与补边。"""
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+    from graph.spec_prop import _layer_of_node
+    from genesim_bridge.placement_export import _rope_table_names
+
+    gm, _, placed_ir_path, sidecar_path, sidecar = _optimized_export(tmp_path)
+    activation_edges = [
+        entry for entry in sidecar["collectives"]
+        if entry["from_placement"] == "Shard"
+        and entry["src_op_id"] is not None
+        and sidecar["operators"][str(entry["src_op_id"])]["op_type"]
+        in ("SILU", "GELU", "VECTOR_MUL")
+    ]
+    assert activation_edges
+    producer = activation_edges[0]["src_op_id"]
+    entry = sidecar["operators"][str(producer)]
+    assert entry["op_type"] == "VECTOR_MUL"
+    assert entry["shards"] == []
+    assert entry["layer"] == 0
+
+    nodes = {node.name: node for node in gm.graph.nodes}
+    rope = _rope_table_names(gm)
+    exported = []
+    seen = set()
+    for node in gm.graph.nodes:
+        for edge in node.meta.get(REDISTRIBUTE_META_KEY, []):
+            if (edge.edge_id in seen
+                    or edge.type not in ("all_gather", "scatter")
+                    or edge.src in rope):
+                continue
+            seen.add(edge.edge_id)
+            exported.append((edge, nodes[edge.src]))
+    assert len(exported) == len(sidecar["collectives"])
+    from genesim_bridge.placement_export import _upstream_operator_weights
+    weight_to_op = {
+        entry["weight"]: int(raw_id)
+        for raw_id, entry in sidecar["operators"].items()
+        if entry.get("weight")
+    }
+    host_constant = [
+        collective for (edge, node), collective
+        in zip(exported, sidecar["collectives"])
+        if _layer_of_node(node) is None
+        and len(_upstream_operator_weights(node, weight_to_op)) != 1
+    ]
+    assert host_constant
+    assert all(collective["src_op_id"] is None for collective in host_constant)
+    placeholders = [
+        collective for (edge, node), collective
+        in zip(exported, sidecar["collectives"])
+        if node.op == "placeholder"
+    ]
+    assert placeholders
+    assert all(collective["src_op_id"] is None for collective in placeholders)
+
+    scheduler, placed, pinned, _ = _run_exported_collectives_in_gene_sim(
+        sidecar_path, placed_ir_path)
+    assert pinned
+    assert producer in scheduler._expanded_op_mapping
+    for dpu_id in activation_edges[0]["src_dpu_ids"]:
+        child = scheduler._shard_operator_on(placed, producer, dpu_id)
+        assert child.op_id in pinned
+    assert any(
+        op.op_type == "COLLECTIVE_RELAY" for op in placed.operators)
+
+
+def test_shard_edge_rejects_incomplete_tp_group(tmp_path) -> None:
+    """同层 TP 组缺成员时导出侧直接抛错，不能只验证单枚 GEMM。"""
+    from copy import deepcopy
+    from genesim_bridge.placement_export import _producer_op_id
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+
+    gm, ir, _, _, sidecar = _optimized_export(tmp_path)
+    nodes = {node.name: node for node in gm.graph.nodes}
+    target = None
+    for node in gm.graph.nodes:
+        for edge in node.meta.get(REDISTRIBUTE_META_KEY, []):
+            if edge.from_placement.kind != "Shard":
+                continue
+            producer = _producer_op_id(
+                edge, nodes, ir, sidecar["operators"])
+            role = (sidecar["operators"].get(str(producer), {})
+                    .get("semantic_role"))
+            if role in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                target = (edge, role)
+                break
+        if target:
+            break
+    assert target
+    edge, role = target
+    broken = deepcopy(sidecar["operators"])
+    for raw_id, entry in list(broken.items()):
+        if entry.get("semantic_role") == "k_proj" and role != "k_proj":
+            broken.pop(raw_id)
+            break
+    else:
+        for raw_id, entry in list(broken.items()):
+            if entry.get("semantic_role") == "q_proj" and role != "q_proj":
+                broken.pop(raw_id)
+                break
+    with pytest.raises(ValueError, match="分片|TP 组"):
+        _producer_op_id(edge, nodes, ir, broken)
+    width_broken = deepcopy(sidecar["operators"])
+    for raw_id, entry in width_broken.items():
+        if (entry.get("semantic_role") in ("q_proj", "k_proj", "v_proj", "o_proj")
+                and entry.get("semantic_role") != role):
+            entry["shards"] = entry["shards"][:1]
+            break
+    with pytest.raises(ValueError, match="分片|TP 组"):
+        _producer_op_id(edge, nodes, ir, width_broken)
+
+
+def test_mlp_activation_shard_edge_requires_complete_group(tmp_path) -> None:
+    """激活分片边所在层的 MLP 组不完整时导出侧直接抛错。"""
+    from copy import deepcopy
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+    from genesim_bridge.placement_export import _producer_op_id
+
+    gm, ir, _, _, sidecar = _optimized_export(tmp_path)
+    nodes = {node.name: node for node in gm.graph.nodes}
+    edge = None
+    for node in gm.graph.nodes:
+        for candidate in node.meta.get(REDISTRIBUTE_META_KEY, []):
+            if candidate.from_placement.kind != "Shard":
+                continue
+            producer = _producer_op_id(
+                candidate, nodes, ir, sidecar["operators"])
+            if (producer is not None
+                    and sidecar["operators"].get(str(producer), {})
+                    .get("op_type") in ("SILU", "GELU", "VECTOR_MUL")):
+                edge = candidate
+                break
+        if edge:
+            break
+    assert edge
+    broken = deepcopy(sidecar["operators"])
+    for raw_id, entry in list(broken.items()):
+        if entry.get("semantic_role") == "down_proj":
+            broken.pop(raw_id)
+            break
+    with pytest.raises(ValueError, match="分片|MLP"):
+        _producer_op_id(edge, nodes, ir, broken)
+    width_broken = deepcopy(sidecar["operators"])
+    for raw_id, entry in width_broken.items():
+        if entry.get("semantic_role") == "gate_proj":
+            entry["shards"] = entry["shards"][:1]
+            break
+    with pytest.raises(ValueError, match="分片|MLP"):
+        _producer_op_id(edge, nodes, ir, width_broken)
+
+
+def test_activation_shard_edge_resolves_activation_before_upstream_weight() -> None:
+    """线性层后接激活的源节点必须落到激活 IR 算子，不能沿上游权重误绑 GEMM。"""
+    from types import SimpleNamespace
+
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    from genesim_bridge.placement_export import _producer_op_id
+
+    class _Gate(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([nn.Module()])
+            self.model.layers[0].mlp = nn.Module()
+            self.model.layers[0].mlp.gate_proj = nn.Linear(
+                HIDDEN_SIZE, HIDDEN_SIZE)
+
+        def forward(self, x):
+            return F.silu(self.model.layers[0].mlp.gate_proj(x))
+
+    gm = torch.export.export(
+        _Gate().eval(), (torch.randn(2, HIDDEN_SIZE),), strict=True).module()
+    silu = next(
+        node for node in gm.graph.nodes
+        if str(node.target) == "aten.silu.default")
+    silu.meta["nn_module_stack"] = {
+        "mlp": ("model.layers.0.mlp", "torch.nn.Module")}
+    nodes = {node.name: node for node in gm.graph.nodes}
+    weight = next(
+        node for node in gm.graph.nodes
+        if node.op == "get_attr" and str(node.target).endswith("gate_proj.weight"))
+    ir = {
+        "subgraphs": [[4, 5, 13, 0]],
+        "operators": [
+            {"op_id": 4, "op_type": "GEMM", "semantic_role": "gate_proj"},
+            {"op_id": 5, "op_type": "GEMM", "semantic_role": "up_proj"},
+            {"op_id": 0, "op_type": "GEMM", "semantic_role": "down_proj"},
+            {"op_id": 13, "op_type": "SILU", "semantic_role": ""},
+        ],
+    }
+    shards = [{"dpu_id": 0}, {"dpu_id": 1}]
+    operators = {
+        "4": {"op_type": "GEMM", "semantic_role": "gate_proj", "layer": 0,
+              "shards": shards, "weight": str(weight.target)},
+        "5": {"op_type": "GEMM", "semantic_role": "up_proj", "layer": 0,
+              "shards": shards, "weight": "model.layers.0.mlp.up_proj.weight"},
+        "0": {"op_type": "GEMM", "semantic_role": "down_proj", "layer": 0,
+              "shards": shards,
+              "weight": "model.layers.0.mlp.down_proj.weight"},
+        "13": {"op_type": "SILU", "layer": 0, "shards": []},
+    }
+    edge = SimpleNamespace(
+        edge_id=91, src=silu.name,
+        from_placement=SimpleNamespace(kind="Shard"),
+        src_loc={"device": "dpu", "dpus": [0, 1]},
+        dst_loc={"device": "dpu", "dpus": [0, 1]})
+    assert _producer_op_id(edge, nodes, ir, operators) == 13
+    broken = {key: value for key, value in operators.items() if key != "0"}
+    with pytest.raises(ValueError, match="MLP|分片"):
+        _producer_op_id(edge, nodes, ir, broken)
+
+
+def test_shard_edge_rejects_inconsistent_group_dpu_sets(tmp_path) -> None:
+    """同层角色分片数相同但 DPU 集合不一致时，导出侧直接拒绝。"""
+    from copy import deepcopy
+
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+    from genesim_bridge.placement_export import _producer_op_id
+
+    gm, ir, _, _, sidecar = _optimized_export(tmp_path)
+    nodes = {node.name: node for node in gm.graph.nodes}
+    target = None
+    for node in gm.graph.nodes:
+        for edge in node.meta.get(REDISTRIBUTE_META_KEY, []):
+            if edge.from_placement.kind != "Shard":
+                continue
+            producer = _producer_op_id(
+                edge, nodes, ir, sidecar["operators"])
+            role = (sidecar["operators"].get(str(producer), {})
+                    .get("semantic_role"))
+            if role in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                target = (edge, role)
+                break
+        if target:
+            break
+    assert target
+    edge, role = target
+    broken = deepcopy(sidecar["operators"])
+    for raw_id, entry in broken.items():
+        if (entry.get("semantic_role") == "k_proj"
+                and role != "k_proj"):
+            entry["shards"] = [{"dpu_id": 0}, {"dpu_id": 2}]
+            break
+    else:
+        for raw_id, entry in broken.items():
+            if (entry.get("semantic_role") == "q_proj"
+                    and role != "q_proj"):
+                entry["shards"] = [{"dpu_id": 0}, {"dpu_id": 2}]
+                break
+    with pytest.raises(ValueError, match="分片|TP 组|DPU"):
+        _producer_op_id(edge, nodes, ir, broken)
+
+
+def _mul_node_model(node_stack: dict):
+    """最小乘法节点模型：用于构造非 MLP 与 MLP 门控两种 aten.mul.Tensor。"""
+    import torch.nn as nn
+
+    class _Mul(nn.Module):
+        def forward(self, x):
+            return x * 2.0
+
+    gm = torch.export.export(
+        _Mul(), (torch.randn(2, HIDDEN_SIZE),), strict=True).module()
+    node = next(n for n in gm.graph.nodes
+                if str(n.target) == "aten.mul.Tensor")
+    node.meta["nn_module_stack"] = node_stack
+    return gm, node
+
+
+def test_non_mlp_mul_is_not_bound_to_mlp_vector_mul() -> None:
+    """RoPE 等非 MLP 的 aten.mul.Tensor 不得走激活分支误绑层内 VECTOR_MUL。"""
+    from types import SimpleNamespace
+
+    from genesim_bridge.placement_export import _producer_op_id
+
+    gm, node = _mul_node_model(
+        {"attn": ("model.layers.0.self_attn", "torch.nn.Module")})
+    nodes = {n.name: n for n in gm.graph.nodes}
+    ir = {
+        "subgraphs": [[11, 13]],
+        "operators": [
+            {"op_id": 11, "op_type": "VECTOR_MUL", "semantic_role": ""},
+            {"op_id": 13, "op_type": "VECTOR_ADD", "semantic_role": ""},
+        ],
+    }
+    edge = SimpleNamespace(
+        edge_id=301, src=node.name,
+        from_placement=SimpleNamespace(kind="Replicate"),
+        src_loc={"device": "dpu", "dpus": [0, 1]},
+        dst_loc={"device": "dpu", "dpus": [0, 1]})
+    assert _producer_op_id(edge, nodes, ir, {}) == 13
+    shard_edge = SimpleNamespace(
+        edge_id=302, src=node.name,
+        from_placement=SimpleNamespace(kind="Shard"),
+        src_loc={"device": "dpu", "dpus": [0, 1]},
+        dst_loc={"device": "dpu", "dpus": [0, 1]})
+    with pytest.raises(ValueError, match="GEMM|MLP|分片"):
+        _producer_op_id(shard_edge, nodes, ir, {})
+
+
+def test_mlp_gating_mul_maps_to_mlp_vector_mul() -> None:
+    """模块栈明确属于前馈 MLP 的乘法节点才映射到层内 VECTOR_MUL。"""
+    from types import SimpleNamespace
+
+    from genesim_bridge.placement_export import _producer_op_id
+
+    gm, node = _mul_node_model(
+        {"mlp": ("model.layers.0.mlp", "transformers.models.llama.modeling_llama.LlamaMLP")})
+    nodes = {n.name: n for n in gm.graph.nodes}
+    ir = {
+        "subgraphs": [[4, 5, 11, 0]],
+        "operators": [
+            {"op_id": 4, "op_type": "GEMM", "semantic_role": "gate_proj"},
+            {"op_id": 5, "op_type": "GEMM", "semantic_role": "up_proj"},
+            {"op_id": 11, "op_type": "VECTOR_MUL", "semantic_role": ""},
+            {"op_id": 0, "op_type": "GEMM", "semantic_role": "down_proj"},
+        ],
+    }
+    edge = SimpleNamespace(
+        edge_id=303, src=node.name,
+        from_placement=SimpleNamespace(kind="Replicate"),
+        src_loc={"device": "dpu", "dpus": [0, 1]},
+        dst_loc={"device": "dpu", "dpus": [0, 1]})
+    assert _producer_op_id(edge, nodes, ir, {}) == 11
+
+
+def test_activation_outside_mlp_interval_is_rejected() -> None:
+    """激活落在投影角色区间之外或缺投影区间时定位失败，分片边拒绝导出。"""
+    from types import SimpleNamespace
+
+    from genesim_bridge.placement_export import (
+        _layer_activation_op, _producer_op_id)
+
+    ir = {
+        "subgraphs": [[13, 4, 5, 0]],
+        "operators": [
+            {"op_id": 4, "op_type": "GEMM", "semantic_role": "gate_proj"},
+            {"op_id": 5, "op_type": "GEMM", "semantic_role": "up_proj"},
+            {"op_id": 0, "op_type": "GEMM", "semantic_role": "down_proj"},
+            {"op_id": 13, "op_type": "SILU", "semantic_role": ""},
+        ],
+    }
+    assert _layer_activation_op(ir, 0, "SILU") is None
+    assert _layer_activation_op({
+        "subgraphs": [[13]],
+        "operators": [{"op_id": 13, "op_type": "SILU", "semantic_role": ""}],
+    }, 0, "SILU") is None
+    node = SimpleNamespace(
+        name="silu", op="call_function", target="aten.silu.default",
+        meta={"nn_module_stack": {"mlp": ("model.layers.0.mlp", "x")}})
+    edge = SimpleNamespace(
+        edge_id=3031, src="silu",
+        from_placement=SimpleNamespace(kind="Shard"),
+        src_loc={"device": "dpu", "dpus": [0, 1]},
+        dst_loc={"device": "dpu", "dpus": [0, 1]})
+    with pytest.raises(ValueError, match="无法定位|分片"):
+        _producer_op_id(edge, {"silu": node}, ir, {})
+
+
+def test_edge_location_contract_rejects_missing_or_non_list_dpus() -> None:
+    """重分布边缺 src_loc/dst_loc 或 DPU 集合非列表时直接抛契约错误。"""
+    from types import SimpleNamespace
+
+    from genesim_bridge.placement_export import (
+        _collective_entry, _edge_dpu_participants, _producer_op_id)
+
+    gm, node = _mul_node_model(
+        {"mlp": ("model.layers.0.mlp", "torch.nn.Module")})
+    nodes = {n.name: n for n in gm.graph.nodes}
+    good = SimpleNamespace(
+        edge_id=304, src=node.name,
+        from_placement=SimpleNamespace(kind="Replicate"),
+        src_loc={"device": "dpu", "dpus": [0]},
+        dst_loc={"device": "dpu", "dpus": [1]},
+        shape=(2, 64), dtype="torch.float16", nbytes=256,
+        type="all_gather")
+    assert _edge_dpu_participants(good) == {0, 1}
+    missing = SimpleNamespace(
+        edge_id=305, src=node.name,
+        from_placement=SimpleNamespace(kind="Replicate"))
+    with pytest.raises(ValueError, match="src_loc"):
+        _edge_dpu_participants(missing)
+    with pytest.raises(ValueError, match="src_loc"):
+        _producer_op_id(missing, nodes, {"subgraphs": [[0]]}, {})
+    non_list = SimpleNamespace(
+        edge_id=306, src=node.name,
+        from_placement=SimpleNamespace(kind="Replicate"),
+        src_loc={"device": "dpu", "dpus": 0},
+        dst_loc={"device": "dpu", "dpus": [1]})
+    with pytest.raises(ValueError, match="列表"):
+        _edge_dpu_participants(non_list)
+    with pytest.raises(ValueError, match="dpus"):
+        _collective_entry(
+            SimpleNamespace(
+                edge_id=307, src=node.name, type="all_gather",
+                from_placement=SimpleNamespace(kind="Replicate"),
+                to_placement=SimpleNamespace(kind="Replicate"),
+                src_loc={"device": "dpu"}, dst_loc={"device": "dpu"},
+                shape=(2, 64), dtype="torch.float16", nbytes=256),
+            16, 1, nodes, {"subgraphs": [[0]]}, {})
+
+
+def test_real_export_rope_mul_edges_pass_validation_and_attachment(
+        annotated_tiny_llama, tmp_path) -> None:
+    """真实小模型 RoPE 乘法源的重分布边不误绑 VECTOR_MUL，并通过装载与补边。"""
+    import dataclasses
+
+    from contracts.graph_meta import REDISTRIBUTE_META_KEY
+    from contracts.pim_tensor_spec import Placement
+
+    gm = _tiny_llama_at_batch(1)
+    mul = next(
+        node for node in gm.graph.nodes
+        if str(node.target) == "aten.mul.Tensor"
+        and "self_attn" in str(node.meta.get("nn_module_stack") or {}))
+    template = next(
+        edge for node in gm.graph.nodes
+        for edge in node.meta.get(REDISTRIBUTE_META_KEY, [])
+        if edge.type in ("all_gather", "scatter"))
+    edge = dataclasses.replace(
+        template, edge_id=9999, src=mul.name, dst=mul.name,
+        from_placement=Placement("Replicate"),
+        to_placement=Placement("Replicate"), type="all_gather",
+        src_loc={"device": "dpu", "dpus": [0, 1]},
+        dst_loc={"device": "dpu", "dpus": [0, 1]},
+        nbytes=2 * HIDDEN_SIZE * 2, shape=(2, HIDDEN_SIZE),
+        dtype="torch.float16")
+    mul.meta.setdefault(REDISTRIBUTE_META_KEY, []).append(edge)
+    ir_path = tmp_path / "base.ir"
+    placed_ir_path = tmp_path / "placed.ir"
+    sidecar_path = tmp_path / "sidecar.json"
+    _write_fixture_ir(ir_path)
+    ir = _append_mlp_chain(json.loads(ir_path.read_text()))
+    ir["operators"].append({
+        "op_id": 42, "op_type": "GELU", "semantic_role": "",
+        "input_shapes": [["Tq", HIDDEN_SIZE]],
+        "output_shapes": [["Tq", HIDDEN_SIZE]]})
+    # 层内有 VECTOR_MUL(12) 但层末是 GELU(42)：误绑激活会取 12，正确走层末 42。
+    ir["subgraphs"][0].append(42)
+    ir_path.write_text(json.dumps(ir))
+    sidecar = export_placement_to_genesim(
+        gm, ir_path, placed_ir_path, sidecar_path)
+    entry = next(item for item in sidecar["collectives"]
+                 if item["src_op_id"] is not None
+                 and item["nbytes"] == 2 * HIDDEN_SIZE * 2
+                 and item["from_placement"] == "Replicate"
+                 and item["to_placement"] == "Replicate")
+    # 非 MLP 乘法不得走激活分支绑定层内 VECTOR_MUL(12)；按普通规则落到上游
+    # q_proj GEMM 或层末算子。
+    assert sidecar["operators"][str(entry["src_op_id"])]["op_type"] != "VECTOR_MUL"
+    assert entry["src_op_id"] != 12
+    _run_exported_collectives_in_gene_sim(sidecar_path, placed_ir_path)

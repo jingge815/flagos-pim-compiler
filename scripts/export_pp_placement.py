@@ -260,7 +260,10 @@ def main() -> None:
     plan: PartitionPlan | None = None
     if args.partition_plan:
         # GeneSim 给定切分方案：段数和 DPU 数由方案决定，命令行不再参与。
-        plan = PartitionPlan.read(Path(args.partition_plan))
+        try:
+            plan = PartitionPlan.read(Path(args.partition_plan))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"切分方案不合法：{exc}") from exc
         if plan.model_id and plan.model_id not in str(model_dir):
             print(
                 f"提示: 方案标注的 model_id={plan.model_id!r} 与本次加载的模型目录"
@@ -273,10 +276,13 @@ def main() -> None:
             )
         print(f"切分方案来自 {args.partition_plan}（source={plan.source or '未标注'}）")
     strategy = build_strategy(args, cfg, plan)
-    # CEVA 整核一对一要求策略用满画像的全部核：这里先做导出函数里的同一项核对，
-    # 带不带方案都在装载权重之前退出。
+    # 方案自带核映射时校验映射本身；没有映射时要求策略用满全部核。
+    # 与导出函数共用同一份映射判定，都在装载权重之前核对。
     try:
-        ceva_dpu_to_cluster(profile, strategy)
+        ceva_dpu_to_cluster(
+            profile, strategy,
+            tuple(plan.dpu_to_cluster)
+            if plan is not None and plan.dpu_to_cluster else None)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     num_dpus = plan.num_dpus if plan is not None else args.num_dpus

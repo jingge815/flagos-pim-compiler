@@ -29,7 +29,8 @@ from typing import Any, Dict
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from contracts.vendor_phase import (SCHEMA_VERSION, phase_key,
-                                    validate_sidecar_schema)
+                                    validate_sidecar_schema,
+                                    write_sidecar_atomic)
 from genesim_bridge import phase_mapping, vendor_phase_costs
 
 
@@ -316,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"self-check 通过：与 {snapshot} 逐字节一致且 gaps 为空")
         return 0
-    Path(args.out).write_text(text)
+    write_sidecar_atomic(Path(args.out), sidecar)
     print(f"vendor phase sidecar 已写出：{args.out}")
     print(f"  vendor 层 {coverage['vendor_layers']}，映射算子 "
           f"{coverage['mapped_ops']}，复制 {coverage['replicated_ops']}，"

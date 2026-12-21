@@ -1383,6 +1383,42 @@ def stage_trace_input(genesim: Path, config: str | Path, out_dir: Path) -> Path:
     return staged
 
 
+def _check_freshness_table(item, label: str) -> dict:
+    """核对来源表文件当前内容摘要与派生记录一致，返回表内容。"""
+    if not isinstance(item, dict) or not item.get("path") \
+            or not item.get("sha256"):
+        raise StepFailed(f"派生表缺少{label}来源 path/sha256")
+    path = Path(str(item["path"]))
+    if not path.is_file():
+        raise StepFailed(f"派生表记录的{label}不存在：{path}")
+    import hashlib
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != item.get("sha256"):
+        raise StepFailed(
+            f"派生表与{label}不是同一套：记录 sha256={item.get('sha256')}，"
+            f"当前文件为 {digest}。请重新派生 sidecar。")
+    return json.loads(path.read_text())
+
+
+def _check_bundle_freshness(bundle_info) -> None:
+    """核对 bundle 目录存在且 sidecar 记录的生成摘要与清单一致。"""
+    if not isinstance(bundle_info, dict) or not bundle_info.get("path"):
+        raise StepFailed("vendor phase sidecar 缺少 gml_bundle 来源记录")
+    manifest_path = Path(str(bundle_info["path"])) / "bundle.json"
+    if not manifest_path.is_file():
+        raise StepFailed(
+            f"vendor phase sidecar 记录的 bundle 不存在：{manifest_path}。"
+            "表与 GML 不是一套，请重新导出 sidecar。")
+    sidecar_digest = bundle_info.get("generation_digest")
+    manifest_digest = json.loads(manifest_path.read_text()).get(
+        "generation_digest")
+    if sidecar_digest != manifest_digest:
+        raise StepFailed(
+            f"vendor phase sidecar 与 bundle 不是同一套：sidecar 记录 "
+            f"generation_digest={sidecar_digest}，bundle.json 现为 "
+            f"{manifest_digest}。请重新导出 sidecar 或换回原 bundle。")
+
+
 def verify_vendor_phase_freshness(genesim: Path, config: str | Path) -> None:
     """conf 指向的 vendor phase sidecar 必须与磁盘 bundle 是同一套。
 
@@ -1403,24 +1439,27 @@ def verify_vendor_phase_freshness(genesim: Path, config: str | Path) -> None:
         vendor_path = genesim / vendor_value
     if not vendor_path.is_file():
         raise StepFailed(f"配置指向的 vendor phase sidecar 不存在：{vendor_path}")
-    bundle_info = (json.loads(vendor_path.read_text()).get("provenance")
-                   or {}).get("gml_bundle") or {}
-    bundle_path = bundle_info.get("path")
-    if not bundle_path:
-        return
-    manifest_path = Path(bundle_path) / "bundle.json"
-    if not manifest_path.is_file():
-        raise StepFailed(
-            f"vendor phase sidecar 记录的 bundle 不存在：{manifest_path}。"
-            "表与 GML 不是一套，请重新导出 sidecar。")
-    sidecar_digest = bundle_info.get("generation_digest")
-    manifest_digest = json.loads(manifest_path.read_text()).get(
-        "generation_digest")
-    if sidecar_digest != manifest_digest:
-        raise StepFailed(
-            f"vendor phase sidecar 与 bundle 不是同一套：sidecar 记录 "
-            f"generation_digest={sidecar_digest}，bundle.json 现为 "
-            f"{manifest_digest}。请重新导出 sidecar 或换回原 bundle。")
+    provenance = json.loads(vendor_path.read_text()).get("provenance") or {}
+    derivation = provenance.get("derivation")
+    if isinstance(derivation, dict):
+        # 派生表同时混合 G 行解码包与预填充底表两份来源：分别核对
+        # 解码原始表、预填充底表与 G 行包清单，不能只查顶层单值来源。
+        _check_freshness_table(
+            derivation.get("source_base_table"), "预填充底表")
+        decode_table = derivation.get("source_decode_table")
+        decode_payload = _check_freshness_table(decode_table, "解码原始表")
+        decode_bundle = (decode_payload.get("provenance") or {}).get(
+            "gml_bundle") or {}
+        if provenance.get("gml_bundle") != decode_bundle:
+            raise StepFailed(
+                "派生表顶层 gml_bundle 与解码原始表记录不一致："
+                "表与 G 行包不是同一套，请重新派生 sidecar。")
+        _check_bundle_freshness(provenance.get("gml_bundle"))
+    else:
+        bundle_info = provenance.get("gml_bundle") or {}
+        if not bundle_info.get("path"):
+            return
+        _check_bundle_freshness(bundle_info)
 
 
 def _find_main_log(profile_json: Path) -> Path:

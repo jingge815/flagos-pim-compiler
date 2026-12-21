@@ -122,7 +122,7 @@ def test_ceva_constraints_reject_wrong_shape(tmp_path):
 
 
 def test_ceva_machine_shape_whitelist(tmp_path):
-    """DIMM 即设备：8×8、4×16 与 4×8 是合法形状，2×32 等非物理形状被拒。"""
+    """DIMM 即设备：物理形状合法，2×32 等非物理形状与小图专用形状默认被拒。"""
     profile = load_profile(PROFILE_DIR / "ceva_64core_4e.json")
     for devices, clusters in ((8, 8), (4, 16), (1, 64), (1, 128), (4, 8)):
         raw = profile.to_json()
@@ -130,12 +130,40 @@ def test_ceva_machine_shape_whitelist(tmp_path):
         raw["clusters_per_device"] = clusters
         shaped = build_profile(raw)
         assert shaped.total_clusters == devices * clusters
+    for devices, clusters in ((2, 32), (1, 2), (2, 2)):
+        raw = profile.to_json()
+        raw["num_pim_devices"] = devices
+        raw["clusters_per_device"] = clusters
+        path = tmp_path / f"bad_shape_{devices}x{clusters}.json"
+        path.write_text(json.dumps(raw))
+        with pytest.raises(ValueError, match="1x1/1x64/1x128/8x8/4x16/4x8"):
+            load_profile(path)
+
+
+def test_test_only_machine_shapes_require_explicit_switch(tmp_path):
+    """小图 2/4 核形状只有档案显式声明测试开关时才允许，且随 JSON 往返。"""
+    profile = load_profile(PROFILE_DIR / "ceva_64core_4e.json")
+    for devices, clusters in ((1, 2), (2, 2)):
+        raw = profile.to_json()
+        raw["num_pim_devices"] = devices
+        raw["clusters_per_device"] = clusters
+        with pytest.raises(ValueError):
+            build_profile(raw)
+        raw["test_machine_shapes"] = True
+        shaped = build_profile(raw)
+        assert shaped.test_machine_shapes is True
+        assert shaped.total_clusters == devices * clusters
+        assert shaped.to_json()["test_machine_shapes"] is True
+        assert shaped.genesim_overrides()["system"]["test_machine_shapes"] is True
+    path = tmp_path / "test_shape.json"
     raw = profile.to_json()
-    raw["num_pim_devices"] = 2
-    raw["clusters_per_device"] = 32
-    path = tmp_path / "bad_shape.json"
+    raw.update(num_pim_devices=1, clusters_per_device=2,
+               test_machine_shapes=True)
     path.write_text(json.dumps(raw))
-    with pytest.raises(ValueError, match="1x1/1x64/1x128/8x8/4x16/4x8"):
+    assert load_profile(path).clusters_per_device == 2
+    raw["test_machine_shapes"] = "yes"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="test_machine_shapes"):
         load_profile(path)
 
 
@@ -291,6 +319,42 @@ def test_ceva_profile_host_pim_link_is_32gbs_customer_tier(tier):
         assert max(gbps for _, gbps in table) == peak
 
 
+@pytest.mark.parametrize("name", [
+    "ceva_64core_4e", "ceva_128core_4e", "ceva_32core_4e", "ceva_64core_1e"])
+def test_ceva_communication_parameters_declare_origin(name):
+    """通信参数都有来源登记，拓扑开关按甲方给定条件记为 customer。"""
+    raw = json.loads((PROFILE_DIR / f"{name}.json").read_text())
+    sources = raw["parameter_sources"]
+    keys = [key for key in sources
+            if key.startswith("comm_config")
+            or key == "pim.inter_cluster_communication"]
+    assert keys, name
+    for key in keys:
+        assert sources[key].get("origin"), (name, key)
+    assert raw["inter_cluster_communication"] == "host_relay", name
+    switch = sources["pim.inter_cluster_communication"]
+    assert switch["origin"] == "customer", (name, switch)
+
+
+@pytest.mark.parametrize("name", [
+    "ceva_64core_4e", "ceva_128core_4e", "ceva_32core_4e", "ceva_64core_1e"])
+def test_ceva_link_sources_cite_upmem_cross_architecture(name):
+    """HOST↔SMPU 链路来源写明厂商单 SMPU 实测与 UPMEM 论文跨架构参考。"""
+    import yaml
+
+    from genesim_bridge.paths import genesim_root
+
+    raw = json.loads((PROFILE_DIR / f"{name}.json").read_text())
+    evidence = raw["parameter_sources"]["comm_config.links"]["evidence"]
+    assert "UPMEM" in evidence and "跨架构参考" in evidence, name
+    conf_path = genesim_root() / "conf" / f"{name}.yaml"
+    if conf_path.is_file():
+        conf = yaml.safe_load(conf_path.read_text())
+        conf_evidence = (
+            conf["ceva"]["parameter_sources"]["comm_config.links"]["evidence"])
+        assert conf_evidence == evidence, name
+
+
 def test_unknown_field_is_rejected(tmp_path):
     raw = json.loads((PROFILE_DIR / "generic.json").read_text())
     raw["unexpected_knob"] = 1
@@ -436,7 +500,8 @@ def test_ceva_direct_route_requires_the_inter_cluster_link():
         link.to_json() for link in profile.links
         if (link.src_domain, link.dst_domain) != ("PIM", "PIM")]
     with pytest.raises(ValueError, match="PIM→PIM"):
-        profile.with_fields(links=links)
+        profile.with_fields(
+            inter_cluster_communication="direct", links=links)
 
 
 # ---- 评审 round04：通用系统预留与仿真容量同源 ----
@@ -646,3 +711,94 @@ def test_invalid_activation_bits_rejected():
     raw["ceva"]["activation_bits"] = 12
     with pytest.raises(ValueError, match="activation_bits"):
         build_profile(raw)
+
+
+_SOURCE_ELEMENTS = (
+    "厂商提供的单 SMPU 点对点实测曲线",
+    "UPMEM",
+    "跨架构参考",
+    "12 档",
+    "log-log",
+    "100 纳秒",
+    "半双工",
+    "主机中转",
+)
+
+
+def _skill_baseline_paths():
+    candidates = [
+        Path.home() / ".claude" / "skills",
+        Path("/data/user_data/jgfeng/.claude/skills"),
+    ]
+    for root in candidates:
+        paths = [
+            root / "ceva-perf-ana" / "references" / "smpu-hardware-baseline.md",
+            root / "ceva-single-dpu-perf" / "references" /
+            "smpu-hardware-baseline.md",
+        ]
+        if all(path.is_file() for path in paths):
+            return paths
+    return []
+
+
+def test_link_source_description_consistent_across_profiles_and_skills():
+    """档案、两份技能基准文件与新版瓶颈报告的链路来源要素一致。"""
+    for name in ("ceva_64core_4e", "ceva_64core_1e",
+                 "ceva_128core_4e", "ceva_32core_4e"):
+        raw = json.loads((PROFILE_DIR / f"{name}.json").read_text())
+        evidence = raw["parameter_sources"]["comm_config.links"]["evidence"]
+        for token in _SOURCE_ELEMENTS:
+            if token in ("主机中转", "半双工"):
+                continue
+            assert token in evidence, (name, token)
+        assert raw["inter_cluster_communication"] == "host_relay"
+        assert "100 纳秒" in evidence and "半双工" in evidence, name
+        # 12 档锚点数值保持不变。
+        links = {link["name"]: link for link in raw["links"]}
+        assert [item["size_bytes"] for item in
+                links["HOST_to_PIM"]["bandwidth_table"]] == [
+            8, 32, 128, 512, 2048, 8192, 32768, 131072,
+            524288, 2097152, 8388608, 33554432]
+        assert [item["size_bytes"] for item in
+                links["PIM_to_HOST"]["bandwidth_table"]] == [
+            8, 32, 128, 512, 2048, 8192, 32768, 131072,
+            524288, 2097152, 8388608, 33554432]
+
+    skill_paths = _skill_baseline_paths()
+    if not skill_paths:
+        pytest.skip("当前环境缺少两个 CEVA 技能基准文件")
+    for path in skill_paths:
+        text = path.read_text()
+        for token in _SOURCE_ELEMENTS:
+            assert token in text, (path, token)
+
+    reports = sorted(
+        (REPO_ROOT / "docs").glob("面向CEVA的模拟器性能瓶颈分析报告-*.docx"))
+    if not reports:
+        pytest.skip("当前工作区缺少瓶颈报告 docx")
+    latest = reports[-1]
+    if "20261218" in latest.name and not any(
+            "20261220" in path.name for path in reports):
+        pytest.skip("20261218 瓶颈报告早于来源统一修复，待主流程更新到 20261220 版")
+    import docx
+
+    document = docx.Document(str(latest))
+    paragraphs = "\n".join(para.text for para in document.paragraphs)
+    body = "".join(paragraphs.split())
+    for token in _SOURCE_ELEMENTS:
+        assert "".join(token.split()) in body, (latest, token)
+    source_table = next(
+        (table for table in document.tables
+         if table.rows and len(table.columns) >= 3
+         and "来源" in table.rows[0].cells[2].text),
+        None)
+    assert source_table is not None
+    checked = 0
+    for row in source_table.rows[1:]:
+        label = row.cells[0].text
+        if "Host" in label and "SMPU" in label:
+            source = "".join(row.cells[2].text.split())
+            for token in ("UPMEM", "跨架构参考", "单 SMPU 点对点实测曲线"):
+                assert "".join(token.split()) in source, (label, source)
+            checked += 1
+    assert checked >= 2, "表20前两行来源格未核对"

@@ -166,16 +166,51 @@ def test_standalone_export_rejects_partial_cores_before_loading_weights(
     assert "用满全部核" in message, message
 
 
-def test_partial_partition_plan_is_rejected_before_loading_weights(
+def test_partial_partition_plan_with_mapping_passes_the_core_check(
         monkeypatch, tmp_path):
-    """带核映射、但没用满画像全部核的方案：同样在装载权重之前退出，不留到导出函数里报错。"""
+    """带核映射的方案按映射核对，映射优先于整核一对一要求，不再被全核规则拒绝。"""
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({
         "version": 1, "num_dpus": 8, "num_stages": 2, "source": "fixed_tp4_pp2",
         "dpu_to_cluster": [[dpu_id // 8, dpu_id % 8] for dpu_id in range(8)]}))
     message, loads = _main_with_small_qwen3(
         monkeypatch, tmp_path, "--partition-plan", str(plan), "--model", "qwen3-32b")
-    assert loads == [], "方案没用满全部核却装载了权重"
+    assert loads == [], "核核对没通过就继续装载了权重"
+    assert "用满全部核" not in message, message
+    assert "图骨架" in message, message
+
+
+def test_standalone_entry_rejects_bad_explicit_mappings(
+        monkeypatch, tmp_path):
+    """独立入口同样执行显式映射的唯一性、完整性与边界校验。"""
+    cases = (
+        ("duplicate", [[0, 0]] * 8, "同一个物理核"),
+        ("short", [[0, 0]] * 4, "必须给全"),
+        ("out_of_range",
+         [[0, 0], [0, 1], [0, 2], [0, 3], [0, 4], [0, 5], [0, 6], [0, 8]],
+         "越界"),
+    )
+    for name, mapping, pattern in cases:
+        plan = tmp_path / f"{name}.json"
+        plan.write_text(json.dumps({
+            "version": 1, "num_dpus": 8, "num_stages": 2,
+            "source": "fixed_tp4_pp2", "dpu_to_cluster": mapping}))
+        run_dir = tmp_path / name
+        run_dir.mkdir()
+        message, loads = _main_with_small_qwen3(
+            monkeypatch, run_dir, "--partition-plan", str(plan),
+            "--model", "qwen3-32b")
+        assert loads == [], f"{name} 映射非法却装载了权重"
+        assert pattern in message, (name, message)
+
+
+def test_standalone_entry_rejects_one_core_without_mapping(
+        monkeypatch, tmp_path):
+    """不带映射且策略只用 1 颗核时，独立入口在装载权重之前拒绝。"""
+    message, loads = _main_with_small_qwen3(
+        monkeypatch, tmp_path, "--num-dpus", "1", "--num-stages", "1",
+        "--model", "qwen3-32b")
+    assert loads == []
     assert "用满全部核" in message, message
 
 

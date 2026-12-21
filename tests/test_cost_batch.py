@@ -283,10 +283,12 @@ def test_export_strategy_batch_passthrough(tmp_path, monkeypatch) -> None:
     逐相位产物全部进 PlacementExportResult.pimir_paths。"""
     import runtime.compile as compile_mod
     from genesim_bridge.placement_export import export_placement_for_strategy
-    from tests.test_placement_export import _write_fixture_ir
+    from tests.test_placement_export import _append_mlp_chain, _write_fixture_ir
 
     ir_path = tmp_path / "base.ir"
     _write_fixture_ir(ir_path)
+    ir_path.write_text(json.dumps(_append_mlp_chain(
+        json.loads(ir_path.read_text()))))
 
     seen_batch = []
     real_compile = compile_mod.compile_llama2
@@ -360,10 +362,12 @@ def test_export_replicas_sidecar_payload_and_kv_layout_offset(
     """
     import runtime.compile as compile_mod
     from genesim_bridge.placement_export import export_placement_for_strategy
-    from tests.test_placement_export import _write_fixture_ir
+    from tests.test_placement_export import _append_mlp_chain, _write_fixture_ir
 
     ir_path = tmp_path / "base.ir"
     _write_fixture_ir(ir_path)
+    ir_path.write_text(json.dumps(_append_mlp_chain(
+        json.loads(ir_path.read_text()))))
 
     real_compile = compile_mod.compile_llama2
     monkeypatch.setattr(compile_mod, "compile_llama2", real_compile)
@@ -552,10 +556,12 @@ def test_export_per_slot_prefill_delivers_host_plans(
     """
     import runtime.compile as compile_mod
     from genesim_bridge.placement_export import export_placement_for_strategy
-    from tests.test_placement_export import _write_fixture_ir
+    from tests.test_placement_export import _append_mlp_chain, _write_fixture_ir
 
     ir_path = tmp_path / "base.ir"
     _write_fixture_ir(ir_path)
+    ir_path.write_text(json.dumps(_append_mlp_chain(
+        json.loads(ir_path.read_text()))))
 
     seen: list[bool] = []
     real_compile = compile_mod.compile_llama2

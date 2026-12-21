@@ -8,9 +8,13 @@ genesim 既有的 `#pim.phase_spec` 相位链（推算）区分——同名不�
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
+import tempfile
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 # bundle 子图的三个 stage（与 gml_bridge/ceva.py 的 bundle_subdir 同域）；
@@ -82,6 +86,22 @@ class OperatorPhaseCost:
     stages: Dict[str, Dict[str, float]] = field(default_factory=dict)
     # view/formula 条目的计价依据；厂商周期与 absorbed 条目为 None。
     price: Optional[Dict[str, Any]] = None
+
+
+def write_sidecar_atomic(path: Any, data: Dict[str, Any]) -> None:
+    """同目录临时文件写盘后原子替换，避免并行读方看到半截 JSON。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=1, sort_keys=True) + "\n")
+        os.replace(temp_path, target)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 def _fail(message: str) -> ValueError:
@@ -363,7 +383,9 @@ def _check_stage_shape(stage: str, raw: Any) -> None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise _fail(f"staged_profiles.{stage}.shape.{key} 必须是正整数，"
                         f"收到 {value!r}")
-    if kv < query:
+    # 合批预填充的查询行数是组大小乘每槽长度，KV 窗口仍按每槽长度计，
+    # 所以 prefill 档允许 query_tokens 大于 kv_slots；其余档不允许。
+    if kv < query and stage != "prefill":
         raise _fail(
             f"staged_profiles.{stage}.shape.kv_slots={kv} 小于 query_tokens="
             f"{query}：注意力窗口装不下自身查询长度，形状身份自相矛盾")

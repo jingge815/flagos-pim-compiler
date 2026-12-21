@@ -389,6 +389,16 @@ class TestSidecarSchema:
         with pytest.raises(ValueError, match="自相矛盾"):
             vp.validate_sidecar_schema(sidecar)
 
+    def test_merged_prefill_shape_allows_query_larger_than_kv(self):
+        """合批预填充查询行数是组大小乘每槽长度，可大于每槽 KV 窗口。"""
+        sidecar = _dual_stage_sidecar()
+        prefill = next(
+            item for item in sidecar["provenance"]["staged_profiles"]
+            if item["stage"] == "prefill")
+        prefill["shape"] = {
+            "query_tokens": 512, "kv_slots": 256, "dtype": "float16"}
+        vp.validate_sidecar_schema(sidecar)
+
     def test_staged_hardware_context_mismatch_rejected(self):
         # 异 Engine 规格拒绝（round04 问题 4）：逐档硬件上下文与全局不一致
         # 时不能共用一份代价表。
@@ -1537,3 +1547,42 @@ def test_expected_frequency_match_accepted(tmp_path):
     configuration = collected["provenance"]["configuration"]
     assert configuration["frequency_mhz"] == 750.0
     assert configuration["cycle_period_ns"] == pytest.approx(1.3333333333)
+
+def test_extract_stage_shape_reads_frames_batch_query_tokens() -> None:
+    """合批解码的 DQ 形状首维统一是帧数 G，注意力 DQ 也带帧轴。"""
+    from genesim_bridge.vendor_phase_costs import extract_stage_shape
+
+    gml = """graph [
+  node [
+    label "dynamic_quantization_params_1"
+    original_shape "[2, 1, 1, 4096]"
+    output_buffer_dtype "int8"
+  ]
+  node [
+    label "dynamic_quantization_params_2"
+    original_shape "[2, 1, 1, 11008]"
+    output_buffer_dtype "int8"
+  ]
+  node [
+    label "dynamic_quantization_params_3"
+    original_shape "[2, 1, 1, 1024]"
+    output_buffer_dtype "int8"
+  ]
+  node [
+    label "dynamic_quantization_params_4"
+    original_shape "[2, 1, 1, 1024]"
+    output_buffer_dtype "int8"
+  ]
+  node [
+    label "dynamic_quantization_params_5"
+    original_shape "[2, 1, 1, 1024]"
+    output_buffer_dtype "int8"
+  ]
+]
+"""
+    assert extract_stage_shape(gml) == {
+        "query_tokens": 2, "kv_slots": 1024, "dtype": "int8"}
+    with pytest.raises(RuntimeError, match="查询长度不一致"):
+        extract_stage_shape(gml.replace(
+            'original_shape "[2, 1, 1, 1024]"',
+            'original_shape "[3, 1, 1, 1024]"', 1))

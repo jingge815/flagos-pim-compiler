@@ -30,6 +30,9 @@ CEVA_LINK_DOMAINS = ("HOST", "PIM", "CPU")
 # 正式 CEVA 机器的合法 (设备数, 每设备簇数) 组合，与 genesim
 # config_loader.CEVA_MACHINE_SHAPES 同一契约；总核数为机器身份。
 CEVA_MACHINE_SHAPES = ((1, 1), (1, 64), (1, 128), (8, 8), (4, 16), (4, 8))
+# 通信对账小图使用的 2 核与 4 核临时形状；仅当画像显式声明
+# test_machine_shapes=True 时放行，正式档案不得使用。
+CEVA_TEST_MACHINE_SHAPES = ((1, 2), (2, 2))
 
 # 参与编译键的字段。时钟、周期、链路和基配置只影响仿真。
 _COMPILE_FIELDS = (
@@ -151,6 +154,8 @@ class HardwareProfile:
     ceva: CevaProfile | None = None
     # phase 域实验专用：vendor 黑盒的参数化换算档（None=固定黑盒，行为不变）。
     vendor_phase_scaling: Mapping[str, float] | None = None
+    # 测试专用：允许 CEVA_TEST_MACHINE_SHAPES 中的 2/4 核小图形状。
+    test_machine_shapes: bool = False
 
     def __post_init__(self) -> None:
         # 加载时复制映射，候选通过 replace 修改，不共享可变状态。
@@ -315,6 +320,8 @@ class HardwareProfile:
             overrides["scheduler"] = {
                 "vendor_phase_scaling": dict(self.vendor_phase_scaling),
             }
+        if self.test_machine_shapes:
+            overrides.setdefault("system", {})["test_machine_shapes"] = True
         if self.ceva is not None:
             overrides["ceva"] = {
                 "execution_scope": "npm_core",
@@ -366,6 +373,8 @@ class HardwareProfile:
         }
         if self.vendor_phase_scaling is not None:
             payload["vendor_phase_scaling"] = dict(self.vendor_phase_scaling)
+        if self.test_machine_shapes:
+            payload["test_machine_shapes"] = True
         return payload
 
     def with_fields(self, **changes: Any) -> "HardwareProfile":
@@ -393,7 +402,8 @@ def build_profile(raw: Mapping[str, Any], overrides: Mapping[str, Any] | None = 
     unknown = set(data) - PROFILE_FIELDS
     if unknown:
         raise ValueError(f"画像里有未知字段：{sorted(unknown)}")
-    missing = PROFILE_FIELDS - set(data) - {"ceva", "vendor_phase_scaling"}
+    missing = PROFILE_FIELDS - set(data) - {
+        "ceva", "vendor_phase_scaling", "test_machine_shapes"}
     if missing:
         raise ValueError(f"画像缺少必填字段：{sorted(missing)}")
     if overrides:
@@ -489,6 +499,10 @@ def _validate_profile(profile: HardwareProfile) -> None:
     if profile.compiler_target != COMPILER_TARGET:
         raise ValueError(
             f"compiler_target 固定为 {COMPILER_TARGET!r}，收到 {profile.compiler_target!r}")
+    if not isinstance(profile.test_machine_shapes, bool):
+        raise ValueError(
+            "test_machine_shapes 必须是布尔值，收到 "
+            f"{profile.test_machine_shapes!r}")
     for name in (
         "num_pim_devices", "clusters_per_device", "tensors_per_cluster",
         "cluster_memory_bytes", "wram_bytes_per_dpu", "multipliers",
@@ -615,11 +629,12 @@ def _validate_zone_cycle_factors(factors: Mapping[str, float]) -> None:
 
 def _validate_ceva(profile: HardwareProfile) -> None:
     """CEVA 的既有约束：形状白名单、每簇一个 TensorPU。"""
-    if (profile.num_pim_devices, profile.clusters_per_device) not in (
-            CEVA_MACHINE_SHAPES):
+    allowed = (CEVA_MACHINE_SHAPES + CEVA_TEST_MACHINE_SHAPES
+               if profile.test_machine_shapes else CEVA_MACHINE_SHAPES)
+    if (profile.num_pim_devices, profile.clusters_per_device) not in allowed:
         raise ValueError(
             "CEVA 机器形状 (设备×簇) 必须是 "
-            f"{'/'.join(f'{d}x{c}' for d, c in CEVA_MACHINE_SHAPES)}，"
+            f"{'/'.join(f'{d}x{c}' for d, c in allowed)}，"
             f"收到 {profile.num_pim_devices}x{profile.clusters_per_device}")
     if profile.tensors_per_cluster != 1:
         raise ValueError("CEVA 画像每簇只允许一个 TensorPU")

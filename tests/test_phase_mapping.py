@@ -1349,3 +1349,20 @@ class TestStageTwoAlignment:
         assert cov["view_ops"] == 2
         assert cov["formula_ops"] == 0
         assert "non_gml_ops" not in cov and "out_of_domain_ops" not in cov
+
+def test_frames_batch_dims_domain_accepts_frames_axis_shapes() -> None:
+    """合批解码帧轴：厂商缓冲首维是 G，逐头 IR 泛化形状可少帧维。"""
+    assert pm._dims_domain_ok(
+        [2, 4096], [2, 1, 1, 4096], False, 32, frames_batch=2)
+    assert pm._dims_domain_ok(
+        [2, 128], [2, 1, 1, 4096], True, 32, frames_batch=2)
+    assert pm._dims_domain_ok(
+        [1024, 128], [2, 1, 1024, 128], True, 32, frames_batch=2)
+    assert pm._dims_domain_ok(
+        [2, 1024], [2, 1, 1, 1024], True, 32, frames_batch=2)
+    assert not pm._dims_domain_ok(
+        [4, 4096], [2, 1, 1, 4096], False, 32, frames_batch=2)
+    assert pm._stage_window({
+        1: (2, 1, 1, 4096), 2: (2, 1, 1, 11008),
+        3: (2, 1, 1, 1024), 4: (2, 1, 1, 1024), 5: (2, 1, 1, 1024),
+    }) == {"Tq": 2, "KV": 1024}

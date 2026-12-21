@@ -121,7 +121,8 @@ def _feeds_from_rope(node: Node) -> bool:
             return True
         if current.target not in (torch.ops.aten.transpose.int,
                                   torch.ops.aten.permute.default,
-                                  torch.ops.aten.view.default):
+                                  torch.ops.aten.view.default,
+                                  torch.ops.aten.reshape.default):
             return False
         current = current.args[0]
     return False
@@ -148,14 +149,30 @@ def _mark_cache_updates(gm: GraphModule, copies: list[Node],
         if is_key:
             _transpose_key_once(gm, copy)
 
-    # Q：不进 cache 的那条 RoPE，其后的换轴由 RoPE 节点自己完成。
+    # Q：不进 cache 的那条 RoPE，其后的换轴或 reshape 由 RoPE 节点自己完成。
     for node in gm.graph.nodes:
         if ROPE_META_KEY not in node.meta:
             continue
         users = list(node.users)
-        if (len(users) == 1 and users[0].target is torch.ops.aten.transpose.int
-                and not any(KV_DMA_META_KEY in u.meta for u in users[0].users)):
+        if (len(users) == 1 and users[0].target in _LAYOUT_OPS
+                and not _layout_leads_to_kv_dma(users[0])):
             users[0].meta[ABSORBED_META_KEY] = True
+
+
+_LAYOUT_OPS = (torch.ops.aten.transpose.int, torch.ops.aten.permute.default,
+               torch.ops.aten.view.default, torch.ops.aten.reshape.default)
+
+
+def _layout_leads_to_kv_dma(node: Node) -> bool:
+    """沿布局算子往下是否到 KV DMA：K 路的换轴不能被折进 RoPE。"""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if KV_DMA_META_KEY in current.meta:
+            return True
+        if current.target in _LAYOUT_OPS:
+            stack.extend(current.users)
+    return False
 
 
 def _arrange_prefill(gm: GraphModule) -> None:

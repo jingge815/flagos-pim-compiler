@@ -506,6 +506,78 @@ class TestPhaseHelpers:
         conf.write_text("scheduler:\n  cost_sidecar_file: \"\"\n")
         rfp.verify_vendor_phase_freshness(genesim, conf)
 
+    def _derived_freshness_fixture(self, tmp_path, *,
+                                   manifest_digest="c" * 64):
+        import hashlib
+
+        def sha(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        genesim = tmp_path / "genesim"
+        (genesim / "models").mkdir(parents=True)
+        bundle = tmp_path / "bundle-vcb2"
+        bundle.mkdir()
+        (bundle / "bundle.json").write_text(json.dumps(
+            {"generation_digest": manifest_digest}))
+        base = tmp_path / "base.json"
+        base.write_text(json.dumps({"base": 1}))
+        decode = tmp_path / "decode.json"
+        decode.write_text(json.dumps({"provenance": {
+            "gml_bundle": {"path": str(bundle),
+                           "generation_digest": manifest_digest}}}))
+        derived = {
+            "provenance": {
+                "gml_bundle": {"path": str(bundle),
+                               "generation_digest": manifest_digest},
+                "derivation": {
+                    "group": 2,
+                    "source_base_table": {
+                        "path": str(base), "sha256": sha(base)},
+                    "source_decode_table": {
+                        "path": str(decode), "sha256": sha(decode)},
+                },
+            }}
+        vendor = genesim / "models" / "vendor_phase.json"
+        vendor.write_text(json.dumps(derived))
+        conf = tmp_path / "conf.yaml"
+        conf.write_text("scheduler:\n  vendor_phase_file: "
+                        f"\"{vendor}\"\n")
+        return genesim, conf, bundle, base, derived
+
+    def test_verify_vendor_phase_freshness_checks_derived_sources(
+            self, tmp_path):
+        """派生表分别核对 G 行包清单、解码原始表与预填充底表摘要。"""
+        genesim, conf, bundle, base, _ = self._derived_freshness_fixture(
+            tmp_path)
+        rfp.verify_vendor_phase_freshness(genesim, conf)
+
+        manifest = bundle / "bundle.json"
+        manifest.write_text(json.dumps({"generation_digest": "d" * 64}))
+        with pytest.raises(rfp.StepFailed, match="不是同一套"):
+            rfp.verify_vendor_phase_freshness(genesim, conf)
+
+        # 刷新清单摘要后篡改预填充底表，必须由底表摘要检查拦住。
+        manifest.write_text(json.dumps({"generation_digest": "c" * 64}))
+        base.write_text(json.dumps({"base": 2}))
+        with pytest.raises(rfp.StepFailed, match="预填充底表"):
+            rfp.verify_vendor_phase_freshness(genesim, conf)
+
+    def test_verify_vendor_phase_freshness_rejects_stale_top_bundle(
+            self, tmp_path):
+        """派生表顶层包来源与解码原始表记录不一致时直接拒绝。"""
+        genesim, conf, bundle, _, derived = self._derived_freshness_fixture(
+            tmp_path)
+        other = tmp_path / "bundle-old"
+        other.mkdir()
+        (other / "bundle.json").write_text(json.dumps(
+            {"generation_digest": "c" * 64}))
+        derived["provenance"]["gml_bundle"] = {
+            "path": str(other), "generation_digest": "c" * 64}
+        vendor = genesim / "models" / "vendor_phase.json"
+        vendor.write_text(json.dumps(derived))
+        with pytest.raises(rfp.StepFailed, match="gml_bundle"):
+            rfp.verify_vendor_phase_freshness(genesim, conf)
+
     def test_phase_export_costs_passes_allow_formula(self, tmp_path,
                                                       monkeypatch):
         """P3 导出命令带 --allow-formula：实测块外的末尾 RMSNORM 按同型

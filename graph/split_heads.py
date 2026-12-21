@@ -219,7 +219,7 @@ def _expand_one(
                     scores_val + mask_val
                     if scores_val is not None and mask_val is not None
                     else scores_val)
-                _rename(graph, masked, f"mha_mask_head{head}")
+                _rename(graph, masked, f"mha_masking_head{head}")
                 masked.meta[HEAD_ROLE_META_KEY] = ROLE_MASK
                 masked.meta[HEAD_INDEX_META_KEY] = head
                 current = masked

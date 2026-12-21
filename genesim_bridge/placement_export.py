@@ -12,10 +12,12 @@ from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict
 
-from torch.fx import GraphModule
+from torch.fx import GraphModule, Node
 
 from contracts.dtypes import WeightResidency
-from contracts.graph_meta import (DEVICE_DPU, FUSED_TAIL_META_KEY, REDISTRIBUTE_META_KEY, SPEC_META_KEY)
+from contracts.graph_meta import (
+    DEVICE_DPU, DEVICE_HOST, FUSED_TAIL_META_KEY, REDISTRIBUTE_META_KEY,
+    SPEC_META_KEY)
 from graph.spec_prop import _consumers_through_slices
 
 if TYPE_CHECKING:  # 只为类型标注；运行时不拖进算子编译那条依赖链。
@@ -91,13 +93,31 @@ def _graph_export_shape(gm: GraphModule) -> tuple[int, int]:
     raise ValueError("图上没有 input_ids，无法确定导出形状")
 
 
+def _rope_table_names(gm: GraphModule) -> set[str]:
+    """用既有 RoPE 结构匹配识别 cos/sin，避免与方形 attention mask 混淆。"""
+    from graph.fuse_rope import _match
+
+    names = set()
+    for node in gm.graph.nodes:
+        match = _match(node)
+        if match is None:
+            continue
+        for table in (match.cos, match.sin):
+            # 重分布边可能直接挂在 getitem/to 等生产节点上，而不是 unsqueeze。
+            current = table
+            while current is not None and current.name not in names:
+                names.add(current.name)
+                inputs = current.all_input_nodes
+                current = inputs[0] if len(inputs) == 1 else None
+    return names
+
+
 def _export_seq_len(edge, export_seq_len: int) -> int | None:
     """边是否按导出序列长度线性计字节；不是时返回 None。
 
     激活张量恰有一维等于导出序列长度，整份字节里已经乘过它一次，仿真侧
     要先除回去再按本次 forward 的长度放大。整型张量是 token id，长度是
-    词表位置；序列维出现不止一次的是 attention mask，按平方增长。两者
-    都不随 token 数线性变化。
+    词表位置；序列维出现不止一次的是 attention mask，按平方增长。
     """
     if not edge.dtype.startswith("float"):
         return None
@@ -107,6 +127,39 @@ def _export_seq_len(edge, export_seq_len: int) -> int | None:
     if math.prod(edge.shape) == 0 or int(edge.nbytes) % math.prod(edge.shape):
         return None
     return export_seq_len
+
+
+def _normalized_edge_nbytes(edge, export_batch: int) -> int:
+    """集合边的单行字节口径：导出图按 [B_export, S] 编译时除回单行。"""
+    nbytes = edge.nbytes
+    if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes <= 0:
+        raise ValueError(
+            f"重分布边 {edge.edge_id} 的 nbytes 必须是正整数，"
+            f"收到 {nbytes!r}。")
+    # 图按 [B_export, S] 导出：激活与 token id 的字节都乘过 batch 维。写出前
+    # 除回单行口径，消费侧按本次 forward 的真实行数（Tq）计价，通信量才与
+    # 编译档解耦（K6 根因）；掩码等广播形状首维是 1，不含 batch 因子，不除。
+    if export_batch > 1 and edge.shape and int(edge.shape[0]) == export_batch:
+        if nbytes % export_batch:
+            raise ValueError(
+                f"重分布边 {edge.edge_id} 的 nbytes {nbytes} 无法按导出 "
+                f"batch={export_batch} 整除为单行口径")
+        nbytes //= export_batch
+    return nbytes
+
+
+def _skipped_rope_identity(edge, export_seq_len: int, export_batch: int) -> dict:
+    """登记被跳过的 RoPE 边身份；字段与集合边记录一一对应，供门禁结构核对。"""
+    src_dpus, dst_dpus = _edge_dpu_locations(edge)
+    return {
+        "type": edge.type,
+        "nbytes": _normalized_edge_nbytes(edge, export_batch),
+        "seq_len": _export_seq_len(edge, export_seq_len),
+        "src_dpu_ids": src_dpus,
+        "dst_dpu_ids": dst_dpus,
+        "from_placement": edge.from_placement.kind,
+        "to_placement": edge.to_placement.kind,
+    }
 
 
 def _collective_number_errors(nbytes: int, seq_len: int | None) -> list[str]:
@@ -136,42 +189,400 @@ def _collective_number_errors(nbytes: int, seq_len: int | None) -> list[str]:
     return []
 
 
-def _collective_entry(edge, export_seq_len: int, export_batch: int) -> dict:
+def _shard_bytes(edge, spec, dpu_ids: list[int], nbytes: int) -> list[int]:
+    """按各分片占全局张量的元素比例分摊 nbytes，除不尽直接抛错。"""
+    total = prod(edge.shape)
+    sizes = []
+    for dpu_id in dpu_ids:
+        local = prod(spec.shard_map[dpu_id].local_shape)
+        if total <= 0 or (nbytes * local) % total:
+            raise ValueError(
+                f"重分布边 {edge.edge_id} 的分片 {dpu_id} 字节无法整除："
+                f"nbytes={nbytes}, 分片元素数={local}, 全局元素数={total}。")
+        sizes.append(nbytes * local // total)
+    return sizes
+
+
+def _source_bytes(edge, nbytes: int) -> list[int]:
+    """每个源 DPU 上传的字节：分片来源按分片比例分摊，其余为整份 nbytes。"""
+    dpu_ids = sorted(edge.src_loc.get("dpus", ()))
+    if not dpu_ids or edge.from_placement.kind != "Shard":
+        return [nbytes] * len(dpu_ids)
+    return _shard_bytes(edge, edge.src_spec, dpu_ids, nbytes)
+
+
+def _destination_bytes(edge, nbytes: int) -> list[int]:
+    """每个目的 DPU 下载的字节：分片目的按分片比例分摊，完整副本为整份。"""
+    dpu_ids = sorted(edge.dst_loc.get("dpus", ()))
+    if not dpu_ids:
+        return []
+    if edge.to_placement.kind == "Replicate":
+        return [nbytes] * len(dpu_ids)
+    if edge.to_placement.kind == "Shard":
+        return _shard_bytes(edge, edge.dst_spec, dpu_ids, nbytes)
+    raise ValueError(
+        f"重分布边 {edge.edge_id} 的目的布局 {edge.to_placement.kind!r} 无法计价。")
+
+
+def _upstream_operator_weights(node, weight_to_op: dict) -> set[int]:
+    """节点上游全部 `get_attr` 权重里命中的 IR 算子编号，找到两枚即停。
+
+    优化 pass 会把 GEMM 拆成逐块拷贝与拼接，权重不再是生产节点的直接入参，
+    所以沿输入往上找；命中两枚以上说明不是单个 GEMM 的生产节点。
+    线性层只沿权重实参追，避免把激活支路上上一层权重当成自己的权重。
+    """
+    found: set[int] = set()
+    seen: set[str] = set()
+    stack = [node]
+    while stack and len(found) < 2:
+        current = stack.pop()
+        if current.name in seen:
+            continue
+        seen.add(current.name)
+        if current.op == "get_attr":
+            op_id = weight_to_op.get(str(current.target))
+            if op_id is not None:
+                found.add(op_id)
+            continue
+        if (current.op == "call_function"
+                and str(current.target) == "aten.linear.default"):
+            weight = (current.args[1] if len(current.args) > 1
+                      else current.kwargs.get("weight"))
+            if isinstance(weight, Node):
+                stack.append(weight)
+            continue
+        stack.extend(current.all_input_nodes)
+    return found
+
+
+_FX_DIRECT_ACTIVATION_OP_TYPES = {
+    "aten.silu.default": "SILU",
+    "aten.gelu.default": "GELU",
+}
+
+
+def _node_in_mlp(node) -> bool:
+    """FX 节点模块栈是否明确属于前馈 MLP，门控相乘只在该模块内成立。"""
+    stack = node.meta.get("nn_module_stack") or {}
+    for path, _type in stack.values():
+        text = str(path)
+        if ".mlp" in text or text.endswith("mlp") or ".MLP" in text:
+            return True
+        if "MLP" in str(_type):
+            return True
+    return False
+
+
+def _fx_activation_op_type(node) -> str | None:
+    """FX 节点对应的激活类型；aten.mul.Tensor 只有 MLP 门控角色才是 VECTOR_MUL。"""
+    target = str(node.target)
+    if target in _FX_DIRECT_ACTIVATION_OP_TYPES:
+        return _FX_DIRECT_ACTIVATION_OP_TYPES[target]
+    if target == "aten.mul.Tensor" and _node_in_mlp(node):
+        return "VECTOR_MUL"
+    return None
+
+
+def _edge_dpu_locations(edge) -> tuple[list[int], list[int]]:
+    """校验并返回重分布边源与目的 DPU 列表；缺位置字段或非列表直接抛错。"""
+    edge_id = getattr(edge, "edge_id", "?")
+    result: list[list[int]] = []
+    for attr in ("src_loc", "dst_loc"):
+        loc = getattr(edge, attr, None)
+        if not isinstance(loc, dict):
+            raise ValueError(
+                f"重分布边 {edge_id} 缺少合法的 {attr} 位置字典，收到 {loc!r}。")
+        if "dpus" in loc:
+            dpus = loc["dpus"]
+        elif loc.get("device") == DEVICE_HOST:
+            dpus = []
+        else:
+            raise ValueError(
+                f"重分布边 {edge_id} 的 {attr} 缺少 dpus 列表，收到 {loc!r}。")
+        if not isinstance(dpus, (list, tuple)):
+            raise ValueError(
+                f"重分布边 {edge_id} 的 {attr}.dpus 必须是列表，收到 {dpus!r}。")
+        for dpu_id in dpus:
+            if (isinstance(dpu_id, bool) or not isinstance(dpu_id, int)
+                    or dpu_id < 0):
+                raise ValueError(
+                    f"重分布边 {edge_id} 的 {attr}.dpus 必须是非负整数，"
+                    f"收到 {dpu_id!r}。")
+        result.append(sorted(dpus))
+    return result[0], result[1]
+
+
+def _edge_dpu_participants(edge) -> set[int]:
+    """重分布边参与的 DPU 集合；位置字段缺失或类型非法直接抛错。"""
+    src_dpus, dst_dpus = _edge_dpu_locations(edge)
+    return set(src_dpus) | set(dst_dpus)
+
+
+_ATTENTION_TP_ROLES = ("q_proj", "k_proj", "v_proj", "o_proj")
+_MLP_TP_ROLES = ("gate_proj", "up_proj", "down_proj")
+
+
+def _tp_group_for_role(role: str) -> tuple[str, ...] | None:
+    """投影身份所属的同层 TP 组。"""
+    if role in _ATTENTION_TP_ROLES:
+        return _ATTENTION_TP_ROLES
+    if role in _MLP_TP_ROLES:
+        return _MLP_TP_ROLES
+    return None
+
+
+def _layer_tp_group_shards(
+    ir: dict, operators: dict, layer: int, roles: tuple[str, ...],
+) -> dict | None:
+    """该层 roles 的完整多分片 TP 组；成员、分片数或分片 DPU 集合不一致返回 None。"""
+    group = set(ir.get("subgraphs", [])[layer])
+    found = {}
+    for raw_id, entry in operators.items():
+        if not isinstance(entry, dict):
+            continue
+        if int(raw_id) not in group:
+            continue
+        role = entry.get("semantic_role")
+        if role not in roles:
+            continue
+        shards = entry.get("shards")
+        if not isinstance(shards, list) or len(shards) <= 1:
+            return None
+        found[role] = shards
+    if set(found) != set(roles):
+        return None
+    if len({len(shards) for shards in found.values()}) != 1:
+        return None
+    if len({frozenset(_shard_dpus(shards)) for shards in found.values()}) != 1:
+        return None
+    return found
+
+
+def _op_layer_of(ir: dict, op_id: int) -> int | None:
+    for layer, group in enumerate(ir.get("subgraphs", [])):
+        if op_id in group:
+            return layer
+    return None
+
+
+def _shard_dpus(shards) -> set:
+    return {
+        shard.get("dpu_id") for shard in shards
+        if isinstance(shard, dict)
+    }
+
+
+def _layer_activation_op(ir: dict, layer: int, op_type: str) -> int | None:
+    """层子图 MLP 投影区间内与 fx 节点类型一致的唯一激活 IR 算子。"""
+    group = ir.get("subgraphs", [])[layer]
+    ir_ops = {op["op_id"]: op for op in ir.get("operators", ())}
+    role_positions = [
+        index for index, op_id in enumerate(group)
+        if ir_ops.get(op_id, {}).get("semantic_role") in _MLP_TP_ROLES
+    ]
+    if not role_positions:
+        return None
+    candidates = group[min(role_positions):max(role_positions) + 1]
+    matches = [
+        op_id for op_id in candidates
+        if ir_ops.get(op_id, {}).get("op_type") == op_type
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _weight_to_op(operators: dict) -> dict:
+    return {
+        entry["weight"]: int(raw_id)
+        for raw_id, entry in operators.items()
+        if isinstance(entry, dict) and entry.get("weight")
+    }
+
+
+def _structured_producer_op(node, layer: int | None, ir: dict,
+                            weight_to_op: dict) -> tuple[int | None, str | None]:
+    """按节点角色与权重身份解析结构化生产算子，返回 (编号, 激活类型)。"""
+    activation_type = _fx_activation_op_type(node)
+    if activation_type is not None:
+        if layer is None:
+            return None, activation_type
+        return _layer_activation_op(ir, layer, activation_type), activation_type
+    matched = _upstream_operator_weights(node, weight_to_op)
+    if len(matched) == 1:
+        return matched.pop(), None
+    return None, None
+
+
+def _validate_shard_producer(
+    edge, op_id: int, layer: int | None, ir: dict, operators: dict,
+    participants: set[int], multi_participant: bool,
+) -> int:
+    """校验分片来源的生产算子会被模拟器展开，并核对参与者覆盖。"""
+    entry = operators.get(str(op_id))
+    entry_type = entry.get("op_type") if isinstance(entry, dict) else None
+    ir_entry = next(
+        (item for item in ir.get("operators", ())
+         if item.get("op_id") == op_id), None)
+    ir_type = ir_entry.get("op_type") if isinstance(ir_entry, dict) else None
+    # 算子类别以 IR 为准，放置条目类型与 IR 不一致时在 GEMM 分支被拒绝。
+    kind_type = ir_type if ir_type is not None else entry_type
+    if kind_type in ("SILU", "GELU", "VECTOR_MUL"):
+        activation_layer = _op_layer_of(ir, op_id)
+        if activation_layer is None:
+            activation_layer = layer
+        if activation_layer is None:
+            raise ValueError(
+                f"重分布边 {edge.edge_id} 的分片来源激活算子 {op_id} 不在任何层。")
+        if multi_participant:
+            mlp_roles = _layer_tp_group_shards(
+                ir, operators, activation_layer, _MLP_TP_ROLES)
+            if mlp_roles is None:
+                raise ValueError(
+                    f"重分布边 {edge.edge_id} 的分片来源节点 "
+                    f"{edge.src} 解析到激活算子 {op_id}（{entry_type}），"
+                    f"但第 {activation_layer} 层没有完整多分片 MLP 组，"
+                    "模拟器不会展开该算子。")
+            for data in mlp_roles.values():
+                shard_dpus = _shard_dpus(data)
+                if participants and not participants <= shard_dpus:
+                    raise ValueError(
+                        f"重分布边 {edge.edge_id} 的分片来源 DPU "
+                        f"{sorted(participants)} 未被第 {activation_layer} 层 "
+                        f"MLP 分片覆盖 {sorted(shard_dpus)}。")
+        return op_id
+    shards = entry.get("shards") if isinstance(entry, dict) else None
+    if (not isinstance(entry, dict)
+            or entry_type != "GEMM"
+            or not isinstance(shards, list)
+            or not shards
+            or (multi_participant and len(shards) <= 1)):
+        raise ValueError(
+            f"重分布边 {edge.edge_id} 的分片来源节点 {edge.src} "
+            f"指向算子 {op_id}，但放置产物里它不是可用分片 GEMM"
+            f"（op_type={entry_type!r}, shards={shards!r}）："
+            "模拟器无法为它定位分片子算子。")
+    if multi_participant:
+        op_layer = _op_layer_of(ir, op_id)
+        roles = _tp_group_for_role(entry.get("semantic_role"))
+        group_shards = (
+            None if op_layer is None or roles is None else
+            _layer_tp_group_shards(ir, operators, op_layer, roles))
+        if group_shards is None:
+            raise ValueError(
+                f"重分布边 {edge.edge_id} 的分片来源算子 {op_id}"
+                f"（role={entry.get('semantic_role')!r}, "
+                f"layer={op_layer!r}）不在完整同层多分片 TP 组"
+                "（成员齐全、分片数与分片 DPU 集合一致）中，"
+                "模拟器不会展开它。")
+        if participants and not participants <= _shard_dpus(shards):
+            raise ValueError(
+                f"重分布边 {edge.edge_id} 的分片来源 DPU "
+                f"{sorted(participants)} 未被算子 {op_id} 的分片覆盖 "
+                f"{sorted(_shard_dpus(shards))}。")
+    return op_id
+
+
+def _producer_op_id(
+    edge, nodes_by_name: dict, ir: dict, operators: dict,
+    producer_map: dict | None = None,
+) -> int | None:
+    """生产节点对应的 IR 算子编号，优先查放置产物内部显式映射。
+
+    映射由导出时按权重身份与 MLP 角色元数据建立；直接调用未给映射时按同一
+    规则解析。分片来源边必须解析到模拟器可展开的分片 GEMM 或完整同层 MLP
+    组内激活算子，定位不到直接抛错；普通 aten.mul.Tensor 不走激活分支。
+    其余边上游恰好命中一枚算子权重时取对应 GEMM，否则取所在层最后一个 IR
+    算子；节点不在任何一层时返回 None。
+    """
+    from graph.spec_prop import _layer_of_node
+
+    node = nodes_by_name[edge.src]
+    is_shard = edge.from_placement.kind == "Shard"
+    participants = _edge_dpu_participants(edge)
+    multi_participant = len(participants) >= 2
+    layer = _layer_of_node(node)
+
+    if producer_map is not None and edge.src in producer_map:
+        mapped = producer_map[edge.src]
+        if mapped is None:
+            raise ValueError(
+                f"重分布边 {edge.edge_id} 的内部生产算子映射为空：{edge.src}。")
+        if is_shard:
+            return _validate_shard_producer(
+                edge, mapped, layer, ir, operators, participants,
+                multi_participant)
+        return mapped
+
+    resolved, activation_type = _structured_producer_op(
+        node, layer, ir, _weight_to_op(operators))
+    if activation_type is not None:
+        # 激活节点自身就是张量生产者，不得沿上游权重改认 GEMM。
+        if layer is not None:
+            if resolved is not None:
+                if is_shard:
+                    return _validate_shard_producer(
+                        edge, resolved, layer, ir, operators, participants,
+                        multi_participant)
+                return resolved
+            if is_shard:
+                raise ValueError(
+                    f"重分布边 {edge.edge_id} 的分片来源节点 {edge.src} 无法"
+                    f"定位同层唯一{activation_type}激活生产算子，"
+                    "禁止退回层末算子。")
+            return int(ir["subgraphs"][layer][-1])
+        if is_shard:
+            raise ValueError(
+                f"重分布边 {edge.edge_id} 的分片来源节点 {edge.src} 不在任何层，"
+                f"无法定位{activation_type}激活生产算子。")
+        return None
+
+    if resolved is not None:
+        if is_shard:
+            return _validate_shard_producer(
+                edge, resolved, layer, ir, operators, participants,
+                multi_participant)
+        return resolved
+    if layer is None:
+        return None
+    if is_shard:
+        raise ValueError(
+            f"重分布边 {edge.edge_id} 的分片来源节点 {edge.src} 无法定位"
+            "唯一 GEMM 或 MLP 激活生产算子，禁止退回层末算子。")
+    return int(ir["subgraphs"][layer][-1])
+
+
+def _build_producer_op_map(
+    source_names: set[str], nodes_by_name: dict, ir: dict, operators: dict,
+) -> dict[str, int]:
+    """为集合边源节点建立显式 FX 节点→IR 算子映射表。"""
+    weight_to_op = _weight_to_op(operators)
+    result: dict[str, int] = {}
+    for name in sorted(source_names):
+        node = nodes_by_name.get(name)
+        if node is None:
+            continue
+        from graph.spec_prop import _layer_of_node
+
+        op_id, _activation = _structured_producer_op(
+            node, _layer_of_node(node), ir, weight_to_op)
+        if op_id is not None:
+            result[name] = op_id
+    return result
+
+
+def _collective_entry(
+    edge, export_seq_len: int, export_batch: int,
+    nodes_by_name: dict, ir: dict, operators: dict,
+    producer_map: dict | None = None,
+) -> dict:
     """把一条重分布边写成 GeneSim 可消费的集合通信记录（单行字节口径）。
 
     字段契约与 GeneSim 的 `collective_edge_errors` 保持一致：nbytes 与
     dpu_ids 必须是正整数，字节量与派生系数还必须能被浮点成本模型表示，
     非法值不能靠 int() 静默截断或改写。
     """
-    nbytes = edge.nbytes
-    if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes <= 0:
-        raise ValueError(
-            f"重分布边 {edge.edge_id} 的 nbytes 必须是正整数，"
-            f"收到 {nbytes!r}。")
-    # 图按 [B_export, S] 导出：激活与 token id 的字节都乘过 batch 维。写出前
-    # 除回单行口径，消费侧按本次 forward 的真实行数（Tq）计价，通信量才与
-    # 编译档解耦（K6 根因）；掩码等广播形状首维是 1，不含 batch 因子，不除。
-    if export_batch > 1 and edge.shape and int(edge.shape[0]) == export_batch:
-        if nbytes % export_batch:
-            raise ValueError(
-                f"重分布边 {edge.edge_id} 的 nbytes {nbytes} 无法按导出 "
-                f"batch={export_batch} 整除为单行口径")
-        nbytes //= export_batch
-    dpus = set()
-    for loc in (edge.src_loc, edge.dst_loc):
-        dpus.update(loc.get("dpus", ()))
-    # 先做类型校验再排序：混入字符串时 sorted() 会先抛 TypeError，
-    # 报错就不再指向具体字段。
-    for dpu_id in dpus:
-        if (
-            isinstance(dpu_id, bool)
-            or not isinstance(dpu_id, int)
-            or dpu_id < 0
-        ):
-            raise ValueError(
-                f"重分布边 {edge.edge_id} 的 dpu_ids 必须是非负的非布尔"
-                f"整数，收到 {dpu_id!r}。")
-    dpu_ids = sorted(dpus)
+    nbytes = _normalized_edge_nbytes(edge, export_batch)
+    src_dpu_ids, dst_dpu_ids = _edge_dpu_locations(edge)
+    dpu_ids = sorted(set(src_dpu_ids) | set(dst_dpu_ids))
     if not dpu_ids:
         raise ValueError(
             f"重分布边 {edge.edge_id} 没有参与 DPU，"
@@ -195,6 +606,14 @@ def _collective_entry(edge, export_seq_len: int, export_batch: int) -> dict:
         "nbytes": nbytes,
         "dpu_ids": dpu_ids,
         "seq_len": seq_len,
+        "src_dpu_ids": src_dpu_ids,
+        "dst_dpu_ids": dst_dpu_ids,
+        "from_placement": edge.from_placement.kind,
+        "to_placement": edge.to_placement.kind,
+        "src_op_id": _producer_op_id(
+            edge, nodes_by_name, ir, operators, producer_map),
+        "src_bytes": _source_bytes(edge, nbytes),
+        "dst_bytes": _destination_bytes(edge, nbytes),
     }
 
 
@@ -709,8 +1128,9 @@ def export_placement_to_genesim(
     sidecar: Dict[str, Any] = {
         # schema 5 起必须带完整编译契约：toolchain、hardware、strategy 与
         # 每个 PIM MLIR 的 A/B 编译路由，消费侧按版本失败关闭；6 起
-        # collectives[].nbytes 为单行口径（不携带编译档 batch 维）。
-        "version": 6,
+        # collectives[].nbytes 为单行口径，7 起保留源/目的方向与布局，
+        # 8 起带生产算子编号与逐 DPU 字节。
+        "version": 8,
         "source_ir": str(ir_path),
         "ir_num_operators": len(ir["operators"]),
         # 与编译本地形状时下发的 PIMHardwareConfig 同源：物理总量、系统预留
@@ -791,23 +1211,7 @@ def export_placement_to_genesim(
         "toolchain": _compiler_identity(),
     }
 
-    # GeneSim 只展开了 all_reduce 的收集方向。all_gather 与 scatter 在它的图上
-    # 没有边，通信时延被漏计；all_reduce 再写一遍会和归约节点双计，local_slice
-    # 留在 DPU 内部、不产生通信。
-    collectives = []
-    seen_edges = set()
     export_batch, export_seq_len = _graph_export_shape(gm)
-    for node in gm.graph.nodes:
-        for edge in node.meta.get(REDISTRIBUTE_META_KEY, []):
-            if edge.edge_id in seen_edges or edge.type not in (
-                "all_gather", "scatter",
-            ):
-                continue
-            seen_edges.add(edge.edge_id)
-            # 键必须在：调度器把缺 seq_len 当成旧 sidecar 直接报错。不带序列
-            # 维的边显式写 null，仿真侧按常量计，不会被错除。
-            collectives.append(_collective_entry(edge, export_seq_len, export_batch))
-    sidecar["collectives"] = collectives
     # 融合清单只读图上的标记：没跑融合 pass 就是空，不能从 IR 形状猜。
     sidecar["fused_activations"] = _fused_activations(gm)
 
@@ -873,6 +1277,8 @@ def export_placement_to_genesim(
                 "device_hint": "pim",
                 # 供消费侧核对 op_id 没有错位（IR 重新生成后编号可能变化）。
                 "op_type": operators_by_id[op_id]["op_type"],
+                # 同层 TP 组绑定的层号：装载校验按层核对组成员与分片数。
+                "layer": layer,
                 # 这个投影切分到的每台 DPU 及其本地分片宽度；len==1 即纯 PP。
                 "shards": shards,
                 # 这个 GEMM 的投影身份，以及它实际匹配到的 fx 节点——排错时不用
@@ -954,6 +1360,71 @@ def export_placement_to_genesim(
             if placed is not None:
                 entry["placed_mram_bytes"] = placed
 
+    # GeneSim 只展开了 all_reduce 的收集方向。all_gather 与 scatter 在它的图上
+    # 没有边，通信时延被漏计；all_reduce 再写一遍会和归约节点双计，local_slice
+    # 留在 DPU 内部、不产生通信。放在 GEMM 循环之后：生产算子要按权重名在
+    # `operators` 条目里查同一权重的 GEMM。
+    collectives = []
+    skipped_rope = []
+    seen_edges = set()
+    rope_tables = _rope_table_names(gm)
+    nodes_by_name = {node.name: node for node in gm.graph.nodes}
+    source_names = {
+        edge.src
+        for node in gm.graph.nodes
+        for edge in node.meta.get(REDISTRIBUTE_META_KEY, [])
+        if edge.type in ("all_gather", "scatter")
+        and edge.src not in rope_tables
+    }
+    producer_map = _build_producer_op_map(
+        source_names, nodes_by_name, ir, sidecar["operators"])
+    for node in gm.graph.nodes:
+        for edge in node.meta.get(REDISTRIBUTE_META_KEY, []):
+            if edge.edge_id in seen_edges or edge.type not in (
+                "all_gather", "scatter",
+            ):
+                continue
+            seen_edges.add(edge.edge_id)
+            # RoPE 表是模型常量，部署时每颗 SMPU 各加载一次，不按每次 forward 重传。
+            if edge.src in rope_tables:
+                skipped_rope.append(_skipped_rope_identity(
+                    edge, export_seq_len, export_batch))
+                continue
+            # 键必须在：调度器把缺 seq_len 当成旧 sidecar 直接报错。不带序列
+            # 维的边显式写 null，仿真侧按常量计，不会被错除。
+            collectives.append(_collective_entry(
+                edge, export_seq_len, export_batch,
+                nodes_by_name, ir, sidecar["operators"], producer_map))
+    sidecar["collectives"] = collectives
+    sidecar["skipped_rope_edges"] = skipped_rope
+    sidecar["producer_op_map"] = producer_map
+
+    # 集合边引用的生产算子必须始终有基础条目，供装载校验按层核对展开
+    # 前置条件；与 measure_kernel_tiles 无关，pimir 字段由 B 路回填补。
+    op_layers = {
+        op_id: layer
+        for layer, group in enumerate(ir["subgraphs"])
+        for op_id in group
+    }
+    ir_ops = {op["op_id"]: op for op in ir["operators"]}
+    for entry in collectives:
+        op_id = entry["src_op_id"]
+        if op_id is None or str(op_id) in sidecar["operators"]:
+            continue
+        layer = op_layers.get(op_id)
+        if layer is None:
+            raise ValueError(
+                f"集合边生产算子 {op_id} 不在任何一层，无法登记层组身份。")
+        op = ir_ops.get(op_id)
+        if op is None:
+            raise ValueError(f"集合边生产算子 {op_id} 不在 IR 算子表里。")
+        sidecar["operators"][str(op_id)] = {
+            "device_hint": op.get("device_hint", "pim"),
+            "op_type": op["op_type"],
+            "shards": [],
+            "layer": layer,
+        }
+
     # 非 GEMM 的算子级节点也写 pimir_path：相位链与视图类的真实 IR 才能进
     # GeneSim 的 trace 编译。之前只有 GEMM 写，相位链那一支在生产里没人喂。
     if measure_kernel_tiles:
@@ -1021,16 +1492,52 @@ def validate_tensor_pu_capacity(profile, compiled,
     return maximum
 
 
-def ceva_dpu_to_cluster(profile, strategy) -> tuple[tuple[int, int], ...] | None:
-    """CEVA 画像下放置结果必带的核映射：第 k 台物理 DPU 落在按设备数切分后的第 k 个核。
+def ceva_dpu_to_cluster(
+    profile, strategy, dpu_to_cluster=None,
+) -> tuple[tuple[int, int], ...] | None:
+    """CEVA 画像下放置结果必带的核映射，并校验显式方案映射。
 
-    CEVA 的精化与严格运行清单要求每个逻辑 DPU 显式对应一个物理核。方案没给映射时
-    在这里按 GeneSim 整核方案（export_fixed_pu_mapping.py）的同一规则补出。CEVA 整核
-    一对一要求策略用满画像的全部核，与 GeneSim 生成方案的规则相同：没用满就拒绝，
-    免得下游按一台更小的机器编译。其他画像没有这两项要求，返回 None。
+    方案自带映射时核对该映射与策略物理 DPU 总数一致、是范围内且互不相同的
+    物理核；方案没给映射时按 GeneSim 整核方案（export_fixed_pu_mapping.py）
+    的同一规则补出，此时要求策略用满画像全部核。其他画像不套用 CEVA 规则，
+    返回 None。
     """
     if profile is None or profile.pim_type != "CEVA-NPM":
         return None
+    if dpu_to_cluster is not None:
+        raw = tuple(dpu_to_cluster)
+        physical = strategy.total_dpus
+        if len(raw) != physical:
+            raise ValueError(
+                f"CEVA 方案核映射数量 {len(raw)} 与策略 {strategy.name} 的物理 "
+                f"DPU 总数 {physical}（num_dpus×replicas）不一致；"
+                "映射必须覆盖全部逻辑 DPU。")
+        mapping = []
+        seen = set()
+        for entry in raw:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ValueError(
+                    f"CEVA 核映射每项必须是 (device_id, cluster_id)，收到 {entry!r}。")
+            device, cluster = entry
+            if (isinstance(device, bool) or not isinstance(device, int)
+                    or isinstance(cluster, bool) or not isinstance(cluster, int)
+                    or device < 0 or cluster < 0):
+                raise ValueError(
+                    f"CEVA 核映射编号必须是非负整数，收到 {entry!r}。")
+            if (device >= profile.num_pim_devices
+                    or cluster >= profile.clusters_per_device):
+                raise ValueError(
+                    f"CEVA 核映射 {tuple(entry)!r} 越界：画像 {profile.name} "
+                    f"只有 {profile.num_pim_devices} 台设备 × "
+                    f"{profile.clusters_per_device} 个 ClusterPU。")
+            pair = (device, cluster)
+            if pair in seen:
+                raise ValueError(
+                    "CEVA 一对一映射把多个逻辑 DPU 映射到同一个物理核："
+                    f"{pair!r}。")
+            seen.add(pair)
+            mapping.append(pair)
+        return tuple(mapping)
     physical = strategy.total_dpus
     if physical != profile.total_clusters:
         raise ValueError(
@@ -1074,9 +1581,9 @@ def export_placement_for_strategy(
     调用方负责先把 `out_dir` 建成临时目录，校验完整后再原子发布。
 
     `plan` 给了就按方案编译并原样落盘；没给时按 `strategy` 合成一份同源方案，
-    保证产物目录里始终能读到「实际使用的切分」。方案没带核映射时由
-    `ceva_dpu_to_cluster` 补出，CEVA 的精化与严格清单才消费得了这份产物；
-    CEVA 下它还要求策略用满画像的全部核，直接调用本函数的调优器在这一步被拒。
+    保证产物目录里始终能读到「实际使用的切分」。显式方案的核映射优先；
+    方案没带映射时由 `ceva_dpu_to_cluster` 补出，此时 CEVA 要求用满全核。
+    显式映射也用于 pp32 这类只启用部分物理核的既有评测。
     `batch_sizes` 是 batch 扫参档列表：图按最大档编译（KV/内存按最坏档校验），
     算子按相位逐档出产物。
     """
@@ -1086,7 +1593,14 @@ def export_placement_for_strategy(
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    dpu_to_cluster = ceva_dpu_to_cluster(profile, strategy)
+    explicit_mapping = (
+        tuple(plan.dpu_to_cluster)
+        if plan is not None and plan.dpu_to_cluster else None
+    )
+    resolved_mapping = ceva_dpu_to_cluster(
+        profile, strategy, explicit_mapping)
+    dpu_to_cluster = (
+        resolved_mapping if resolved_mapping is not None else explicit_mapping)
     if plan is None:
         plan = PartitionPlan(
             num_dpus=strategy.num_dpus,

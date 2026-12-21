@@ -29,6 +29,24 @@ REQUIRED_MANIFEST_INPUTS = ("request_trace", "model_ir",
 REQUIRED_RESULT_FILES = (
     "summary.json", "run_manifest.json", "communication_metrics.json",
     "memory_metrics.json", "pim_capacity_metrics.json")
+# 报告输出列的唯一字段契约：源字段必须齐全合法，派生列由同一函数计算。
+REPORT_METRIC_KEYS = (
+    "total_time_s", "average_mean_tpot_s", "average_ttft_s",
+    "throughput_tokens_per_s", "throughput_output_tokens_per_s",
+    "decode_aggregate_tokens_per_s", "capacity_bytes",
+    "pipeline_utilization", "communication_time_s", "memory_service_time_s",
+)
+_REPORT_NUMBER_FIELDS = (
+    ("total_time_s", "positive"),
+    ("average_mean_tpot_s", "positive"),
+    ("average_ttft_s", "positive"),
+    ("throughput_tokens_per_s", "nonnegative"),
+    ("throughput_output_tokens_per_s", "nonnegative"),
+    ("pipeline_utilization", "nonnegative"),
+    ("communication_time_s", "nonnegative"),
+    ("memory_service_time_s", "nonnegative"),
+)
+CAPACITY_FIELD = "pim_capacity_max_resident_bytes"
 
 
 def _load_json(path: Path) -> Any:
@@ -89,6 +107,133 @@ def _find_summary(selected: Path | None) -> dict | None:
     return _load_json(path) if path is not None else None
 
 
+def _report_number(summary: Mapping[str, Any], key: str, where: str,
+                   rule: str) -> float:
+    """校验报告源字段：有限数、按规则为正或非负，缺失直接报不可判定。"""
+    if key not in summary:
+        raise RuntimeError(f"{where} 缺少报告源字段 {key}，结果不可判定")
+    value = summary[key]
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))):
+        raise RuntimeError(
+            f"{where} 的报告源字段 {key} 必须是有限数，收到 {value!r}，"
+            "结果不可判定")
+    if rule == "positive" and float(value) <= 0:
+        raise RuntimeError(
+            f"{where} 的报告源字段 {key} 必须是正数，收到 {value!r}，"
+            "结果不可判定")
+    if rule == "nonnegative" and float(value) < 0:
+        raise RuntimeError(
+            f"{where} 的报告源字段 {key} 必须是非负数，收到 {value!r}，"
+            "结果不可判定")
+    return float(value)
+
+
+def lane_report(selected: Path, lane_dir: Path | None = None) -> dict:
+    """唯一的单泳道报告记录：校验源字段并统一派生解码聚合与容量列。
+
+    解码阶段聚合吞吐 = 各组 decode_tokens 之和 / (total_time_s - average_ttft_s)，
+    不再假设一条泳道只有一个合批组；缺字段、非有限数与非法容量直接抛错。
+    """
+    where = str(lane_dir) if lane_dir is not None else str(selected)
+    summary = _find_summary(selected)
+    if summary is None:
+        raise RuntimeError(f"{where} 缺 summary.json，结果不可判定")
+    values = {
+        key: _report_number(summary, key, where, rule)
+        for key, rule in _REPORT_NUMBER_FIELDS
+    }
+    if not float(values["total_time_s"]) > float(values["average_ttft_s"]):
+        raise RuntimeError(
+            f"{where} 的 total_time_s={summary['total_time_s']!r} 不大于 "
+            f"average_ttft_s={summary['average_ttft_s']!r}：解码窗口不可判定")
+    capacity = _report_number(summary, CAPACITY_FIELD, where, "nonnegative")
+    batch_path = _find_result_file(selected, "batch_metrics.json")
+    if batch_path is None:
+        raise RuntimeError(
+            f"{where} 的选中结果缺 batch_metrics.json：组大小不可判定")
+    batch = _load_json(batch_path)
+    if not isinstance(batch, dict):
+        raise RuntimeError(f"{where} 的 batch_metrics.json 必须是对象")
+    group_size = batch.get("group_size")
+    if (isinstance(group_size, bool) or not isinstance(group_size, int)
+            or group_size <= 0):
+        raise RuntimeError(
+            f"{where} 的 batch_metrics.json group_size 必须是正整数，"
+            f"收到 {group_size!r}：组大小不可判定。")
+    groups = batch.get("groups")
+    if not isinstance(groups, list) or not groups:
+        raise RuntimeError(
+            f"{where} 的 batch_metrics.json 缺少非空 groups，结果不可判定")
+    if "group_count" in batch:
+        group_count = batch.get("group_count")
+        if (isinstance(group_count, bool) or not isinstance(group_count, int)
+                or group_count != len(groups)):
+            raise RuntimeError(
+                f"{where} 的 batch_metrics.json group_count={group_count!r} "
+                f"与 groups 长度 {len(groups)} 不一致，结果不可判定")
+    decode_tokens = 0.0
+    for index, group in enumerate(groups):
+        if not isinstance(group, dict) or "decode_tokens" not in group:
+            raise RuntimeError(
+                f"{where} 的 batch_metrics.groups[{index}] 缺 decode_tokens，"
+                "结果不可判定")
+        tokens = group["decode_tokens"]
+        if (isinstance(tokens, bool) or not isinstance(tokens, (int, float))
+                or not math.isfinite(float(tokens)) or float(tokens) < 0):
+            raise RuntimeError(
+                f"{where} 的 batch_metrics.groups[{index}].decode_tokens "
+                f"必须是非负有限数，收到 {tokens!r}，结果不可判定")
+        decode_tokens += float(tokens)
+    decode_seconds = values["total_time_s"] - values["average_ttft_s"]
+    record = dict(values)
+    record["decode_aggregate_tokens_per_s"] = decode_tokens / decode_seconds
+    record["capacity_bytes"] = capacity
+    record[CAPACITY_FIELD] = capacity
+    record["group_size"] = group_size
+    record["group_count"] = len(groups)
+    record["decode_tokens_total"] = decode_tokens
+    record["decode_seconds"] = decode_seconds
+    if "result_maturity" in summary:
+        record["result_maturity"] = summary["result_maturity"]
+    return record
+
+
+def selected_lane_attempt(lane_dir: Path) -> Path | None:
+    """按 best.json / sweep.jsonl 声明的身份选中一条泳道的结果 attempt。"""
+    best_path = lane_dir / "best.json"
+    if best_path.is_file():
+        best = json.loads(best_path.read_text())
+        sim_key = best.get("sim_key")
+        if not sim_key:
+            return None
+        declared = (best.get("paths") or {}).get("sim_dir") or None
+        return _selected_attempt(
+            lane_dir / "sim" / str(sim_key), str(sim_key), declared)
+    sweep_path = lane_dir / "sweep.jsonl"
+    if not sweep_path.is_file():
+        return None
+    row = None
+    for line in sweep_path.read_text().splitlines():
+        if line.strip():
+            record = json.loads(line)
+            if record.get("sim_key"):
+                row = record
+    if row is None:
+        return None
+    return _selected_attempt(
+        lane_dir / "sim" / str(row["sim_key"]), str(row["sim_key"]),
+        row.get("sim_dir") or None)
+
+
+def lane_summary_record(lane_dir: Path) -> dict | None:
+    """公共单泳道读取入口：选中 attempt 后返回报告记录，无结果返回 None。"""
+    selected = selected_lane_attempt(lane_dir)
+    if selected is None:
+        return None
+    return lane_report(selected, lane_dir)
+
+
 def _missing_result_files(selected: Path | None) -> list[str]:
     """选中结果目录的必需产物缺口（round14 问题3）；目录不可定位时
     全部记缺。"""
@@ -130,6 +275,15 @@ def _point_row(point: Mapping[str, Any], sweep_dir: Path) -> dict | None:
             "host_orchestration_service_time_s", "result_maturity"):
         if key in summary:
             row.setdefault("metrics", {})[key] = summary[key]
+    try:
+        report = lane_report(selected, sweep_dir)
+    except RuntimeError as exc:
+        row["report_problem"] = str(exc)
+    else:
+        row["lane"] = report
+        for key in REPORT_METRIC_KEYS:
+            if key in report:
+                row.setdefault("metrics", {})[key] = report[key]
     comm_path = _find_result_file(selected, "communication_metrics.json")
     if comm_path is not None:
         comm = _load_json(comm_path)
@@ -163,18 +317,45 @@ def _manifest_inputs(selected: Path | None) -> dict | None:
             if isinstance(entry, dict)}
 
 
-def collect_tune(out_dir: Path) -> dict | None:
-    """基线/策略 tune 目录：best.json + rounds 的逐候选指标。
+def _tune_failure_summary(out_dir: Path) -> dict:
+    """没有 best.json 的泳道：从 rounds/responses 读出状态与失败原因。"""
+    failure = ""
+    status = "missing"
+    for name in ("rounds.jsonl", "responses.jsonl"):
+        path = out_dir / name
+        if not path.is_file():
+            continue
+        last = None
+        for line in path.read_text().splitlines():
+            if line.strip():
+                try:
+                    last = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+        if isinstance(last, dict):
+            status = str(last.get("status") or status)
+            failure = str(last.get("failure") or last.get("error") or "")
+            break
+    if "超过单个 TensorPU 容量" in failure or "超过单颗" in failure:
+        status = "capacity_rejected"
+    return {"status": status, "reason": failure, "failure": failure}
 
-    逐点校验（round06 问题6）：sim_key、sim 结果 summary.json 与
+
+def collect_tune(out_dir: Path) -> dict | None:
+    """基线/策略 tune 目录：best.json 报告列、逐轮候选与失败/容量拒绝状态。
+
+    逐点校验：sim_key、sim 结果 summary.json、batch_metrics 与
     run_manifest.json 缺失都记进 validation（不静默省略数字来源），
-    manifest 的 inputs 摘要内嵌进汇总，报告数字可独立审计到负载身份。
-    round13 问题3起结果定位消费 best.json 声明的 paths.sim_dir（选中
-    的 attempt 身份），多 attempt 未声明即记不可判定。
+    合法泳道在 lane 字段写出全部报告列；没有 best.json 的目录也保留
+    失败或容量拒绝状态与原因，不再从聚合 JSON 丢掉。
     """
     best_path = out_dir / "best.json"
     if not best_path.is_file():
-        return None
+        if not any((out_dir / name).is_file()
+                   for name in ("responses.jsonl", "rounds.jsonl",
+                                "effective_config.yaml")):
+            return None
+        return _tune_failure_summary(out_dir)
     best = _load_json(best_path)
     problems: list[str] = []
     sim_key = best.get("sim_key")
@@ -198,26 +379,27 @@ def collect_tune(out_dir: Path) -> dict | None:
         except RuntimeError as exc:
             problems.append(str(exc))
             selected = None
-        summary = _find_summary(selected)
-        if summary is None:
+        try:
+            report = (lane_report(selected, out_dir)
+                      if selected is not None else None)
+        except RuntimeError as exc:
+            problems.append(str(exc))
+            report = None
+            result["lane"] = {"status": "indeterminate", "reason": str(exc)}
+        if report is not None:
+            result["lane"] = report
+            result["best"]["summary"] = report
+        elif selected is not None and _find_summary(selected) is None:
             problems.append(
                 f"sim_key {sim_key} 下找不到 summary.json，"
                 "报告数字缺少逐点来源")
-        else:
-            result["best"]["summary"] = {
-                key: summary[key] for key in (
-                    "total_time_s", "throughput_tokens_per_s",
-                    "average_mean_tpot_s", "average_ttft_s",
-                    "completed_requests", "processed_tokens",
-                    "communication_time_s", "communication_ratio",
-                    "memory_service_time_s", "memory_service_ratio",
-                    "host_orchestration_service_time_s", "result_maturity")
-                if key in summary}
         manifest = _manifest_inputs(selected)
         if manifest is None:
-            problems.append(
-                f"sim_key {sim_key} 下找不到 run_manifest.json，"
-                "负载身份不可追溯")
+            if selected is not None or not any(
+                    "找不到 summary.json" in problem for problem in problems):
+                problems.append(
+                    f"sim_key {sim_key} 下找不到 run_manifest.json，"
+                    "负载身份不可追溯")
         else:
             result["best"]["manifest_inputs"] = manifest
         for name in _missing_result_files(selected):
@@ -254,6 +436,8 @@ def sweep_row_evidence_problems(row: Mapping[str, Any]) -> list[str]:
         problems.append("缺少非空 sim_key，结果不可追溯")
     if row.get("result_problem"):
         problems.append(str(row["result_problem"]))
+    if row.get("report_problem"):
+        problems.append(str(row["report_problem"]))
     metrics = row.get("metrics") or {}
     for key in ("throughput_tokens_per_s", "total_time_s"):
         value = metrics.get(key)
@@ -346,8 +530,13 @@ def main(argv: list[str] | None = None) -> int:
     # 目录集合由产物身份驱动（round06 问题6）：凡是带 best.json 的目录
     # 就是 tune 点——strategy-pp2/8/16/32 等拆分目录与后续新增策略一律
     # 覆盖，不再维护第二份硬编码名单。
-    tune_dirs = sorted(path for path in root.iterdir()
-                       if path.is_dir() and (path / "best.json").is_file())
+    tune_dirs = sorted(
+        path for path in root.iterdir()
+        if path.is_dir() and (
+            (path / "best.json").is_file()
+            or (path / "responses.jsonl").is_file()
+            or (path / "rounds.jsonl").is_file()
+            or (path / "effective_config.yaml").is_file()))
     for tune_dir in tune_dirs:
         tuned = collect_tune(tune_dir)
         if tuned is not None:
@@ -363,9 +552,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"roofline 互证输入: {sweep_input}")
     for name, payload in aggregate.items():
         if isinstance(payload, dict):
-            best = payload.get("best", {})
-            print(f"  {name}: status={best.get('status')} "
-                  f"score={best.get('score')} rounds={len(payload.get('rounds', []))}")
+            if "best" in payload:
+                best = payload.get("best", {})
+                print(f"  {name}: status={best.get('status')} "
+                      f"score={best.get('score')} "
+                      f"rounds={len(payload.get('rounds', []))}")
+            else:
+                print(f"  {name}: status={payload.get('status')} "
+                      f"reason={str(payload.get('reason') or '')[:80]}")
         else:
             ok = sum(1 for r in payload if r["status"] == "success")
             print(f"  {name}: {ok}/{len(payload)} 点成功")

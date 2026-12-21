@@ -52,7 +52,7 @@ VIEW_PRICE = {
 # 其余家族的 buffer 边是块边界激活（如 RMSNorm 的 nprm_0_i0、residual
 # 流入 VECTOR_ADD），是真实 IR 操作数，不豁免（round08 问题1）。
 _GML_CONST_EDGE_FAMILIES = frozenset({"rope", "mask"})
-_HEAD_RE = re.compile(r"_head(\d+)_")
+_HEAD_RE = re.compile(r"_head(\d+)(?:_|$)")
 _PHASE_RE = re.compile(r"^(.*)_params_\d+$")
 # 缓冲名规则（contracts/gml_names.py）：边缓冲按消费者编号，另有生产者侧
 # output_buffer 变体；规则之外的命名是悬空引用。
@@ -121,21 +121,22 @@ def _op_has_shapes(op: Dict[str, Any]) -> bool:
 def _stage_window(node_shapes: Dict[int, Tuple[int, ...]]) -> Dict[str, int]:
     """DQ 形状 → 编译窗口 {Tq, KV}（与采集器 extract_stage_shape 同规则）。
 
-    query 取各 DQ 形状第 3 维的公共值，kv_slots 取出现次数最多的形状族
-    末维；提不出唯一窗口返回空 dict——符号维无法具体化时直接映射按
-    「证据缺失」进 gaps（round06 问题2）。
+    query 取各 DQ 形状查询轴最大值（单行/预填充在第三维，合批帧轴在首维），
+    kv_slots 取出现次数最多的形状族末维；提不出唯一窗口返回空 dict——符号维
+    无法具体化时直接映射按「证据缺失」进 gaps（round06 问题2）。
     """
     families: Dict[Tuple[int, ...], int] = {}
-    queries = {shape[2] for shape in node_shapes.values() if len(shape) == 4}
+    queries = {max(shape[0], shape[2]) for shape in node_shapes.values()
+               if len(shape) == 4}
     for shape in node_shapes.values():
         if len(shape) == 4:
             families[shape] = families.get(shape, 0) + 1
-    if not families or len(queries) != 1:
+    if not families or len(queries - {1}) > 1:
         return {}
     counts = sorted(families.values(), reverse=True)
     if len(counts) > 1 and counts[0] == counts[1]:
         return {}
-    return {"Tq": queries.pop(),
+    return {"Tq": max(queries),
             "KV": max(families, key=lambda dims: families[dims])[3]}
 
 
@@ -151,28 +152,21 @@ def _concretize_dim(dim: Any, window: Dict[str, int]) -> Optional[int]:
     return None
 
 
-def _canonical_dims(dims) -> Tuple[int, ...]:
-    """剥前导 1 维的规范形状：IR [1,4096] 与 gml [1,1,1,4096] 同域可比。"""
-    values = list(dims)
+def _canonical_dims(dims, *, drop_ones: bool = False) -> Tuple[int, ...]:
+    """规范形状：默认剥前导 1 维，合批帧模式再折叠所有 1 维。"""
+    values = [int(d) for d in dims]
+    if drop_ones:
+        kept = [value for value in values if value != 1]
+        return tuple(kept or [1])
     start = 0
     while start < len(values) - 1 and values[start] == 1:
         start += 1
     return tuple(values[start:])
 
 
-def _dims_domain_ok(ir_dims: List[int], vendor_dims: List[int],
-                    slice_ok: bool, num_heads: int = 1) -> bool:
-    """IR 具体化形状与厂商层缓冲形状是否同域（round06 问题2）。
-
-    非 head 家族要求规范维全等（体积与逐维都一致）；head/rope 家族允许
-    「逐头切片」关系——秩相同、前缀维全等且厂商末维恰为 IR 末维 ×
-    num_heads（逐头张量是全张量沿末维按模型头数的等分切片，实测
-    [1,128] ⊂ [1,1,1,4096] 即 32 头切片）。任意体积整除的子切片不是
-    对应头的真实切片（round09 问题1：128 维改 64 维同被整除接受），
-    合法域由 IR 声明的头数推导，不再用整除替代。
-    """
-    ir_canon = _canonical_dims(ir_dims)
-    vendor_canon = _canonical_dims(vendor_dims)
+def _domains_compatible(ir_canon: Tuple[int, ...],
+                        vendor_canon: Tuple[int, ...],
+                        slice_ok: bool, num_heads: int) -> bool:
     if ir_canon == vendor_canon:
         return True
     if not slice_ok or not ir_canon or not vendor_canon:
@@ -183,8 +177,37 @@ def _dims_domain_ok(ir_dims: List[int], vendor_dims: List[int],
             and vendor_canon[-1] == ir_canon[-1] * num_heads)
 
 
+def _dims_domain_ok(ir_dims: List[int], vendor_dims: List[int],
+                    slice_ok: bool, num_heads: int = 1,
+                    *, frames_batch: int = 1) -> bool:
+    """IR 具体化形状与厂商层缓冲形状是否同域（round06 问题2）。
+
+    非 head 家族要求规范维全等（体积与逐维都一致）；head/rope 家族允许
+    「逐头切片」关系——秩相同、前缀维全等且厂商末维恰为 IR 末维 ×
+    num_heads（逐头张量是全张量沿末维按模型头数的等分切片，实测
+    [1,128] ⊂ [1,1,1,4096] 即 32 头切片）。任意体积整除的子切片不是
+    对应头的真实切片（round09 问题1：128 维改 64 维同被整除接受），
+    合法域由 IR 声明的头数推导，不再用整除替代。合批解码的帧轴
+    （frames_batch=G）允许厂商逐请求缓冲省略批次维，按去掉批次维比对。
+    """
+    drop = frames_batch > 1
+    ir_canon = _canonical_dims(ir_dims, drop_ones=drop)
+    vendor_canon = _canonical_dims(vendor_dims, drop_ones=drop)
+    if _domains_compatible(ir_canon, vendor_canon, slice_ok, num_heads):
+        return True
+    if frames_batch > 1 and slice_ok:
+        if ir_canon and ir_canon[0] == frames_batch:
+            ir_canon = ir_canon[1:]
+        if vendor_canon and vendor_canon[0] == frames_batch:
+            vendor_canon = vendor_canon[1:]
+        return _domains_compatible(ir_canon, vendor_canon, slice_ok,
+                                   num_heads)
+    return False
+
+
 def _consumes_dq_slice(op: Dict[str, Any], dq_shape: Tuple[int, ...],
-                       window: Dict[str, int], num_heads: int) -> bool:
+                       window: Dict[str, int], num_heads: int,
+                       *, frames_batch: int = 1) -> bool:
     """算子输入是否是 DQ 量化张量的合法消费（round05/round09 问题1）。
 
     与 _dims_domain_ok 共用同一合法域：全量消费要求规范维全等，逐头
@@ -193,13 +216,15 @@ def _consumes_dq_slice(op: Dict[str, Any], dq_shape: Tuple[int, ...],
     for shape in (op.get("input_shapes") or ()):
         dims = [_concretize_dim(dim, window) for dim in shape]
         if None not in dims and _dims_domain_ok(
-                dims, list(dq_shape), True, num_heads):
+                dims, list(dq_shape), True, num_heads,
+                frames_batch=frames_batch):
             return True
     return False
 
 
 def _bijective_match(ir_shapes: List[List[int]], buffers: List[List[int]],
-                     slice_ok: bool, num_heads: int) -> bool:
+                     slice_ok: bool, num_heads: int,
+                     *, frames_batch: int = 1) -> bool:
     """IR 具体化形状与厂商主缓冲的角色明确一一匹配（round10 问题1）。
 
     每个 IR 形状必须认领一个不同的主缓冲、每个主缓冲必须被认领——
@@ -214,7 +239,8 @@ def _bijective_match(ir_shapes: List[List[int]], buffers: List[List[int]],
             return True
         for pos, dims in enumerate(remaining):
             rest = remaining[:pos] + remaining[pos + 1:]
-            if _dims_domain_ok(ir_shapes[index], dims, slice_ok, num_heads) \
+            if _dims_domain_ok(ir_shapes[index], dims, slice_ok, num_heads,
+                               frames_batch=frames_batch) \
                     and assign(index + 1, rest):
                 return True
         return False
@@ -324,6 +350,10 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
         raise ValueError(f"未知聚合方式 {aggregate!r}，可选 'sum' 或 'max'")
     labels, by_src, node_shapes, buffer_nodes = parse_gml(gml_path)
     window = _stage_window(node_shapes)
+    tq = int(window.get("Tq", 1))
+    frames_batch = tq if tq > 1 and any(
+        len(shape) == 4 and shape[0] == tq and shape[2] == 1
+        for shape in node_shapes.values()) else 1
     by_dst: Dict[int, List[int]] = defaultdict(list)
     for src, targets in by_src.items():
         for target in targets:
@@ -466,7 +496,8 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
         for role, main_dims, shapes in (
                 ("输入", node_in, concretized["输入"]),
                 ("输出", node_out, concretized["输出"])):
-            if not _bijective_match(shapes, main_dims, slice_ok, num_heads):
+            if not _bijective_match(shapes, main_dims, slice_ok, num_heads,
+                                    frames_batch=frames_batch):
                 return (f"算子{role}形状（窗口具体化后 {shapes}）与厂商节点 "
                         f"{node_label[node_id]} 的主{role}缓冲 {main_dims} 不在"
                         f"同一形状域或无法一一对应（每个 IR {role}须认领不同"
@@ -477,37 +508,48 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
     def _direct_entries(node_id: int) -> List[Dict[str, Any]]:
         return [dict(vendor_phases[name]) for name in node_layers[node_id]]
 
-    def _emit(op_id: int, node_id: int, join: str) -> bool:
+    node_op_map: Dict[int, int] = {}
+
+    def _emit_nodes(op_id: int, node_ids: List[int], join: str) -> bool:
         # 直接 join 的形状身份走统一验证器（round05 问题3 起多轮递进的
         # 完整形态，round08 问题1 与 RoPE 归属/复制锚定收敛到同一入口）。
-        reason = _shape_failure(op_id, node_id)
-        if reason is not None:
-            _gap(op_id, ir_ops[op_id]["op_type"], reason)
-            return False
-        for entry in _direct_entries(node_id):
-            op_layers[op_id].append((entry, 1.0))
-        op_node[op_id] = node_id
-        op_label[op_id] = node_label[node_id]
+        for node_id in node_ids:
+            reason = _shape_failure(op_id, node_id)
+            if reason is not None:
+                _gap(op_id, ir_ops[op_id]["op_type"], reason)
+                return False
+        for node_id in node_ids:
+            entries = _direct_entries(node_id)
+            op_layers[op_id].extend((entry, 1.0) for entry in entries)
+            direct_cycles[op_id] += sum(e["engine_cycles"] for e in entries)
+            claimed_nodes.add(node_id)
+            node_op_map[node_id] = op_id
+        op_node[op_id] = node_ids[0]
+        op_label[op_id] = node_label[node_ids[0]]
         op_join[op_id] = join
-        direct_cycles[op_id] += sum(e["engine_cycles"]
-                                    for e in _direct_entries(node_id))
-        claimed_nodes.add(node_id)
         return True
+
+    def _emit(op_id: int, node_id: int, join: str) -> bool:
+        return _emit_nodes(op_id, [node_id], join)
 
     pending = set(b0_ops)
 
-    # 3a. 逐头四族：_head<N> ↔ q_head_id
+    # 3a. 逐头四族：_head<N> ↔ q_head_id；合批解码的 G 份逐头层按头号合并
+    head_groups: Dict[Tuple[str, int], List[int]] = defaultdict(list)
     for node_id in sorted(node_layers):
         family, identity = _classify(node_label[node_id])
         if family != "head":
             continue
         op_type, head = identity
+        key_head = head % num_heads if frames_batch > 1 else head
+        head_groups[(op_type, key_head)].append(node_id)
+    for (op_type, head), node_ids in sorted(head_groups.items()):
         op_id = next((o for o in sorted(pending)
                       if ir_ops[o]["op_type"] == op_type
-                      and ir_ops[o]["q_head_id"] == head), None)
+                      and ir_ops[o].get("q_head_id") == head), None)
         if op_id is None:
             continue
-        _emit(op_id, node_id, "name_id")
+        _emit_nodes(op_id, node_ids, "name_id")
         pending.discard(op_id)
     # 3b. GEMM 按 semantic_role 对位
     for node_id in sorted(node_layers):
@@ -575,6 +617,7 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
                     op_layers[op_id].append(
                         (_share_entry(layer, share, memory), share))
                     op_node[op_id] = node_id
+                    node_op_map[node_id] = op_id
                     op_label[op_id] = node_label[node_id]
                     op_join[op_id] = "signature"
                 claimed_nodes.add(node_id)
@@ -582,7 +625,7 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
             pending.discard(op_id)
     # 3f. DQ 组：块首量化整份归 QUANT；其余按 gml 边归属到消费算子，
     # 多消费者按消费层直接周期比例拆分
-    node_op = {v: k for k, v in op_node.items()}
+    node_op = node_op_map
 
     def _block_head_quant(dq_node: int) -> Optional[int]:
         # 块首量化：DQ 组的上游是已映射的块首 RMSNorm，且 IR 中该 RMSNORM
@@ -631,7 +674,8 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
                  f"DQ 组 {node_label[node_id]} 缺少 M1 主输出缓冲证据："
                  "量化张量的厂商侧形状无从核对，实测档位不可无证据分摊")
             continue
-        if any(not _dims_domain_ok(dims, list(dq_shape), True, num_heads)
+        if any(not _dims_domain_ok(dims, list(dq_shape), True, num_heads,
+                                   frames_batch=frames_batch)
                for dims in dq_mains):
             _gap(None, vendor_phases[node_layers[node_id][0]]["op_type"],
                  f"DQ 组 {node_label[node_id]} 的 M1 主输出缓冲 {dq_mains} "
@@ -644,7 +688,7 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
         incompatible = [
             op_id for op_id in consumers
             if not _consumes_dq_slice(ir_ops[op_id], dq_shape, window,
-                                      num_heads)]
+                                      num_heads, frames_batch=frames_batch)]
         for op_id in incompatible:
             _gap(op_id, ir_ops[op_id]["op_type"],
                  f"DQ 组 {node_label[node_id]} 的量化张量形状 "
@@ -668,6 +712,7 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
             claimed_nodes.add(node_id)
         if quant_op is not None:
             op_node[quant_op] = node_id
+            node_op_map[node_id] = quant_op
             op_label[quant_op] = node_label[node_id]
             op_join[quant_op] = "signature"
             pending.discard(quant_op)

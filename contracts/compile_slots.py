@@ -24,8 +24,12 @@ class CompileSlots:
     head_dim: int = 128
     seq: int = 1024
     heads: int = 32
-    # 查询 token 数：decode 为 1，CEVA prefill 为整段 prompt 长度。
+    # 查询 token 数：decode 为 1，CEVA prefill 为整段 prompt 长度；
+    # 合批解码的组大小记在 batch_rows，tokens 仍为 1。
     tokens: int = 1
+    # 帧轴批量大小（合批解码的组大小 G）：大于 1 时组内请求放 GML 帧轴首维，
+    # 缓存平面数为 heads*batch_rows，每帧 1 个查询行；单请求与预填充为 1。
+    batch_rows: int = 1
 
     @classmethod
     def from_config(cls, config, *, max_seq: int = 1024) -> "CompileSlots":
@@ -40,8 +44,13 @@ class CompileSlots:
         )
 
     @property
+    def attention_planes(self) -> int:
+        """KV 缓存与头切分的帧轴平面数：单请求为 heads，合批解码为 heads*G。"""
+        return self.heads * self.batch_rows
+
+    @property
     def kv_cache_elems(self) -> int:
-        return self.heads * self.seq * self.head_dim
+        return self.attention_planes * self.seq * self.head_dim
 
     @property
     def kv_index_elems(self) -> int:
@@ -49,7 +58,7 @@ class CompileSlots:
 
     @property
     def kv_new_elems(self) -> int:
-        return self.heads * self.head_dim
+        return self.attention_planes * self.head_dim
 
     @property
     def bmm_weight_elems(self) -> int:

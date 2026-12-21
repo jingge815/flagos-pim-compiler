@@ -60,7 +60,7 @@
   "max_bulk_transfer_bytes": 16320,
   "bytes_per_element": 2,
   "use_long_loop_counts": true,
-  "inter_cluster_communication": "direct",
+  "inter_cluster_communication": "host_relay",
   "host_relay_overhead_ns": 100.0,
   "links": [
     {
@@ -396,13 +396,13 @@
     },
     "comm_config.links": {
       "origin": "fitted",
-      "evidence": "2026-12-01 用户指令改用查表邮政模型：Host↔DPU 带宽随单次传输尺寸查表获取，弃用旧「客户口径 32 GB/s 标量 + 500ns」公式（旧口径见 git 历史 round04/round10 各条）。①数据源：111.png 左图（单 DPU 点对点实测），用户读图给定峰值——CPU→DPU 0.27 GB/s、DPU→CPU 0.12 GB/s；12 档锚点（8B/32B/128B/512B/2KB/8KB/32KB/128KB/512KB/2MB/8MB/32MB）序列由用户提供，其中 CPU→DPU 序列按峰值锚定 0.27/0.56 整体缩放，DPU→CPU 序列峰值0.120 GB/s 与读图一致未缩放。②模型：经典邮政模型 T = α + s/B(s)，α=latency_base_ns=500ns（assumption，未标定）；锚点间 log-log 线性插值，s>32MB 统一用 32MB 饱和锚点，s<8B 用 8B 锚点——任意尺寸均映射到有限正带宽，评测无缺数据点。③标量 bandwidth_gbps 退化为峰值语义（HOST_to_PIM=2.16 Gbit/s=0.27 GB/s@8MB 锚点、PIM_to_HOST=0.96 Gbit/s=0.12 GB/s@8MB/32MB 饱和锚点），供链路摘要/特征提取消费，不再直接参与时延计算。④CPU↔HOST 64 Gbit/s、PIM_Inter_Cluster 128 Gbit/s：维持 1121 设计假设值，无表。⑤影响：相对旧 32/22.7 GB/s 标量模型，常用传输尺寸段通信时延放大 57~190 倍，通信从非瓶颈（占比 3.8%）转为显著项——以本模型重跑全部性能评测。",
+      "evidence": "2026-12-01 用户指令改用查表邮政模型：Host↔DPU 带宽随单次传输尺寸查表获取，弃用旧「客户口径 32 GB/s 标量 + 500ns」公式（旧口径见 git 历史 round04/round10 各条）。①数据源：厂商提供的单 SMPU 点对点实测曲线（111.png 左图单 DPU 实测，用户读图给定峰值——CPU→DPU 0.27 GB/s、DPU→CPU 0.12 GB/s），源自 UPMEM 论文的 Host 与 SMPU 带宽测量图，属跨架构参考；12 档锚点（8B/32B/128B/512B/2KB/8KB/32KB/128KB/512KB/2MB/8MB/32MB）序列由用户提供，其中 CPU→DPU 序列按峰值锚定 0.27/0.56 整体缩放，DPU→CPU 序列峰值0.120 GB/s 与读图一致未缩放。②模型：经典邮政模型 T = α + s/B(s)，α=latency_base_ns=500ns（assumption，未标定）；锚点间 log-log 线性插值，s>32MB 统一用 32MB 饱和锚点，s<8B 用 8B 锚点——任意尺寸均映射到有限正带宽，评测无缺数据点。③标量 bandwidth_gbps 退化为峰值语义（HOST_to_PIM=2.16 Gbit/s=0.27 GB/s@8MB 锚点、PIM_to_HOST=0.96 Gbit/s=0.12 GB/s@8MB/32MB 饱和锚点），供链路摘要/特征提取消费，不再直接参与时延计算。④CPU↔HOST 64 Gbit/s、PIM_Inter_Cluster 128 Gbit/s：维持 1121 设计假设值，无表。⑤影响：相对旧 32/22.7 GB/s 标量模型，常用传输尺寸段通信时延放大 57~190 倍，通信从非瓶颈（占比 3.8%）转为显著项——以本模型重跑全部性能评测。⑥拓扑与端口（2026-12-18）：甲方消息确认 SMPU 之间没有通信链路，同一根 DIMM 上的 SMPU 之间也必须经主机中转（host_relay）。中转的两段各按对应方向的查表带宽计价，另加 100 纳秒中转开销；设备端口按半双工建模，半双工即同一时刻只能收或者发，收发共用同一个端口资源排队。CEVA 档案改走中转后 PIM_Inter_Cluster 直连链路不参与任何路径，保留给按名字绑定它的校验与用例。",
       "unit": "Gbit/s",
-      "scope": "HOST↔PIM lookup-table postal model fitted from 111.png left figure (single DPU); CPU↔HOST and PIM_Inter_Cluster remain assumptions"
+      "scope": "HOST↔PIM lookup-table postal model fitted from vendor single-SMPU measurements and UPMEM paper cross-architecture reference; CPU↔HOST and PIM_Inter_Cluster remain assumptions"
     },
     "pim.inter_cluster_communication": {
-      "origin": "assumption",
-      "evidence": "甲方互连拓扑未确认，按跨簇直连（direct）假设",
+      "origin": "customer",
+      "evidence": "甲方 2026-12-18 消息：SMPU 之间没有通信链路，同一根 DIMM 上的 SMPU 之间也必须经主机中转",
       "unit": "mode",
       "scope": "inter-cluster"
     },
