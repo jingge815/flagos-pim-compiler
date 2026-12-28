@@ -135,6 +135,19 @@ class ShardStrategy:
         return self.layers_of_stage(self.stage_of_dpu(dpu_id), num_layers)
 
 
+def stage_count_problem(option: str, stages: int, num_dpus: int | None = None) -> str | None:
+    """段数不是正整数时返回说明，给了 DPU 数时还要求能整除它；合法时返回 None。
+
+    命令行入口把说明打印成参数错误，函数入口把它抛成 ValueError；判据与
+    ShardStrategy 的约束相同。
+    """
+    if stages < 1:
+        return f"{option} 必须是正整数，收到 {stages}"
+    if num_dpus is not None and num_dpus % stages:
+        return f"{option} 必须是能整除 {num_dpus} 台 DPU 的正整数，收到 {stages}"
+    return None
+
+
 def llama_strategy(
     num_dpus: int,
     *,
@@ -148,17 +161,18 @@ def llama_strategy(
     replicas: int = 1,
 ) -> ShardStrategy:
     """构造 Llama 切分策略，并校验各维可被张量并行宽度整除。"""
-    name = f"tp{num_dpus // num_stages}_pp{num_stages}"
-    if replicas > 1:
-        name += f"_dp{replicas}"
+    # 先让 ShardStrategy 校验段数与 DPU 数（都是正整数、段数整除 DPU 数），再用校验过的宽度拼名字。
     strategy = ShardStrategy(
-        name=name,
+        name=f"pp{num_stages}",
         num_dpus=num_dpus,
         num_stages=num_stages,
         replicas=replicas,
         weight_rules=LLAMA_WEIGHT_RULES,
         dpu_ids=dpu_ids,
     )
+    strategy = replace(
+        strategy, name=f"tp{strategy.tp_width}_pp{num_stages}"
+        + (f"_dp{replicas}" if replicas > 1 else ""))
     tp_width = strategy.tp_width
     if tp_width & (tp_width - 1):
         raise ValueError(f"tp_width={tp_width} 不是 2 的整数次幂（切分契约 5）")

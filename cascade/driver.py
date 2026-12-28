@@ -679,6 +679,17 @@ def plan_control_addr(run_dir: Path, core: int) -> int:
     return int(dict(parser["control"])["address"], 16)
 
 
+def record_step_runner(run_dir: Path, elf: Path) -> dict:
+    """记下级联实际加载的段式 runner（路径与内容摘要），主流程运行后拿它与登记的资产核对。"""
+    record = {"path": str(elf),
+              "sha256": hashlib.sha256(Path(elf).read_bytes()).hexdigest()}
+    results = Path(run_dir) / "results"
+    results.mkdir(parents=True, exist_ok=True)
+    (results / "step_runner.json").write_text(
+        json.dumps(record, ensure_ascii=False))
+    return record
+
+
 def main() -> int:
     """命令行入口：run_cascade.sh 第 5 步调用。"""
     import argparse
@@ -701,6 +712,7 @@ def main() -> int:
     workspace = Path(args.workspace)
     elf = Path(args.elf or os.environ.get(
         "STEP_ELF", workspace / "src/llama_runner/build/Llama2StepRunner.elf"))
+    record_step_runner(run_dir, elf)
     runner = SegmentProcessRunner(workspace, run_dir, elf)
     embed = Path(args.embed) if args.embed else \
         run_dir / "inputs" / "outputs" / "embed_weights.bin"

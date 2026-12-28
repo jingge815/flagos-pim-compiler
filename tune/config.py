@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import itertools
 import json
@@ -495,6 +496,20 @@ def validate_workload_bounds(model: ModelConfig, trace: TraceSnapshot) -> int:
     return resolved
 
 
+def add_scan_override_args(parser: argparse.ArgumentParser) -> None:
+    """登记按模型覆盖扫描输入的命令行参数，两个调优入口共用。"""
+    from genesim_bridge.paths import MODEL_NAMES
+
+    parser.add_argument("--model", default=None, choices=list(MODEL_NAMES),
+                        help="按模型名覆盖模型目录")
+    parser.add_argument("--num-stages", type=int, default=None,
+                        help="覆盖策略空间的流水段数")
+    parser.add_argument("--vendor-phase-file", default=None,
+                        help="覆盖厂商 phase sidecar 路径")
+    parser.add_argument("--vendor-device-factors", default=None,
+                        help="覆盖设备系数的 JSON object；{} 表示未校正")
+
+
 def cli_overrides(args: Any) -> dict[str, Any]:
     """把命令行高频覆盖项翻译成配置覆盖；未给的项不出现。"""
     overrides: dict[str, Any] = {}
@@ -514,6 +529,24 @@ def cli_overrides(args: Any) -> dict[str, Any]:
         overrides["cache"] = {"mode": args.cache_mode}
     if getattr(args, "output_dir", None) is not None:
         overrides["output"] = {"dir": str(Path(args.output_dir).resolve())}
+    if getattr(args, "model", None) is not None:
+        from genesim_bridge.paths import model_dir_of
+
+        overrides["model"] = {"model_dir": str(model_dir_of(args.model))}
+    if getattr(args, "num_stages", None) is not None:
+        overrides["space"] = {"strategy": {"num_stages": [args.num_stages]}}
+    # 厂商数据随模型给定：phase 文件与设备系数不能用别的模型的。
+    simulation: dict[str, Any] = {}
+    if getattr(args, "vendor_phase_file", None) is not None:
+        simulation["vendor_phase_file"] = str(
+            Path(args.vendor_phase_file).resolve())
+    if getattr(args, "vendor_device_factors", None) is not None:
+        factors = json.loads(args.vendor_device_factors)
+        if not isinstance(factors, dict):
+            raise ValueError("--vendor-device-factors 必须是 JSON object")
+        simulation["vendor_device_factors"] = factors
+    if simulation:
+        overrides["simulation"] = simulation
     return overrides
 
 
@@ -1070,8 +1103,11 @@ def _path_text(path: Path | None) -> str | None:
 def _deep_merge(base: dict, overlay: Mapping) -> dict:
     merged = dict(base)
     for key, value in overlay.items():
-        if isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
+        if (isinstance(value, Mapping) and value
+                and isinstance(merged.get(key), Mapping)):
             merged[key] = _deep_merge(dict(merged[key]), value)
         else:
+            # 空映射覆盖表示显式清空该段（如 --vendor-device-factors '{}'
+            # 覆盖 YAML 里另一模型的设备系数），不能与旧键合并保留原值。
             merged[key] = value
     return merged

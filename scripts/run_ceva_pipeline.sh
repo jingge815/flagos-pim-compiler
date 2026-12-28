@@ -30,29 +30,36 @@ if [[ ! -f "$PYTORCH_ENV" ]]; then
     exit 1
 fi
 
-# --run-name 必填：缺省会写进 bundles/None，产物无处可寻
-if [[ "$*" != *"--run-name"* ]]; then
-    echo "错误：必须指定 --run-name <名字>" >&2
-    exit 2
-fi
+# 参数是否合法只由主流程自己判：外壳用主流程的参数解析取到运行名、核数与策略，再用主流程的
+# 参数检查（run_full_pipeline.ceva_argument_problem）决定放不放行。外壳不按选项名写任何预检，
+# 缩写、--opt=value 这些写法与主流程一致，不合法的命令在进入主流程之前按同一个说法拒绝；
+# 参数都合法时再按核数与运行名决定要不要保护在用的基线（缺运行名由主流程的检查报，不会写到
+# bundles/None）。
+source "$PYTORCH_ENV"
+verdict=$(python - "$REPO_ROOT" "$@" <<'PY'
+import sys
 
-# 多核调用才做下面的防呆；单核调用（无 --num-ceva）直接透传，行为与旧版一致。
-num_ceva=1
-prev=""
-for a in "$@"; do
-    if [[ "$prev" == "--num-ceva" ]]; then num_ceva=$a; fi
-    case "$a" in
-        --num-ceva=*) num_ceva=${a#--num-ceva=};;
-    esac
-    prev="$a"
-done
-if [[ "$num_ceva" -ge 2 ]]; then
+repo, argv = sys.argv[1], sys.argv[2:]
+sys.path[:0] = [f"{repo}/scripts", repo]
+import run_full_pipeline as pipeline
+
+sys.argv = ["run_full_pipeline.py", "--backend", "ceva", *argv]
+args = pipeline.parse_args()
+problem = pipeline.ceva_argument_problem(args)
+if problem:
+    print(f"错误: {problem}", file=sys.stderr)
+    sys.exit(2)
+print("cascade" if args.num_ceva > 1 else "single", args.run_name)
+PY
+)
+read -r branch run_name <<<"$verdict"
+if [[ "$branch" == "cascade" ]]; then
     # 保护在用基线：多核覆盖会毁掉 token 对拍与评估的参照物
     # （单核重跑基线是需求引用的合法命令，不拦）。
     # ALLOW_PROTECTED_RUN=1 是显式逃生口：调用方须先备份基线并自行承担参照物切换。
     if [[ "${ALLOW_PROTECTED_RUN:-0}" != "1" ]]; then
         for protected in ours_e2e pp2_e2e pp2_v3 single_ours; do
-            if [[ "$*" == *"--run-name $protected"* || "$*" == *"--run-name=$protected"* ]]; then
+            if [[ "$run_name" == "$protected" ]]; then
                 echo "错误：$protected 是在用基线，不能作为多核运行的 --run-name" >&2
                 exit 2
             fi
@@ -60,12 +67,6 @@ if [[ "$num_ceva" -ge 2 ]]; then
     else
         echo "警告：ALLOW_PROTECTED_RUN=1，允许用受保护基线名启动多核运行" >&2
     fi
-    if [[ "$num_ceva" -ne 2 ]]; then
-        # cascade 编排按两核写死（pp2 的 c0/c1、tp2 的分片对）
-        echo "错误：级联运行时只支持 2 核（收到 $num_ceva）" >&2
-        exit 2
-    fi
 fi
 
-source "$PYTORCH_ENV"
 exec python "$REPO_ROOT/scripts/run_full_pipeline.py" --backend ceva "$@"

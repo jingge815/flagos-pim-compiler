@@ -103,6 +103,35 @@ def _compiler_toolchain():
     return compiler_identity()
 
 
+@pytest.mark.parametrize("architecture", ["llama", "qwen3"])
+def test_load_model_uses_config_architecture(tmp_path, monkeypatch, architecture):
+    import torch
+    from transformers import (
+        LlamaConfig, LlamaForCausalLM, Qwen3Config, Qwen3ForCausalLM,
+    )
+    from tune import steps
+
+    config_cls = LlamaConfig if architecture == "llama" else Qwen3Config
+    model_cls = LlamaForCausalLM if architecture == "llama" else Qwen3ForCausalLM
+    config = config_cls(
+        hidden_size=64, intermediate_size=128, num_hidden_layers=1,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+        vocab_size=128, max_position_embeddings=128,
+    )
+    model_dir = tmp_path / architecture
+    model_cls(config).to(torch.float16).save_pretrained(model_dir)
+    monkeypatch.setattr(steps, "_MODEL_CACHE", {})
+
+    loaded = steps._load_model(model_dir)
+
+    assert type(loaded) is model_cls
+    assert steps._load_model(model_dir) is loaded
+    if architecture == "qwen3":
+        attention = loaded.model.layers[0].self_attn
+        assert attention.q_norm is not None
+        assert attention.k_norm is not None
+
+
 def _fake_compile(cfg, inputs, state, out_dir, force_compile):
     hardware = state.profile.to_pim_hardware_config(
         state.strategy.num_dpus, state.op.num_tasklets,
@@ -345,6 +374,59 @@ def test_real_compile_releases_model_cache(tmp_path, monkeypatch):
         assert steps._MODEL_CACHE == {}, "编译完成后权重缓存必须清空"
     finally:
         steps._MODEL_CACHE.clear()
+
+
+def test_real_compile_releases_torch_export_weights(tmp_path, monkeypatch):
+    """torch.export 的 dynamo 缓存不得在编译后继续持有模型权重。"""
+    import gc
+    import weakref
+
+    import torch
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    import tune.steps as steps
+
+    config = Qwen3Config(
+        hidden_size=64, intermediate_size=128, num_hidden_layers=1,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+        vocab_size=128, max_position_embeddings=128,
+    )
+    holder = {"model": Qwen3ForCausalLM(config).to(torch.float16).eval()}
+    weight_ref = weakref.ref(next(holder["model"].parameters()))
+    monkeypatch.setattr(steps, "_load_model", lambda _dir: holder.pop("model"))
+    monkeypatch.setattr(steps, "build_strategy", lambda *a, **k: object())
+    monkeypatch.setattr(steps, "model_dims", lambda _dir: {"hidden": 8})
+    monkeypatch.setattr(steps, "_fixed_partition_plan", lambda *a, **k: None)
+    monkeypatch.setattr(steps, "_request_kv_tokens", lambda *a, **k: [4])
+    monkeypatch.setattr(steps, "_max_inflight_requests", lambda *a, **k: 1)
+    import genesim_bridge.placement_export as placement_export
+
+    def fake_export(model, *args, **kwargs):
+        from runtime.compile import export_annotated_graph
+
+        export_annotated_graph(
+            model, 4, torch.arange(4).unsqueeze(0),
+            dtype=torch.float16, batch_size=1)
+        return "fake-artifacts"
+
+    monkeypatch.setattr(
+        placement_export, "export_placement_for_strategy", fake_export)
+    import quant.calibration as calibration
+
+    monkeypatch.setattr(calibration, "kv_scales_for_deployment",
+                        lambda model, model_dir, kv_bits: None)
+
+    cfg = _config(tmp_path)
+    inputs = _inputs(cfg)
+    state = _state(cfg)
+    try:
+        result = steps._real_compile(
+            cfg, inputs, state, tmp_path / "compile-out", False)
+        assert result == "fake-artifacts"
+        gc.collect()
+        assert weight_ref() is None, "编译后模型权重仍被引用"
+    finally:
+        steps._MODEL_CACHE.clear()
+        torch._dynamo.reset()
 
 
 @pytest.mark.parametrize("profile_path, kv_dtype_bytes, quantized", [

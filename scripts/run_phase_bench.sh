@@ -2,38 +2,51 @@
 # phase 域（厂商实测黑盒）性能瓶颈扫描一键执行：基线 → best.json → 扫描。
 # 与 run_ceva_bench.sh（旧 pimmlir 域，历史实验输入）并列；本脚本消费
 # in256 双档 sidecar 与形状匹配负载（输入 128 padding 到 256）。
-# 用法：scripts/run_phase_bench.sh [起点阶段]
+# 用法：scripts/run_phase_bench.sh [起点阶段] [模型]
 #   阶段：baseline | single | strategy | bandwidth | ddr | clockscaled |
 #         clockconst | comm | commfree | hostbw | smallgraph | strategyppN | tp2contrast |
 #         closedbatch（真多 batch 组） | pp2closedbatch（最优 pp2 上的真多 batch） | promptshapes（五种输入/输出形状） |
 #         smpuvclosedbatch（单颗厂商链真多 batch） |
 #         strategypp1b32 | strategypp1b16 | strategypp1b1 | singlesmpu | batch | batchN | all（缺省 all）
+#   模型：llama2-7b（缺省）| qwen3-32b
+#   Qwen3 的厂商 sidecar 先由 phase 全流程按策略导出（run_full_pipeline.py --model
+#   qwen3-32b --num-dpus N --num-stages N --cost-source phase --ceva-max-seq 256），
+#   再放到 genesim 的 models/ 下；设备系数没有 Qwen 的校正依据，按未校正（{}）运行。
+#   Qwen3-32B 合法的切分泳道是 pp32（基线）、pp16、pp64，输出都在自己的根目录下。
 #   环境变量 JOBS=N：最多 N 条任务并行（缺省 1，串行；串行时首个失败即停）；
 #         发射间隔 DISPATCH_GAP 秒（缺省 15），可用内存不足 30 GB 时暂缓发射。
 #   环境变量 EXPORT_ONLY=1：强制重导策略泳道代价表，不跑仿真。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 STAGE="${1:-all}"
+MODEL="${2:-llama2-7b}"
+source "$(dirname "${BASH_SOURCE[0]}")/bench_model.sh"
+bench_check_model
+PHASE_ROOT=$(bench_root phase)
 
 # 泳道输出目录取自配置的 output.dir（相对 examples/tune）；读不到时输出为空。
 lane_dir() {
     local rel
     rel=$(awk '/^output:/{f=1; next} f && /^[^ ]/{exit} f && /dir:/{sub(/^[ ]*dir:[ ]*/, ""); gsub(/["\047]/, ""); print}' "examples/tune/$1" 2>/dev/null || true)
-    [ -n "$rel" ] && realpath -m "examples/tune/$rel" || true
+    [ -n "$rel" ] && printf '%s\n' "${PHASE_ROOT}/$(basename "$rel")" || true
 }
 
 run_tune() {
     local dir
     dir=$(lane_dir "$1")
     [ -n "$dir" ] && rm -f "${dir}/responses.jsonl"   # 重跑前清掉上一轮的调优日志
-    echo "=== [$(date +%H:%M:%S)] tune: $1 ==="
-    python scripts/tune_pipeline.py --config "examples/tune/$1"
+    bench_scan_args phase "examples/tune/$1"
+    echo "=== [$(date +%H:%M:%S)] tune: $1 ($MODEL) ==="
+    python scripts/tune_pipeline.py --config "examples/tune/$1" \
+        ${BENCH_ARGS[@]+"${BENCH_ARGS[@]}"}
 }
 
 run_sweep() {
-    echo "=== [$(date +%H:%M:%S)] sweep: $1 ==="
+    bench_scan_args phase "examples/tune/$1"
+    echo "=== [$(date +%H:%M:%S)] sweep: $1 ($MODEL) ==="
     python scripts/tune_sweep.py --config "examples/tune/$1" \
-        --best test-results/ceva-phase-bench/baseline/best.json
+        --best "${PHASE_ROOT}/baseline/best.json" \
+        ${BENCH_ARGS[@]+"${BENCH_ARGS[@]}"}
 }
 
 # 策略泳道两段式（Q10 数据契约：vendor sidecar 的算子编译身份绑定导出时的
@@ -49,83 +62,100 @@ strategy_params() {
     SP_PROMPT_SHAPE=0; SP_DERIVE_GROUP=""; SP_WINDOW=""
     case "$task" in
         32single) SP_PP="32"; SP_CONFIG="phase_bench_single.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/single";;
+                  SP_ROOT="${PHASE_ROOT}/single";;
         tp2c)     SP_PP="tp2c"; SP_CONFIG="phase_bench_tp2_contrast.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/strategy-tp2-contrast";;
+                  SP_ROOT="${PHASE_ROOT}/strategy-tp2-contrast";;
         1b32)     SP_PP="1"; SP_CONFIG="phase_bench_strategy_pp1_b32.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/strategy-pp1-b32";;
+                  SP_ROOT="${PHASE_ROOT}/strategy-pp1-b32";;
         1b16)     SP_PP="1"; SP_CONFIG="phase_bench_strategy_pp1_b16.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/strategy-pp1-b16";;
+                  SP_ROOT="${PHASE_ROOT}/strategy-pp1-b16";;
         1b1)      SP_PP="1"; SP_CONFIG="phase_bench_strategy_pp1_b1.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/strategy-pp1-b1";;
+                  SP_ROOT="${PHASE_ROOT}/strategy-pp1-b1";;
         1out128)  SP_PP="1"; SP_CONFIG="phase_bench_single_smpu_out128.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/single-smpu-out128";;
+                  SP_ROOT="${PHASE_ROOT}/single-smpu-out128";;
         prompt64) SP_PP="1"; SP_CONFIG="phase_bench_prompt_in64_out256.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/prompt-in64-out256"
+                  SP_ROOT="${PHASE_ROOT}/prompt-in64-out256"
                   SP_SIDECAR_NAME="in256_pp1"; SP_PROMPT_SHAPE=1;;
         prompt256) SP_PP="1"; SP_CONFIG="phase_bench_prompt_in256_out64.yaml"
-                   SP_ROOT="test-results/ceva-phase-bench/prompt-in256-out64"
+                   SP_ROOT="${PHASE_ROOT}/prompt-in256-out64"
                    SP_SIDECAR_NAME="in256_pp1"; SP_PROMPT_SHAPE=1;;
         prompt512) SP_PP="1"; SP_CONFIG="phase_bench_prompt_in512_out32.yaml"
-                   SP_ROOT="test-results/ceva-phase-bench/prompt-in512-out32"
+                   SP_ROOT="${PHASE_ROOT}/prompt-in512-out32"
                    SP_SIDECAR_NAME="in512_pp1"; SP_PROMPT_SHAPE=1
                    SP_WINDOW="in512";;
         prompt2048) SP_PP="1"; SP_CONFIG="phase_bench_prompt_in2048_out64.yaml"
-                    SP_ROOT="test-results/ceva-phase-bench/prompt-in2048-out64"
+                    SP_ROOT="${PHASE_ROOT}/prompt-in2048-out64"
                     SP_SIDECAR_NAME="in2048_kv2112_pp1"; SP_PROMPT_SHAPE=1
                     SP_WINDOW="in2048";;
         32c2)     SP_PP="32c2"; SP_CONFIG="phase_bench_32c_tp16_pp2.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/strategy-32c-tp16_pp2"
+                  SP_ROOT="${PHASE_ROOT}/strategy-32c-tp16_pp2"
                   SP_SIDECAR_NAME="tp16_pp2";;
         32c4)     SP_PP="32c4"; SP_CONFIG="phase_bench_32c_tp8_pp4.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/strategy-32c-tp8_pp4"
+                  SP_ROOT="${PHASE_ROOT}/strategy-32c-tp8_pp4"
                   SP_SIDECAR_NAME="tp8_pp4";;
         32c8)     SP_PP="32c8"; SP_CONFIG="phase_bench_32c_tp4_pp8.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/strategy-32c-tp4_pp8"
+                  SP_ROOT="${PHASE_ROOT}/strategy-32c-tp4_pp8"
                   SP_SIDECAR_NAME="tp4_pp8";;
         vc2)      SP_PP="b2";  SP_DERIVE_GROUP=2
                   SP_CONFIG="phase_bench_smpu_vclosedbatch2.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/smpu-vclosedbatch-2"
+                  SP_ROOT="${PHASE_ROOT}/smpu-vclosedbatch-2"
                   SP_SIDECAR_NAME="pp1_b2";;
         vc4)      SP_PP="b4";  SP_DERIVE_GROUP=4
                   SP_CONFIG="phase_bench_smpu_vclosedbatch4.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/smpu-vclosedbatch-4"
+                  SP_ROOT="${PHASE_ROOT}/smpu-vclosedbatch-4"
                   SP_SIDECAR_NAME="pp1_b4";;
         vc8)      SP_PP="b8";  SP_DERIVE_GROUP=8
                   SP_CONFIG="phase_bench_smpu_vclosedbatch8.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/smpu-vclosedbatch-8"
+                  SP_ROOT="${PHASE_ROOT}/smpu-vclosedbatch-8"
                   SP_SIDECAR_NAME="pp1_b8";;
         vc16)     SP_PP="b16"; SP_DERIVE_GROUP=16
                   SP_CONFIG="phase_bench_smpu_vclosedbatch16.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/smpu-vclosedbatch-16"
+                  SP_ROOT="${PHASE_ROOT}/smpu-vclosedbatch-16"
                   SP_SIDECAR_NAME="pp1_b16";;
         vcf2)     SP_PP="b2";  SP_DERIVE_GROUP=2
                   SP_CONFIG="phase_bench_smpu_vclosedbatch2_f747.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/smpu-vclosedbatch-2-f747"
+                  SP_ROOT="${PHASE_ROOT}/smpu-vclosedbatch-2-f747"
                   SP_SIDECAR_NAME="pp1_b2";;
         vcf4)     SP_PP="b4";  SP_DERIVE_GROUP=4
                   SP_CONFIG="phase_bench_smpu_vclosedbatch4_f747.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/smpu-vclosedbatch-4-f747"
+                  SP_ROOT="${PHASE_ROOT}/smpu-vclosedbatch-4-f747"
                   SP_SIDECAR_NAME="pp1_b4";;
         vcf8)     SP_PP="b8";  SP_DERIVE_GROUP=8
                   SP_CONFIG="phase_bench_smpu_vclosedbatch8_f747.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/smpu-vclosedbatch-8-f747"
+                  SP_ROOT="${PHASE_ROOT}/smpu-vclosedbatch-8-f747"
                   SP_SIDECAR_NAME="pp1_b8";;
         vcf16)    SP_PP="b16"; SP_DERIVE_GROUP=16
                   SP_CONFIG="phase_bench_smpu_vclosedbatch16_f747.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/smpu-vclosedbatch-16-f747"
+                  SP_ROOT="${PHASE_ROOT}/smpu-vclosedbatch-16-f747"
                   SP_SIDECAR_NAME="pp1_b16";;
         *)        SP_PP="$1"; SP_CONFIG="phase_bench_strategy_pp${SP_PP}.yaml"
                   [[ "$SP_PP" == "32" ]] && SP_CONFIG="phase_bench_baseline.yaml"
-                  SP_ROOT="test-results/ceva-phase-bench/strategy-pp${SP_PP}"
-                  [[ "$SP_PP" == "32" ]] && SP_ROOT="test-results/ceva-phase-bench/baseline";;
+                  SP_ROOT="${PHASE_ROOT}/strategy-pp${SP_PP}"
+                  [[ "$SP_PP" == "32" ]] && SP_ROOT="${PHASE_ROOT}/baseline";;
     esac
-    SP_WS=${CEVA_WORKSPACE:-$(python3 -c 'import json; print(json.load(open("paths.json"))["ceva_workspace"])')}
-    SP_GS=${GENESIM_ROOT:-$(python3 -c 'import json; print(json.load(open("paths.json"))["genesim_root"])')}
+    # 切分泳道随模型定：Qwen3-32B 每层约 0.98 GB，pp8 及以下装不下 8 GB，
+    # 单颗 SMPU 与 tp2 对照也不适用，只剩 pp32、pp16、pp64；缺省模型 32 层切不出 64 段。
+    if [[ "$MODEL" == "qwen3-32b" ]]; then
+        case "$SP_PP" in
+            32|16|64) ;;
+            *) echo "错误：策略 ${SP_PP} 对 qwen3-32b 不合法，切分泳道只有 pp32、pp16 与 pp64" >&2
+               exit 1;;
+        esac
+    elif [[ "$SP_PP" == "64" ]]; then
+        echo "错误：策略 64 对 llama2-7b 不合法，32 层最多切 32 段" >&2
+        exit 1
+    fi
+    # Qwen3 的代价表来自全流程的专属产物，不读工作区里的 Llama 图包。
+    SP_WS=""
+    if [[ "$MODEL" != "qwen3-32b" ]]; then
+        SP_WS=${CEVA_WORKSPACE:-$(python3 -c 'import json; print(json.load(open("paths.json"))["ceva_workspace"])')}
+    fi
+    SP_GS=$(bench_genesim_root)
+    local stem="${MODEL//-/_}"
     # 每条泳道显式声明代价表来源：图包、解码与预填充分析输出；
     # 新鲜度核对与重导分支只消费这组声明，不在调用处写死窗口。
-    SP_BASE_TABLE="${SP_GS}/models/llama2_7b_vendor_phase_in256_pp1.json"
-    SP_DECODE_TABLE="${SP_GS}/models/llama2_7b_vendor_phase_decode_b${SP_DERIVE_GROUP}.json"
+    SP_BASE_TABLE="${SP_GS}/models/${stem}_vendor_phase_in256_pp1.json"
+    SP_DECODE_TABLE="${SP_GS}/models/${stem}_vendor_phase_decode_b${SP_DERIVE_GROUP}.json"
     SP_DECODE_BUNDLE="${SP_WS}/bundles/ours_20261126"
     SP_PREFILL_BUNDLE="${SP_WS}/bundles/ours_in256_20261129"
     SP_DECODE_PROFILE="${SP_WS}/env/gc_w20/python/raw_profilers/profile_relay2gml_graph_08-12-184748_2454545_135096147842368.json"
@@ -149,13 +179,13 @@ strategy_params() {
             SP_PREFILL_LOG="${SP_WS}/env/gc_w32/python/logs/cdnn_net_logger_12_01_57_29_738856/main.log";;
     esac
     if [[ "$SP_SIDECAR_NAME" == in* ]]; then
-        SP_SIDECAR="${SP_GS}/models/llama2_7b_vendor_phase_${SP_SIDECAR_NAME}.json"
+        SP_SIDECAR="${SP_GS}/models/${stem}_vendor_phase_${SP_SIDECAR_NAME}.json"
     elif [[ -n "$SP_SIDECAR_NAME" ]]; then
-        SP_SIDECAR="${SP_GS}/models/llama2_7b_vendor_phase_in256_${SP_SIDECAR_NAME}.json"
+        SP_SIDECAR="${SP_GS}/models/${stem}_vendor_phase_in256_${SP_SIDECAR_NAME}.json"
     elif [[ "$SP_PP" == "tp2c" ]]; then
-        SP_SIDECAR="${SP_GS}/models/llama2_7b_vendor_phase_in256_${SP_PP}.json"
+        SP_SIDECAR="${SP_GS}/models/${stem}_vendor_phase_in256_${SP_PP}.json"
     else
-        SP_SIDECAR="${SP_GS}/models/llama2_7b_vendor_phase_in256_pp${SP_PP}.json"
+        SP_SIDECAR="${SP_GS}/models/${stem}_vendor_phase_in256_pp${SP_PP}.json"
     fi
 }
 
@@ -430,19 +460,28 @@ run_strategy() {
     local task="$1"
     strategy_params "$task"
     local sidecar="$SP_SIDECAR" root="$SP_ROOT" config="$SP_CONFIG"
-    if [[ "${PARALLEL_PREPARED:-0}" == 1 ]]; then
-        local rc="${PREP_RC[$sidecar]:-0}"
-        [[ "$rc" == 0 ]] || return "$rc"
+    local extra=()
+    if [[ "$MODEL" == "qwen3-32b" ]]; then
+        # Qwen3 的代价表来自 phase 全流程的厂商编译，不复用 Llama 的图包派生。
+        require_qwen_sidecar "$SP_PP" >/dev/null
+        extra=(--model "$MODEL" --vendor-phase-file "$sidecar"
+               --vendor-device-factors '{}' --output-dir "$root")
     else
-        prepare_strategy_lane "$task" || return $?
-    fi
-    if [[ -n "${EXPORT_ONLY:-}" ]]; then
-        echo "=== [$(date +%H:%M:%S)] strategy ${SP_PP}: EXPORT_ONLY，代价表 ${sidecar}"
-        return 0
+        if [[ "${PARALLEL_PREPARED:-0}" == 1 ]]; then
+            local rc="${PREP_RC[$sidecar]:-0}"
+            [[ "$rc" == 0 ]] || return "$rc"
+        else
+            prepare_strategy_lane "$task" || return $?
+        fi
+        if [[ -n "${EXPORT_ONLY:-}" ]]; then
+            echo "=== [$(date +%H:%M:%S)] strategy ${SP_PP}: EXPORT_ONLY，代价表 ${sidecar}"
+            return 0
+        fi
     fi
     echo "=== [$(date +%H:%M:%S)] strategy ${SP_PP}: vendor 仿真 ==="
     rm -f "${root}/responses.jsonl"
-    python scripts/tune_pipeline.py --config "examples/tune/${config}"
+    python scripts/tune_pipeline.py --config "examples/tune/${config}" \
+        ${extra[@]+"${extra[@]}"}
 }
 
 # 阶段 → 任务清单的唯一映射（同 run_ceva_bench.sh 的 round08 纪律）。
@@ -460,6 +499,7 @@ declare -A STAGE_TASKS=(
     [commfree]="sweep:phase_sweep_commfree.yaml"
     [smallgraph]="smallgraph"
     [strategypp32]="strategy:32"
+    [strategypp64]="strategy:64"
     [strategypp16]="strategy:16"
     [strategypp8]="strategy:8"
     [strategypp4]="strategy:4"
@@ -486,6 +526,14 @@ declare -A STAGE_TASKS=(
     [batch128]="tune:phase_bench_batch128.yaml"
     [all]="strategy:32 strategy:32single strategy:16 strategy:8 strategy:4 strategy:tp2c strategy:2 strategy:1b32 strategy:1b16 strategy:1b1 strategy:1out128 strategy:prompt64 strategy:prompt256 strategy:prompt512 strategy:prompt2048 strategy:32c2 strategy:32c4 strategy:32c8 strategy:vc2 strategy:vc4 strategy:vc8 strategy:vc16 strategy:vcf2 strategy:vcf4 strategy:vcf8 strategy:vcf16 tune:phase_bench_batch2.yaml tune:phase_bench_batch4.yaml tune:phase_bench_batch8.yaml tune:phase_bench_batch16.yaml tune:phase_bench_batch32.yaml tune:phase_bench_batch128.yaml tune:phase_bench_fitted64.yaml tune:phase_bench_closedbatch2.yaml tune:phase_bench_closedbatch4.yaml tune:phase_bench_closedbatch8.yaml tune:phase_bench_closedbatch16.yaml tune:phase_bench_closedbatch32.yaml tune:phase_bench_smpu_fitted_b1.yaml tune:phase_bench_smpu_closedbatch2.yaml tune:phase_bench_smpu_closedbatch4.yaml tune:phase_bench_smpu_closedbatch8.yaml tune:phase_bench_smpu_closedbatch16.yaml tune:phase_bench_smpu_closedbatch32.yaml sweep:phase_sweep_bw24.yaml sweep:phase_sweep_bw50.yaml sweep:phase_sweep_bw100.yaml sweep:phase_sweep_bw200.yaml sweep:phase_sweep_bw400.yaml sweep:phase_sweep_bw800.yaml sweep:phase_sweep_bw1000.yaml sweep:phase_sweep_ddr4-2666.yaml sweep:phase_sweep_ddr4-3200.yaml sweep:phase_sweep_ddr5-4800.yaml sweep:phase_sweep_ddr5-5600.yaml sweep:phase_sweep_ddr5-6400.yaml sweep:phase_sweep_clks500.yaml sweep:phase_sweep_clkc500.yaml sweep:phase_sweep_clks1250.yaml sweep:phase_sweep_clkc1250.yaml sweep:phase_sweep_clks1000.yaml sweep:phase_sweep_clkc1000.yaml sweep:phase_sweep_commh05.yaml sweep:phase_sweep_commh2.yaml sweep:phase_sweep_commfree.yaml sweep:phase_sweep_hostbw64.yaml sweep:phase_sweep_hostbw128.yaml sweep:phase_sweep_hostbw512.yaml sweep:phase_sweep_hostbw1024.yaml"
 )
+
+
+if [[ "$MODEL" == "qwen3-32b" ]]; then
+    # Qwen3-32B 合法的切分泳道是 pp32（基线）、pp16、pp64；单颗 SMPU、pp8 及以下、
+    # tp2 对照、固定 32 核三档、prompt 五档与厂商链合批都不适用，不进任务清单。
+    STAGE_TASKS[strategy]="strategy:64 strategy:16"
+    STAGE_TASKS[all]="strategy:32 strategy:32single strategy:64 strategy:16 tune:phase_bench_batch2.yaml tune:phase_bench_batch4.yaml tune:phase_bench_batch8.yaml tune:phase_bench_batch16.yaml tune:phase_bench_batch32.yaml tune:phase_bench_batch128.yaml sweep:phase_sweep_bw24.yaml sweep:phase_sweep_bw50.yaml sweep:phase_sweep_bw100.yaml sweep:phase_sweep_bw200.yaml sweep:phase_sweep_bw400.yaml sweep:phase_sweep_bw800.yaml sweep:phase_sweep_bw1000.yaml sweep:phase_sweep_ddr4-2666.yaml sweep:phase_sweep_ddr4-3200.yaml sweep:phase_sweep_ddr5-4800.yaml sweep:phase_sweep_ddr5-5600.yaml sweep:phase_sweep_ddr5-6400.yaml sweep:phase_sweep_clks500.yaml sweep:phase_sweep_clkc500.yaml sweep:phase_sweep_clks1250.yaml sweep:phase_sweep_clkc1250.yaml sweep:phase_sweep_clks1000.yaml sweep:phase_sweep_clkc1000.yaml sweep:phase_sweep_commh05.yaml sweep:phase_sweep_commh2.yaml sweep:phase_sweep_commfree.yaml sweep:phase_sweep_hostbw64.yaml sweep:phase_sweep_hostbw128.yaml sweep:phase_sweep_hostbw512.yaml sweep:phase_sweep_hostbw1024.yaml"
+fi
 
 if [[ -z "${STAGE_TASKS[$STAGE]+present}" ]]; then
     echo "未知阶段 '$STAGE'（可选：${!STAGE_TASKS[*]} 中除 all 外的任一阶段）" >&2
@@ -515,6 +563,10 @@ declare -A SIDECAR_PRODUCER_BY_TASK=()
 for task in "${TASKS[@]}"; do
     if [[ "${task%%:*}" == "strategy" ]]; then
         sc="$(strategy_sidecar_path "${task#strategy:}")"
+        if [[ "$MODEL" == "qwen3-32b" && ! -f "$sc" ]]; then
+            echo "错误：qwen3-32b 的 vendor sidecar 不存在：${sc}；先用 phase 全流程导出。" >&2
+            exit 1
+        fi
         SIDECAR_PRODUCER_BY_TASK[$task]="${SIDECAR_PRODUCER[$sc]:-}"
         if [[ -z "${SIDECAR_PRODUCER[$sc]:-}" ]]; then
             SIDECAR_PRODUCER[$sc]="$task"
@@ -546,7 +598,7 @@ else
     # 把整机打崩）。仿真单核，BLAS 线程数限到 2。
     # 扫描泳道以基线 best.json 为对照锚：清单里有基线时，sweep 任务等基线跑完再发射。
     export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
-    LOG_DIR=test-results/ceva-phase-bench/_logs/$STAGE
+    LOG_DIR="${PHASE_ROOT}/_logs/$STAGE"
     mkdir -p "$LOG_DIR"
     declare -A RUNNING=()      # pid → "任务 日志 起始秒"
     declare -A RESULT=()       # 任务 → "退出码 耗时秒"
@@ -561,6 +613,7 @@ else
     prep_failed=0
     for task in "${TASKS[@]}"; do
         [[ "${task%%:*}" == "strategy" ]] || continue
+        [[ "$MODEL" == "qwen3-32b" ]] && continue
         sc="$(strategy_sidecar_path "${task#strategy:}")"
         if [[ "${SIDECAR_PRODUCER[$sc]:-}" != "$task" ]]; then
             continue

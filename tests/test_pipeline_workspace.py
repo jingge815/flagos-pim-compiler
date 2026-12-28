@@ -113,6 +113,36 @@ def test_main_runs_in_private_work_dir(monkeypatch, tmp_path) -> None:
         assert not (genesim / shared).exists(), shared
 
 
+def test_main_exports_every_placement_into_its_own_dir(monkeypatch, tmp_path) -> None:
+    """主流程的每一次放置导出都把产物目录指到本流程的目录。
+
+    导出函数不给 models_dir 时落到共享的 genesim/models/，会改写别处留档仍在引用的
+    产物（第 3 轮、第 8 轮各出过一次）。带方案与不带方案两种调用都要带上它。
+    """
+    genesim, conf = _fake_genesim(tmp_path)
+    monkeypatch.setattr(rfp, "genesim_root", lambda: genesim)
+    monkeypatch.setattr(rfp, "resolve_scenario", lambda *a: conf)
+    _mock_steps(monkeypatch, tmp_path)
+    exports = []
+
+    def _export(num_stages, num_dpus, log_dir, **kwargs):
+        exports.append((Path(log_dir), kwargs.get("models_dir")))
+        return tmp_path / "placement.json"
+
+    monkeypatch.setattr(rfp, "step_bcd_export", _export)
+    for extra in ((), ("--no-pu-mapping",)):
+        logs = tmp_path / f"logs{len(exports)}"
+        monkeypatch.setattr(sys, "argv", [
+            "run_full_pipeline.py", "--num-stages", "4", *extra,
+            "--log-dir", str(logs)])
+        assert rfp.main() == 0
+
+    assert len(exports) == 2
+    for log_dir, models_dir in exports:
+        assert models_dir is not None, "主流程的放置导出没有给 models_dir"
+        assert Path(models_dir).resolve() == (log_dir / "work" / "models").resolve()
+
+
 def _trace_file(path: Path) -> None:
     """写一条来源为 pimir 的合法 trace（PIMT 头 + JSON 元数据）。"""
     meta = {"op_id": 1, "op_type": "GEMM",

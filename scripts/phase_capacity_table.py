@@ -10,6 +10,8 @@ lm_head 与词嵌入 8 位，取自厂商 GS 输出）；容量不过时编译�
 用法（主仓根目录、已激活环境）：
     python scripts/phase_capacity_table.py --pp 32 16 8 4 2 1 --batch 64 \
         --residency --out test-results/ceva-phase-bench/capacity_w4.md
+    python scripts/phase_capacity_table.py --model qwen3-32b --pp 64 32 16 8 \
+        --batch 64 --residency --out test-results/ceva-phase-bench-qwen3-32b/capacity_w4.md
 """
 from __future__ import annotations
 
@@ -24,9 +26,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from contracts.dtypes import WeightResidency  # noqa: E402
 from contracts.hardware_profile import load_profile  # noqa: E402
 from contracts.op_contract import PimOptimizations  # noqa: E402
-from genesim_bridge.paths import llama2_7b_model_dir  # noqa: E402
+from genesim_bridge.paths import MODEL_NAMES, model_dir_of  # noqa: E402
 from genesim_bridge.placement_export import validate_tensor_pu_capacity  # noqa: E402
-from graph.strategy import llama_strategy  # noqa: E402
+from graph.strategy import llama_strategy, stage_count_problem  # noqa: E402
 from memory.mem_planner import tensor_pu_usage  # noqa: E402
 from quant.calibration import kv_scales_for_deployment  # noqa: E402
 from runtime.compile import compile_llama2  # noqa: E402
@@ -36,6 +38,7 @@ GB = 10**9
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--model", choices=list(MODEL_NAMES), default="llama2-7b")
     ap.add_argument("--pp", type=int, nargs="+", default=None,
                     help="纯流水档：DPU 数=流水级数；与 --num-dpus/--num-stages 二选一")
     ap.add_argument("--num-dpus", type=int, default=None,
@@ -52,14 +55,20 @@ def main() -> None:
     ap.add_argument("--num-tasklets", type=int, default=4)
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
+    # 段数就是设备数（每段一台 DPU）：先要求正整数，再去读模型、装载权重。
+    if args.pp:
+        for pp in args.pp:
+            problem = stage_count_problem("--pp", pp)
+            if problem:
+                ap.error(problem)
 
     import torch
-    from transformers import LlamaForCausalLM
+    from runtime.compile import load_causal_lm
 
     torch.set_grad_enabled(False)
-    model_dir = llama2_7b_model_dir()
+    model_dir = model_dir_of(args.model)
     cfg = json.loads((model_dir / "config.json").read_text())
-    model = LlamaForCausalLM.from_pretrained(model_dir, dtype=torch.float16).eval()
+    model = load_causal_lm(model_dir)
     profile = load_profile(args.profile)
     # KV 峰值：prefill 按补齐后的行数落 KV，最后一个生成 token 的 KV 不落盘，
     # 每请求 max(S, pad)+O-1 个位置；max_seq 取同一上界。

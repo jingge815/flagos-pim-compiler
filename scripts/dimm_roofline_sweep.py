@@ -25,6 +25,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# 模型几何与每层线性参数的算法和百 tokens/s 反推共用同一份定义。
+from scripts.tokens_target_roofline import layer_linear_params, model_geometry  # noqa: E402
+
 SMPUS_PER_DIMM = 16
 BATCH, SEQ_PAD, OUT = 64, 256, 64
 HOP_LATENCY_S = 500e-9          # 每次 Host↔SMPU 传输的启动延迟，同链路模型的 α
@@ -37,17 +40,17 @@ BASE = {"host_gbs": 51.2, "internal_tbs": 12.8, "fp8_tflops": 786.432}
 
 def roofline(cfg: dict, *, host_gbs: float, internal_tbs: float, fp8_tflops: float) -> dict:
     """一个设计点的 TTFT、TPOT 与吞吐；各量都按单请求串行、请求间并行折算。"""
-    hidden = cfg["hidden_size"]
-    inter = cfg["intermediate_size"]
+    geometry = model_geometry(cfg)
+    hidden, inter = geometry.hidden, geometry.intermediate
     layers = cfg["num_hidden_layers"]
-    heads, kv_heads, head_dim = cfg["num_attention_heads"], cfg["num_key_value_heads"], hidden // cfg["num_attention_heads"]
+    kv_heads, head_dim = geometry.kv_heads, geometry.head_dim
     vocab = cfg["vocab_size"]
     layers_per_smpu = layers / SMPUS_PER_DIMM
     peak = fp8_tflops * 1e12 / SMPUS_PER_DIMM * FP16_PER_FP8      # 每颗 SMPU 的 FP16 峰值
     bw = internal_tbs * 1e12 / SMPUS_PER_DIMM                     # 每颗 SMPU 的片内带宽
 
     # 每层线性部分：参数量决定算力与权重搬运，KV 读取按解码期平均上下文长度。
-    linear_params = 4 * hidden * hidden + 3 * hidden * inter
+    linear_params = layer_linear_params(geometry)
     # 权重按部署位宽取字节：线性层每元素 4 位，lm_head 每元素 8 位。
     linear_bytes = linear_params // 2
     lm_bytes = vocab * hidden
@@ -63,9 +66,15 @@ def roofline(cfg: dict, *, host_gbs: float, internal_tbs: float, fp8_tflops: flo
     host_time = host_bytes / (host_gbs * 1e9)
     tpot = max(decode, host_time)
 
-    # prefill 每层按补齐后的 256 行算：注意力多一项 2×2×R²×hidden 的算力。
-    pre_flops = 2 * SEQ_PAD * linear_params + 4 * SEQ_PAD * SEQ_PAD * hidden
-    pre_bytes = linear_bytes + SEQ_PAD * (hidden * 4 + inter * 3) * 1 + SEQ_PAD * 2 * kv_heads * head_dim * 1
+    # prefill 每层按补齐后的 256 行算：注意力多一项 2×2×R²×查询宽度。
+    # 分组查询注意力下查询宽度与 KV 头宽度都不等于隐藏宽度：激活里的 q 和注意力输出
+    # 取查询宽度，k 和 v 取 KV 头宽度；KV 与激活按部署 INT8 计字节。
+    query_width = geometry.heads * head_dim
+    kv_width = kv_heads * head_dim
+    pre_flops = 2 * SEQ_PAD * linear_params + 4 * SEQ_PAD * SEQ_PAD * query_width
+    pre_bytes = (linear_bytes
+                 + SEQ_PAD * (2 * query_width + 2 * kv_width + inter * 3) * 1
+                 + SEQ_PAD * 2 * kv_width * 1)
     pre_layer = max(pre_flops / peak, pre_bytes / bw)
     pre_lm = max(2 * SEQ_PAD * vocab * hidden / peak, lm_bytes / bw)
     stage = layers_per_smpu * pre_layer + pre_lm                  # 每请求在每颗 SMPU 上的 prefill 服务时间

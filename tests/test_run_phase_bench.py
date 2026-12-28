@@ -49,6 +49,8 @@ def bench(tmp_path, monkeypatch):
     (repo / "scripts").mkdir(parents=True)
     script = repo / "scripts" / "run_phase_bench.sh"
     script.write_text(_SCRIPT.read_text())
+    helper = _SCRIPT.with_name("bench_model.sh")
+    (repo / "scripts" / "bench_model.sh").write_text(helper.read_text())
     log = tmp_path / "calls.log"
     stub = tmp_path / "python"
     stub.write_text(_STUB.replace("__LOG__", str(log)))
@@ -892,3 +894,252 @@ def test_stale_long_window_sidecar_reexports_from_window_sources(bench, name):
     tunes = [call for call in _calls(log)
              if call and call[0] == "scripts/tune_pipeline.py"]
     assert any("prompt_in" in call[2] for call in tunes)
+
+
+@pytest.fixture
+def call_log(tmp_path, monkeypatch):
+    """PATH 注入桩 python：记录每次 tune/sweep 的完整参数。"""
+    log = tmp_path / "calls.log"
+    stub = tmp_path / "python"
+    stub.write_text(f'#!/bin/bash\necho "$*" >> "{log}"\nexit 0\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    return log
+
+
+def _invocations(log):
+    if not log.is_file():
+        return []
+    return [line.split() for line in log.read_text().splitlines()
+            if line.strip()]
+
+
+def _run_model(stage=None, model=None):
+    args = (["bash", str(_SCRIPT)] + ([stage] if stage else [])
+            + ([model] if model else []))
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def test_qwen_baseline_uses_qwen_sidecar_and_isolated_output(
+        call_log, tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path))
+    sidecar = tmp_path / "models" / "qwen3_32b_vendor_phase_in256_pp32.json"
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    sidecar.write_text("{}")
+    result = _run_model("baseline", "qwen3-32b")
+    assert result.returncode == 0, result.stderr
+    calls = _invocations(call_log)
+    assert len(calls) == 1
+    args = calls[0]
+    assert args[args.index("--model") + 1] == "qwen3-32b"
+    assert args[args.index("--vendor-phase-file") + 1] == str(sidecar)
+    assert args[args.index("--vendor-device-factors") + 1] == "{}"
+    assert args[args.index("--output-dir") + 1] == \
+        "test-results/ceva-phase-bench-qwen3-32b/baseline"
+    assert not any("llama2" in part for part in args)
+
+
+def test_qwen_missing_sidecar_fails_before_tune(call_log, tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path))
+    result = _run_model("baseline", "qwen3-32b")
+    assert result.returncode != 0
+    assert "qwen3_32b" in result.stderr
+    assert _invocations(call_log) == []
+
+
+def test_qwen_sweeps_use_qwen_best_and_sidecar(call_log, tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path))
+    sidecar = tmp_path / "models" / "qwen3_32b_vendor_phase_in256_pp32.json"
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    sidecar.write_text("{}")
+    result = _run_model("bandwidth", "qwen3-32b")
+    assert result.returncode == 0, result.stderr
+    calls = _invocations(call_log)
+    assert len(calls) == 7
+    for args in calls:
+        assert args[args.index("--best") + 1] == \
+            "test-results/ceva-phase-bench-qwen3-32b/baseline/best.json"
+        assert args[args.index("--vendor-phase-file") + 1] == str(sidecar)
+        assert args[args.index("--vendor-device-factors") + 1] == "{}"
+        assert "ceva-phase-bench-qwen3-32b" in \
+            args[args.index("--output-dir") + 1]
+
+
+_QWEN3_PHASE_ROOT = "test-results/ceva-phase-bench-qwen3-32b"
+# 策略泳道以外的调优任务：单请求与批量档不是切分维度。
+_NON_STRATEGY = ("single", "batch")
+
+
+def _qwen_sidecars(genesim: Path, *pps: int) -> None:
+    for pp in pps:
+        sidecar = genesim / "models" / f"qwen3_32b_vendor_phase_in256_pp{pp}.json"
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text("{}")
+
+
+def _strategy_stages(config: str) -> int:
+    """一份策略配置的流水段数：切分由它区分，策略泳道都是一台 DPU 一段。"""
+    import yaml
+
+    space = yaml.safe_load((_CFG_DIR / Path(config).name).read_text())["space"]["strategy"]
+    assert space["num_dpus"] == space["num_stages"]
+    return space["num_stages"][0]
+
+
+def _strategy_lanes(calls):
+    """策略泳道的调优调用：{段数: (输出目录, vendor sidecar)}。"""
+    from tests.bench_harness import arg, tune_calls
+
+    lanes = {}
+    for args in tune_calls(calls):
+        name = Path(arg(args, "--config")).name
+        if any(marker in name for marker in _NON_STRATEGY):
+            continue
+        lanes[_strategy_stages(arg(args, "--config"))] = (
+            arg(args, "--output-dir"), arg(args, "--vendor-phase-file"))
+    return lanes
+
+
+@pytest.mark.parametrize("stage, expected", [
+    ("strategy", [16, 64]), ("strategypp64", [64]), ("all", [16, 32, 64])])
+def test_qwen_strategy_matrix_has_three_distinct_legal_points(
+        tmp_path, monkeypatch, stage, expected):
+    """切分维度不少于三个有效点：pp32（基线）、pp16、pp64 是三个不同的合法切分。
+
+    每条泳道有自己的厂商 phase 数据文件和输出目录，不是同一条策略重复跑。
+    """
+    from tests.bench_harness import invocations, make_bench_repo, run_in
+
+    repo = make_bench_repo(tmp_path, monkeypatch)
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path / "genesim"))
+    _qwen_sidecars(tmp_path / "genesim", 32, 16, 64)
+    result = run_in(repo, "run_phase_bench.sh", stage, "qwen3-32b")
+    assert result.returncode == 0, result.stderr
+    lanes = _strategy_lanes(invocations(tmp_path / "calls.log"))
+    assert sorted(lanes) == expected
+    for stages, (output, sidecar) in lanes.items():
+        assert output == (f"{_QWEN3_PHASE_ROOT}/baseline" if stages == 32 else
+                          f"{_QWEN3_PHASE_ROOT}/strategy-pp{stages}")
+        assert sidecar.endswith(f"qwen3_32b_vendor_phase_in256_pp{stages}.json")
+    assert len({output for output, _ in lanes.values()}) == len(expected)
+    assert len({sidecar for _, sidecar in lanes.values()}) == len(expected)
+
+
+def test_qwen_all_keeps_only_legal_strategy_lanes(tmp_path, monkeypatch):
+    """Qwen3 的 all 只含 pp32（基线）、pp16、pp64 三条合法泳道，其余泳道显式拒绝。"""
+    from tests.bench_harness import arg, invocations, make_bench_repo, run_in
+
+    repo = make_bench_repo(tmp_path, monkeypatch)
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path / "genesim"))
+    _qwen_sidecars(tmp_path / "genesim", 32, 16, 64)
+    result = run_in(repo, "run_phase_bench.sh", "all", "qwen3-32b")
+    assert result.returncode == 0, result.stderr
+    calls = invocations(tmp_path / "calls.log")
+    configs = [Path(arg(args, "--config")).name for args in calls
+               if args[0] == "scripts/tune_pipeline.py"]
+    assert [name for name in configs if "batch" not in name] == [
+        "phase_bench_baseline.yaml", "phase_bench_single.yaml",
+        "phase_bench_strategy_pp64.yaml", "phase_bench_strategy_pp16.yaml"]
+    outputs = [arg(args, "--output-dir") for args in calls]
+    assert all(output.startswith(_QWEN3_PHASE_ROOT + "/") for output in outputs)
+    assert len(outputs) == len(set(outputs))
+    # 泳道目录名与 Llama 的同名泳道一致，收割脚本换根目录即可复用。
+    assert f"{_QWEN3_PHASE_ROOT}/sweep-bw24" in outputs
+    assert f"{_QWEN3_PHASE_ROOT}/batch-128" in outputs
+
+    # pp8 每台约 9.4 GB，装不下 8 GB；单颗 SMPU 与 tp2 对照也不适用：
+    # 显式点名也不跑，在调优之前退出。
+    for stage in ("strategypp8", "tp2contrast", "strategypp1b16", "strategypp4",
+                  "strategypp2", "strategypp1"):
+        result = run_in(repo, "run_phase_bench.sh", stage, "qwen3-32b")
+        assert result.returncode != 0, stage
+        assert "不合法" in result.stderr
+    assert len(invocations(tmp_path / "calls.log")) == len(calls)
+
+
+def test_pp64_stage_is_rejected_for_default_model(tmp_path, monkeypatch):
+    """pp64 只对 64 层的 Qwen3-32B 合法；缺省模型 32 层最多切 32 段，在调优之前拒绝。"""
+    from tests.bench_harness import invocations, make_bench_repo, run_in
+
+    repo = make_bench_repo(tmp_path, monkeypatch)
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path / "genesim"))
+    result = run_in(repo, "run_phase_bench.sh", "strategypp64")
+    assert result.returncode != 0
+    assert "不合法" in result.stderr and "32 层" in result.stderr
+    assert invocations(tmp_path / "calls.log") == []
+
+
+def test_qwen_missing_lane_sidecar_fails_before_tune(tmp_path, monkeypatch):
+    """pp64 的厂商 phase 数据还没导出时，这条泳道在调优之前失败，不借用别的段数的数据。"""
+    from tests.bench_harness import invocations, make_bench_repo, run_in
+
+    repo = make_bench_repo(tmp_path, monkeypatch)
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path / "genesim"))
+    _qwen_sidecars(tmp_path / "genesim", 32, 16)
+    result = run_in(repo, "run_phase_bench.sh", "strategypp64", "qwen3-32b")
+    assert result.returncode != 0
+    assert "qwen3_32b_vendor_phase_in256_pp64.json" in result.stderr
+    assert invocations(tmp_path / "calls.log") == []
+
+
+def test_phase_capacity_table_selects_model(monkeypatch, tmp_path):
+    import json
+    import sys
+
+    import runtime.compile as runtime_compile
+    from scripts import phase_capacity_table
+
+    model_dir = tmp_path / "qwen3"
+    model_dir.mkdir()
+    config = {
+        "num_attention_heads": 64, "num_key_value_heads": 8,
+        "intermediate_size": 25600, "vocab_size": 151936,
+        "num_hidden_layers": 64,
+    }
+    (model_dir / "config.json").write_text(json.dumps(config))
+    monkeypatch.setenv("QWEN3_32B_MODEL_DIR", str(model_dir))
+    seen = {}
+
+    def fake_load(path):
+        seen["model_dir"] = path
+        return object()
+
+    def stop_compile(*args, **kwargs):
+        raise ValueError("容量测试停止")
+
+    monkeypatch.setattr(runtime_compile, "load_causal_lm", fake_load)
+    monkeypatch.setattr(phase_capacity_table, "compile_llama2", stop_compile)
+    monkeypatch.setattr(
+        phase_capacity_table, "kv_scales_for_deployment",
+        lambda model, model_dir, kv_bits: [(0.047, 0.0098)] if kv_bits == 8 else None)
+    monkeypatch.setattr(sys, "argv", [
+        "phase_capacity_table.py", "--pp", "1", "--model", "qwen3-32b",
+        "--out", str(tmp_path / "capacity.md"),
+    ])
+
+    phase_capacity_table.main()
+
+    assert seen["model_dir"] == model_dir
+
+
+@pytest.mark.parametrize("argv", [
+    ["--pp", "0"], ["--pp", "16", "-2"], ["--pp", "-16", "8"]])
+def test_phase_capacity_table_rejects_illegal_pp_before_loading_model(
+        monkeypatch, capsys, argv):
+    """--pp 取 0 或负数时在读模型之前给出参数错误并以 2 退出，不是装载完模型才除零。"""
+    import sys
+
+    from scripts import phase_capacity_table
+
+    def refuse(*args, **kwargs):
+        pytest.fail("--pp 不合法时不应装载模型")
+
+    monkeypatch.setattr("runtime.compile.load_causal_lm", refuse)
+    monkeypatch.setattr(sys, "argv", ["phase_capacity_table.py", *argv])
+
+    with pytest.raises(SystemExit) as exc_info:
+        phase_capacity_table.main()
+
+    assert exc_info.value.code == 2
+    assert "--pp 必须是正整数" in capsys.readouterr().err
+

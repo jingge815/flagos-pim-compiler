@@ -302,6 +302,51 @@ def test_cli_paths_resolve_against_cwd(tmp_path, monkeypatch):
     assert Path(overrides["output"]["dir"]) == tmp_path / "rel-out"
 
 
+def test_cli_overrides_select_model_and_pipeline_depth(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tune.config import cli_overrides
+
+    model_dir = tmp_path / "qwen3"
+    model_dir.mkdir()
+    monkeypatch.setenv("QWEN3_32B_MODEL_DIR", str(model_dir))
+    overrides = cli_overrides(SimpleNamespace(
+        max_evaluations=None, max_time_s=None, algorithm=None,
+        profile=None, cache_mode=None, output_dir=None,
+        model="qwen3-32b", num_stages=8))
+    assert overrides["model"] == {"model_dir": str(model_dir)}
+    assert overrides["space"] == {"strategy": {"num_stages": [8]}}
+
+    default_overrides = cli_overrides(SimpleNamespace(
+        max_evaluations=None, max_time_s=None, algorithm=None,
+        profile=None, cache_mode=None, output_dir=None,
+        model=None, num_stages=None))
+    assert "model" not in default_overrides
+    assert "space" not in default_overrides
+
+
+def test_cli_overrides_replace_vendor_phase_and_device_factors(tmp_path):
+    from types import SimpleNamespace
+
+    from tune.config import cli_overrides
+
+    phase = tmp_path / "qwen3.json"
+    phase.write_text("{}")
+    common = dict(
+        max_evaluations=None, max_time_s=None, algorithm=None,
+        profile=None, cache_mode=None, output_dir=None,
+        model=None, num_stages=None, vendor_phase_file=str(phase))
+    calibrated = cli_overrides(SimpleNamespace(
+        **common, vendor_device_factors='{"decode": {"factor": 1.25}}'))
+    assert calibrated["simulation"] == {
+        "vendor_phase_file": str(phase),
+        "vendor_device_factors": {"decode": {"factor": 1.25}},
+    }
+    uncalibrated = cli_overrides(SimpleNamespace(
+        **common, vendor_device_factors="{}"))
+    assert uncalibrated["simulation"]["vendor_device_factors"] == {}
+
+
 def test_validate_workload_bounds_derives_max_seq_and_checks_prefill():
     trace = TraceSnapshot(
         source="unit",
@@ -694,3 +739,14 @@ def test_simulation_vendor_device_factor_must_be_positive(tmp_path):
             simulation={"use_cost_sidecar": False,
                         "vendor_phase_file": None,
                         "vendor_device_factors": {"decode": 0.5}})))
+
+
+def test_cli_empty_device_factors_clears_yaml_factors(tmp_path):
+    """CLI 显式给 {} 必须清空 YAML 里另一模型的设备系数，而不是空合并保留原值。"""
+    records = _factor_records()
+    path = write_config(tmp_path, lambda data: data.update(
+        simulation={"use_cost_sidecar": False,
+                    "vendor_phase_file": "assets/vendor_phase.json",
+                    "vendor_device_factors": records}))
+    cfg = load_config(path, {"simulation": {"vendor_device_factors": {}}})
+    assert dict(cfg.simulation.vendor_device_factors) == {}

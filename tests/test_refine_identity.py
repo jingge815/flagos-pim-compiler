@@ -23,6 +23,14 @@ from genesim_bridge.refine_identity import (refine_identity,
                                             write_refine_identity)
 from scripts import run_full_pipeline as rfp
 
+
+@pytest.fixture(autouse=True)
+def _clear_tool_identity_cache():
+    """工具内容摘要有进程内缓存：打桩期间算出的摘要不能留给后面的用例。"""
+    ri._tool_sha256.cache_clear()
+    yield
+    ri._tool_sha256.cache_clear()
+
 _IR_OPS = [{"op_id": 0, "op_type": "GEMM", "semantic_role": "q_proj"},
            {"op_id": 1, "op_type": "RMSNORM", "semantic_role": ""}]
 _STALE_OPS = [{"op_id": 0, "op_type": "GEMM", "semantic_role": "q_proj",

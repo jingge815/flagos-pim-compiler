@@ -27,10 +27,12 @@ import json
 import math
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from contracts.compile_slots import CompileSlots
 from contracts.hardware_profile import load_profile
 from scripts.aggregate_ceva_bench import sweep_row_evidence_problems
 
@@ -44,21 +46,42 @@ PER_CORE_TFLOPS_FP16 = 8192 * 750e6 * 2 / 1e12
 PER_CORE_TOPS_INT8 = 32768 * 750e6 * 2 / 1e12
 
 
+def model_geometry(config: Mapping[str, Any]) -> CompileSlots:
+    """模型几何：隐藏宽度、中间宽度、head_dim、查询头数与 KV 头数。
+
+    取法与图编译同源（`CompileSlots.from_config`，设计 4.3 的结构参数）：
+    `head_dim` 优先读配置，没写才用 hidden 除以查询头数；KV 头没写时等于查询头数。
+    输入是模型 `config.json` 读出的字典，两个 roofline 入口都从这里取几何。
+    """
+    return CompileSlots.from_config(SimpleNamespace(**config))
+
+
+def layer_linear_params(geometry: CompileSlots) -> int:
+    """每层线性投影的参数量。
+
+    Q、O 的宽度是查询头数 × head_dim，K、V 的宽度是 KV 头数 × head_dim，
+    分组查询注意力下两者不等；再加门控、上投影、下投影三个前馈矩阵。
+    """
+    hidden, head_dim = geometry.hidden, geometry.head_dim
+    query_width = geometry.heads * head_dim
+    kv_width = geometry.kv_heads * head_dim
+    return 2 * hidden * query_width + 2 * hidden * kv_width + 3 * hidden * geometry.intermediate
+
+
 def model_param_split(config: Mapping[str, Any]) -> tuple[int, int]:
     """把参数量拆成线性层与词表两部分，供部署位宽分别计价。"""
-    hidden = config["hidden_size"]
-    inter = config["intermediate_size"]
+    geometry = model_geometry(config)
+    hidden = geometry.hidden
     layers = config["num_hidden_layers"]
     vocab = config["vocab_size"]
-    per_layer = 4 * hidden * hidden + 3 * hidden * inter
-    linear = layers * per_layer + 2 * hidden
+    linear = layers * layer_linear_params(geometry) + 2 * hidden
     lm_head = vocab * hidden if config.get("tie_word_embeddings", False) \
         else 2 * vocab * hidden
     return linear, lm_head
 
 
 def model_param_count(config: Mapping[str, Any]) -> int:
-    """按模型形状推参数量（权重矩阵 + 词表，norm 等小项只计末层 RMSNorm）。"""
+    """按模型形状推参数量（每层线性投影 + 词表，norm 等小项只计两处 hidden）。"""
     return sum(model_param_split(config))
 
 
@@ -94,8 +117,8 @@ def roofline_analysis(
     linear_params, lm_head_params = model_param_split(config)
     hidden = config["hidden_size"]
     layers = config["num_hidden_layers"]
-    kv_heads = config.get("num_key_value_heads", config["num_attention_heads"])
-    head_dim = hidden // config["num_attention_heads"]
+    geometry = model_geometry(config)
+    kv_heads, head_dim = geometry.kv_heads, geometry.head_dim
     # 未给部署位宽时按 bytes_per_element 回退，旧调用结果不变。
     lb = 8 * bytes_per_element if linear_bits is None else linear_bits
     lmb = 8 * bytes_per_element if lm_head_bits is None else lm_head_bits

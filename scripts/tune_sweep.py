@@ -18,7 +18,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tune.config import load_config, write_effective_config
+from tune.config import (
+    add_scan_override_args,
+    cli_overrides,
+    load_config,
+    write_effective_config,
+)
 from tune.inputs import prepare_inputs, publish_inputs, verify_input_identity
 from tune.report import state_from_json
 from tune.sweep import run_sweep, verify_best_reference, write_sweep
@@ -29,6 +34,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", required=True, help="扫描配置 YAML")
     parser.add_argument("--best", required=True, help="上一轮 best.json")
     parser.add_argument("--output-dir", default=None, help="覆盖扫描输出目录")
+    add_scan_override_args(parser)
     return parser.parse_args()
 
 
@@ -47,11 +53,8 @@ def _reuse_best_ir(cfg, best):
 
 def main() -> int:
     args = parse_args()
-    overrides = None
-    if args.output_dir:
-        # 在输入快照、编译与仿真之前合并输出目录，三者才落在同一目录。
-        overrides = {"output": {"dir": str(Path(args.output_dir).resolve())}}
-    cfg = load_config(args.config, overrides)
+    # 在输入快照、编译与仿真之前合并覆盖项，三者才落在同一目录。
+    cfg = load_config(args.config, cli_overrides(args))
     best = json.loads(Path(args.best).read_text())
     try:
         best_state = state_from_json(best["state"])

@@ -282,6 +282,16 @@ def test_plan_dpu_raises_when_over_budget() -> None:
         _plan_both_dpus(hw)
 
 
+def test_plan_dpu_marks_memory_overflow_with_its_own_class() -> None:
+    """超预算抛的是专用的异常类：主流程在导出子进程的回溯里靠类名认出容量超限。"""
+    from memory.mem_planner import DpuMemoryOverflow
+
+    hw = HwBudget(mram_bytes=16, align=64, sys_reserve_bytes=0)
+    with pytest.raises(DpuMemoryOverflow, match="内存超限"):
+        _plan_both_dpus(hw)
+    assert issubclass(DpuMemoryOverflow, ValueError)
+
+
 def test_the_kernel_tile_footprint_counts_against_the_same_budget() -> None:
     """内核 tile 占用与三区相加才是单台峰值 —— 判据必须把两者加在一起。
 

@@ -250,16 +250,27 @@ def test_fitted_chain_lanes_carry_no_vendor_records():
 
 
 def test_lane_configs_share_the_baseline_records():
-    """in256全档共用基线记录；其他prompt窗口另按各自sidecar标定。"""
+    """同模型in256全档共用基线记录；Qwen3档共用自身标定；其他prompt窗口另按各自sidecar标定。"""
     records = {name: factors for name, factors in _lane_configs(TUNE_DIR).items()
-               if "_in256_" in str(yaml.safe_load(
-                   (TUNE_DIR / name).read_text())["simulation"]["vendor_phase_file"])
-               and not re.search(r"_pp1_b\d+\.json$", str(yaml.safe_load(
-                   (TUNE_DIR / name).read_text())["simulation"]["vendor_phase_file"]))}
-    assert len(records) == 53
-    baseline = records["phase_bench_baseline.yaml"]
-    for name, factors in records.items():
+               if "_in256_" in Path(yaml.safe_load(
+                   (TUNE_DIR / name).read_text())["simulation"]["vendor_phase_file"]).name
+               and not re.search(r"_pp1_b\d+\.json$", Path(yaml.safe_load(
+                   (TUNE_DIR / name).read_text())["simulation"]["vendor_phase_file"]).name)}
+    llama = {name: factors for name, factors in records.items()
+             if Path(yaml.safe_load((TUNE_DIR / name).read_text())[
+                 "simulation"]["vendor_phase_file"]).name.startswith("llama2_7b_")}
+    qwen = {name: factors for name, factors in records.items()
+            if Path(yaml.safe_load((TUNE_DIR / name).read_text())[
+                "simulation"]["vendor_phase_file"]).name.startswith("qwen3_32b_")}
+    assert len(llama) == 53
+    baseline = llama["phase_bench_baseline.yaml"]
+    for name, factors in llama.items():
         assert factors == baseline, name
+    if qwen:
+        calibrated = next(iter(qwen.values()))
+        assert calibrated, "Qwen3 lanes need calibrated records"
+        for name, factors in qwen.items():
+            assert factors == calibrated, name
 
 
 def test_baseline_records_are_self_consistent():

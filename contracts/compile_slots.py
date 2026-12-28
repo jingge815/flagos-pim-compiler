@@ -23,7 +23,9 @@ class CompileSlots:
     intermediate: int = 11008
     head_dim: int = 128
     seq: int = 1024
+    # heads 是查询头数；KV 缓存、位置索引与新增 KV 按 kv_heads 算，不按它。
     heads: int = 32
+    kv_heads: int = 32
     # 查询 token 数：decode 为 1，CEVA prefill 为整段 prompt 长度；
     # 合批解码的组大小记在 batch_rows，tokens 仍为 1。
     tokens: int = 1
@@ -41,12 +43,14 @@ class CompileSlots:
             head_dim=head_dim_of(config),
             seq=int(max_seq),
             heads=heads,
+            # config 没写 KV 头数时（多头注意力）KV 头数等于查询头数。
+            kv_heads=int(getattr(config, "num_key_value_heads", 0) or heads),
         )
 
     @property
     def attention_planes(self) -> int:
-        """KV 缓存与头切分的帧轴平面数：单请求为 heads，合批解码为 heads*G。"""
-        return self.heads * self.batch_rows
+        """KV 缓存与头切分的帧轴平面数：单请求为 kv_heads，合批解码为 kv_heads*G。"""
+        return self.kv_heads * self.batch_rows
 
     @property
     def kv_cache_elems(self) -> int:
@@ -54,7 +58,7 @@ class CompileSlots:
 
     @property
     def kv_index_elems(self) -> int:
-        return self.heads * 3
+        return self.kv_heads * 3
 
     @property
     def kv_new_elems(self) -> int:
@@ -91,6 +95,18 @@ class CompileSlots:
             return self.hidden, group_size
         # 不是 llama2-7B 那三个已知宽度：用张量自己的末维，不许猜成 hidden。
         return last_dim, group_size
+
+    def dq_tensor_layout(self, shape: tuple[int, ...], *, is_attention_scores: bool,
+                         group_size: int) -> tuple[int, int]:
+        """按完整形状计算一行 DQ 的元素数，逐头张量保留全部头。"""
+        if len(shape) == 4 and int(shape[-1]) == self.head_dim:
+            numel = 1
+            for extent in shape[1:]:
+                numel *= int(extent)
+            return numel, group_size
+        return self.dq_layout(
+            int(shape[-1]), is_attention_scores=is_attention_scores,
+            group_size=group_size)
 
 
 DEFAULT_SLOTS = CompileSlots()

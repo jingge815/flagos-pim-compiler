@@ -372,3 +372,27 @@ def test_slot_layout_artifact_keeps_declarations_and_files_in_step(
         assert scale.stat().st_size == numel // group_size * 2, (
             f"节点 {field(block, 'node_id')} 的 output_sf")
     assert checked
+
+
+def test_dequantization_check_loads_model_by_config_architecture(
+        tmp_path, monkeypatch) -> None:
+    """反量化比对按模型配置选模型类：Qwen 目录不能被当成 Llama 装载。"""
+    import transformers
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from scripts.verify_gml_artifact import check_dequantization_recovers_weights
+
+    model_dir = tmp_path / "qwen3"
+    Qwen3ForCausalLM(Qwen3Config(
+        hidden_size=64, intermediate_size=128, num_hidden_layers=1,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+        vocab_size=128, max_position_embeddings=128,
+    )).save_pretrained(model_dir)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("Qwen 目录不应按 LlamaForCausalLM 装载")
+
+    monkeypatch.setattr(transformers.LlamaForCausalLM, "from_pretrained", refuse)
+    report = Report()
+    check_dequantization_recovers_weights(tmp_path, [], model_dir, None, report)
+    assert report.failed == ["反量化能匹配回原始权重: 没有可比对的权重"]

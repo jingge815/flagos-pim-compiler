@@ -101,6 +101,23 @@ def test_kv_scales_for_deployment_follow_kv_bits(monkeypatch, tmp_path) -> None:
         calibration.kv_scales_for_deployment(model, tmp_path, 4)
 
 
+def test_calibration_ignores_uninitialized_cache_layers_after_trimming() -> None:
+    import torch
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from quant.calibration import calibrate_llama
+
+    model = Qwen3ForCausalLM(Qwen3Config(
+        vocab_size=128, hidden_size=64, intermediate_size=176,
+        num_hidden_layers=2, num_attention_heads=8, num_key_value_heads=2,
+        head_dim=16, max_position_embeddings=64)).eval()
+    model.model.layers = model.model.layers[:1]
+    model.config.num_hidden_layers = 1
+    result = calibrate_llama(model, [torch.tensor([[1, 5, 9, 3]])])
+    assert len(result.kv) == 1
+    assert all(scale > 0 for pair in result.kv for scale in pair)
+
+
 def test_graph_static_scales_run_the_graph() -> None:
     """静态入口的 scale 在导出的图上实跑标定输入，按 FX 节点名取那条边的激活。"""
     import torch

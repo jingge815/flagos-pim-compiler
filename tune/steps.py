@@ -510,6 +510,10 @@ def build_candidate(
         # 侧车把 PIM 路径改写到发布位置后，再把最终内容身份写进精化 IR；
         # 两者必须成对入库，单独交换任一份都不能通过一致性校验。
         _bind_refined_sidecar(refined_ir, placement.sidecar, inputs)
+        # 释放导出图与其权重：GraphModule 自引用环需显式回收，仿真前就把
+        # 父进程的模型权重内存还回去。
+        del placement
+        gc.collect()
         manifest = manifest_from_dir(tmp, key, manifest_inputs(inputs))
         (tmp / "artifacts.json").write_text(
             json.dumps(manifest.to_json(), indent=2, ensure_ascii=False))
@@ -1113,11 +1117,14 @@ def _real_compile(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
         # closed batch：算子按相位逐档出 M=B 的真实产物，禁止线性外推。
         batch_sizes=((cfg.model.batch_size or 1),),
     )
-    # 编译产物只是磁盘路径，此后仿真不再需要 7B 权重；进程内常驻
-    # ~14GB/条会把 22 条并行泳道钉在 ~350GB（两次发射期整机崩溃的
-    # 根因），多候选搜索重编译时按需重载。
+    # 编译产物只是磁盘路径，此后仿真不再需要模型权重；torch.export 经
+    # dynamo 追踪的图还会在 dynamo 缓存里保留权重引用，必须一并清掉，
+    # 否则 Qwen3 的 60GB 级权重会在整个仿真期间钉在进程里。
+    import torch
+
     _MODEL_CACHE.clear()
     del model
+    torch._dynamo.reset()
     gc.collect()
     return result
 
@@ -1173,11 +1180,10 @@ def _load_model(model_dir: Path):
     if key in _MODEL_CACHE:
         return _MODEL_CACHE[key]
     import torch
-    from transformers import LlamaForCausalLM
+    from runtime.compile import load_causal_lm
 
     torch.set_grad_enabled(False)
-    model = LlamaForCausalLM.from_pretrained(
-        model_dir, dtype=torch.float16).eval()
+    model = load_causal_lm(model_dir)
     _MODEL_CACHE[key] = model
     return model
 

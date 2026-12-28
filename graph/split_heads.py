@@ -161,35 +161,48 @@ def _expand_one(
     def head_slice(sample, index: int):
         return sample[:, index:index + 1] if sample is not None else None
 
+    repeat = (key.args[1]
+              if key.target is torch.ops.aten.repeat_interleave.self_int
+              and value.target is torch.ops.aten.repeat_interleave.self_int
+              and isinstance(key.args[1], int) else None)
+    key_source = key.args[0] if repeat is not None else key
+    value_source = value.args[0] if repeat is not None else value
+    k_val = key_source.meta.get("val")
+    v_val = value_source.meta.get("val")
+    shared_kv: dict[int, tuple[Node, Node, Node]] = {}
+
     with graph.inserting_before(sdpa):
         for head in range(heads):
-            def slice_head(source: Node, name: str) -> Node:
-                """取第 `head` 个头：`source[:, head:head+1]`。
+            def slice_head(source: Node, name: str, index: int) -> Node:
+                """取第 `index` 个头：`source[:, index:index+1]`。
 
                 用 slice 而不是 select，保留 4 维形状 —— GML 的边形状是
                 `1x1x seq x head_dim`，少一维会让 dims 对不上。
                 """
                 node = graph.call_function(
                     torch.ops.aten.slice.Tensor,
-                    (source, 1, head, head + 1),
+                    (source, 1, index, index + 1),
                 )
-                _set_shape(node, head_slice(source.meta.get("val"), head))
-                _rename(graph, node, f"{name}_head{head}")
-                node.meta[HEAD_INDEX_META_KEY] = head
+                _set_shape(node, head_slice(source.meta.get("val"), index))
+                _rename(graph, node, f"{name}_head{index}")
+                node.meta[HEAD_INDEX_META_KEY] = index
                 node.meta[HEAD_ROLE_META_KEY] = ROLE_SPLIT
                 return node
 
-            q_head = slice_head(query, "split_q")
-            k_head = slice_head(key, "split_k")
-            v_head = slice_head(value, "split_v")
-
-            # matmul1：QKᵀ。转置 K 的最后两维。
-            k_t = graph.call_function(
-                torch.ops.aten.transpose.int, (k_head, -2, -1))
-            k_head_val = head_slice(k_val, head)
-            _set_shape(
-                k_t, k_head_val.transpose(-2, -1) if k_head_val is not None else None)
-            k_t.meta[ABSORBED_META_KEY] = True
+            q_head = slice_head(query, "split_q", head)
+            kv_index = head // repeat if repeat is not None else head
+            if kv_index not in shared_kv:
+                k_head = slice_head(key_source, "split_k", kv_index)
+                v_head = slice_head(value_source, "split_v", kv_index)
+                # matmul1：QKᵀ。转置 K 的最后两维。
+                k_t = graph.call_function(
+                    torch.ops.aten.transpose.int, (k_head, -2, -1))
+                k_head_val = head_slice(k_val, kv_index)
+                _set_shape(
+                    k_t, k_head_val.transpose(-2, -1) if k_head_val is not None else None)
+                k_t.meta[ABSORBED_META_KEY] = True
+                shared_kv[kv_index] = (k_head, k_t, v_head)
+            k_head, k_t, v_head = shared_kv[kv_index]
 
             scores = graph.call_function(
                 torch.ops.aten.matmul.default, (q_head, k_t))
@@ -236,7 +249,7 @@ def _expand_one(
             context = graph.call_function(
                 torch.ops.aten.matmul.default, (probs, v_head))
             probs_val = probs.meta.get("val")
-            v_head_val = head_slice(v_val, head)
+            v_head_val = head_slice(v_val, kv_index)
             _set_shape(
                 context,
                 probs_val @ v_head_val

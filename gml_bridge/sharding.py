@@ -84,6 +84,7 @@ def local_shapes(
     num_kv_heads: int,
     intermediate_size: int,
     dpu_id: int = 0,
+    head_dim: int | None = None,
 ) -> LocalShapes:
     """按策略算出一个 DPU 上的本地权重宽度。
 
@@ -94,11 +95,13 @@ def local_shapes(
     直接用 hidden_size 会把 k/v 切错。
     """
     tp_width = strategy.tp_width
-    head_dim = hidden_size // num_heads
+    head_dim = head_dim or hidden_size // num_heads
+    query_width = num_heads * head_dim
     kv_width = num_kv_heads * head_dim
 
     for label, length in (
         ("hidden_size", hidden_size),
+        ("query_width", query_width),
         ("kv_width", kv_width),
         ("intermediate_size", intermediate_size),
     ):
@@ -110,10 +113,10 @@ def local_shapes(
         dpu_id=dpu_id,
         tp_width=tp_width,
         hidden_size=hidden_size,
-        q_out=hidden_size // tp_width,
+        q_out=query_width // tp_width,
         k_out=kv_width // tp_width,
         v_out=kv_width // tp_width,
-        o_in=hidden_size // tp_width,
+        o_in=query_width // tp_width,
         gate_out=intermediate_size // tp_width,
         up_out=intermediate_size // tp_width,
         down_in=intermediate_size // tp_width,

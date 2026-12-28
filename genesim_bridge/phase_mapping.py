@@ -179,7 +179,7 @@ def _domains_compatible(ir_canon: Tuple[int, ...],
 
 def _dims_domain_ok(ir_dims: List[int], vendor_dims: List[int],
                     slice_ok: bool, num_heads: int = 1,
-                    *, frames_batch: int = 1) -> bool:
+                    *, frames_batch: int = 1, kv_heads: int = 1) -> bool:
     """IR 具体化形状与厂商层缓冲形状是否同域（round06 问题2）。
 
     非 head 家族要求规范维全等（体积与逐维都一致）；head/rope 家族允许
@@ -189,19 +189,33 @@ def _dims_domain_ok(ir_dims: List[int], vendor_dims: List[int],
     对应头的真实切片（round09 问题1：128 维改 64 维同被整除接受），
     合法域由 IR 声明的头数推导，不再用整除替代。合批解码的帧轴
     （frames_batch=G）允许厂商逐请求缓冲省略批次维，按去掉批次维比对。
+
+    GQA 的 K/V 缓冲还支持两种 kv 头切片：末维按 kv_heads 展开
+    （[Tq,KV] 对 [1,1,KV,kv_heads*head_dim]），或解码 KV 缓存把 kv 头
+    放在解码批次维之后的独立维（[KV,head_dim] 对 [1,kv_heads,KV,head_dim]）。
     """
+    def compatible(ir_canon, vendor_canon):
+        if _domains_compatible(ir_canon, vendor_canon, slice_ok, num_heads):
+            return True
+        if not slice_ok or kv_heads <= 1:
+            return False
+        if _domains_compatible(ir_canon, vendor_canon, True, kv_heads):
+            return True
+        return (len(vendor_canon) == len(ir_canon) + 1
+                and vendor_canon[0] == kv_heads
+                and vendor_canon[1:] == ir_canon)
+
     drop = frames_batch > 1
     ir_canon = _canonical_dims(ir_dims, drop_ones=drop)
     vendor_canon = _canonical_dims(vendor_dims, drop_ones=drop)
-    if _domains_compatible(ir_canon, vendor_canon, slice_ok, num_heads):
+    if compatible(ir_canon, vendor_canon):
         return True
     if frames_batch > 1 and slice_ok:
         if ir_canon and ir_canon[0] == frames_batch:
             ir_canon = ir_canon[1:]
         if vendor_canon and vendor_canon[0] == frames_batch:
             vendor_canon = vendor_canon[1:]
-        return _domains_compatible(ir_canon, vendor_canon, slice_ok,
-                                   num_heads)
+        return compatible(ir_canon, vendor_canon)
     return False
 
 
@@ -224,7 +238,8 @@ def _consumes_dq_slice(op: Dict[str, Any], dq_shape: Tuple[int, ...],
 
 def _bijective_match(ir_shapes: List[List[int]], buffers: List[List[int]],
                      slice_ok: bool, num_heads: int,
-                     *, frames_batch: int = 1) -> bool:
+                     *, frames_batch: int = 1,
+                     kv_heads: int = 1) -> bool:
     """IR 具体化形状与厂商主缓冲的角色明确一一匹配（round10 问题1）。
 
     每个 IR 形状必须认领一个不同的主缓冲、每个主缓冲必须被认领——
@@ -240,7 +255,7 @@ def _bijective_match(ir_shapes: List[List[int]], buffers: List[List[int]],
         for pos, dims in enumerate(remaining):
             rest = remaining[:pos] + remaining[pos + 1:]
             if _dims_domain_ok(ir_shapes[index], dims, slice_ok, num_heads,
-                               frames_batch=frames_batch) \
+                               frames_batch=frames_batch, kv_heads=kv_heads) \
                     and assign(index + 1, rest):
                 return True
         return False
@@ -254,14 +269,25 @@ def reduce_to_node(layer_name: str, labels: Dict[str, int]) -> Optional[int]:
 
     多相层的末相层号沿用原图 node_id、前相从 201 起发号。还原无命中返回 None。
     """
-    if layer_name in labels:
-        return labels[layer_name]
+    # qwen3 的 prefill profile 把掩码层记作 mha_mask_*，GML 节点名是
+    # mha_masking_*；按同一语义名前缀对齐。
+    aliases = [layer_name]
+    if layer_name.startswith("mha_mask_"):
+        aliases.append("mha_masking_" + layer_name[len("mha_mask_"):])
+    for alias in aliases:
+        if alias in labels:
+            return labels[alias]
     match = _PHASE_RE.match(layer_name)
     stem = match.group(1) if match else layer_name
+    stems = [stem]
+    if stem.startswith("mha_mask_"):
+        stems.append("mha_masking_" + stem[len("mha_mask_"):])
     best: Optional[str] = None
-    for label in labels:
-        if stem.startswith(label) and (best is None or len(label) > len(best)):
-            best = label
+    for candidate in stems:
+        for label in labels:
+            if candidate.startswith(label) and (
+                    best is None or len(label) > len(best)):
+                best = label
     return labels[best] if best is not None else None
 
 
@@ -386,6 +412,17 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
     # 逐头合法域由模型声明的头数推导（round09 问题1）：逐头切片必须是
     # 全张量末维的 num_heads 等分，任意体积整除不构成对应头的真实切片。
     num_heads = int(ir["num_heads"])
+    head_dim = ir.get("head_dim")
+    if not isinstance(head_dim, int):
+        head_dim = next((int(shape[-1])
+                         for op in ir["operators"]
+                         if op["op_type"] == "GEMV_SCORE"
+                         for shape in (op.get("input_shapes") or ())
+                         if shape and isinstance(shape[-1], int)), 0)
+    kv_ids = [int(op["kv_head_id"]) for op in ir["operators"]
+              if isinstance(op.get("kv_head_id"), int)
+              and op["kv_head_id"] >= 0]
+    num_kv_heads = max(kv_ids) + 1 if kv_ids else num_heads
     quants = sorted(op_id for op_id, op in ir_ops.items()
                     if op["op_type"] == "QUANT")
     if len(quants) < 2:
@@ -447,7 +484,8 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
                                 record.dims)
         return list(seen.values())
 
-    def _shape_failure(op_id: int, node_id: int) -> Optional[str]:
+    def _shape_failure(op_id: int, node_id: int,
+                       head_factor: Optional[int] = None) -> Optional[str]:
         # 统一形状身份验证器（round08 问题1、round10 问题1 双射化）：直接
         # join、RoPE 份额归属与跨块复制锚定共用同一套证据。完整核对输入
         # 数量与全部输入输出形状域——「遍历现有输入」不等于「输入完整」，
@@ -493,11 +531,14 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
         # head 与 rope 都是逐头切片算子（厂商层操作全张量），允许头切片
         # 关系（合法域由 num_heads 推导）；其余家族要求规范维全等。
         slice_ok = family in ("head", "rope")
+        factor = head_factor if head_factor is not None else num_heads
         for role, main_dims, shapes in (
                 ("输入", node_in, concretized["输入"]),
                 ("输出", node_out, concretized["输出"])):
-            if not _bijective_match(shapes, main_dims, slice_ok, num_heads,
-                                    frames_batch=frames_batch):
+            if not _bijective_match(
+                    shapes, main_dims, slice_ok, factor,
+                    frames_batch=frames_batch,
+                    kv_heads=num_kv_heads if slice_ok else 1):
                 return (f"算子{role}形状（窗口具体化后 {shapes}）与厂商节点 "
                         f"{node_label[node_id]} 的主{role}缓冲 {main_dims} 不在"
                         f"同一形状域或无法一一对应（每个 IR {role}须认领不同"
@@ -563,13 +604,71 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
             continue
         _emit(op_id, node_id, "name_id")
         pending.discard(op_id)
-    # 3c. RMSNORM 按 node_id/op_id 次序对位
+    # 3c. RMSNORM 按缓冲宽度对位；同宽的前后归一化用下游投影角色区分
+    def _gemm_roles_after(node_id: int) -> set:
+        roles: set = set()
+        stack = list(by_src.get(node_id, []))
+        seen: set = set()
+        while stack:
+            nxt = stack.pop()
+            if nxt in seen or nxt not in node_label:
+                continue
+            seen.add(nxt)
+            family, identity = _classify(node_label[nxt])
+            if family == "gemm":
+                roles.add(identity)
+            elif family == "dq":
+                stack.extend(by_src.get(nxt, []))
+        return roles
+
+    def _ir_user_roles(op_id: int) -> set:
+        roles: set = set()
+        for dep in ir.get("dependencies") or []:
+            if dep.get("src_op_id") != op_id:
+                continue
+            dst = ir_ops.get(dep.get("dst_op_id"))
+            if dst and dst["op_type"] == "GEMM" and dst.get("semantic_role"):
+                roles.add(dst["semantic_role"])
+        return roles
+
     rms_nodes = sorted(n for n in node_layers
                        if _classify(node_label[n])[0] == "rmsnorm")
     rms_ops = sorted(o for o in pending if ir_ops[o]["op_type"] == "RMSNORM")
-    for node_id, op_id in zip(rms_nodes, rms_ops):
+    rms_by_width: Dict[int, List[int]] = defaultdict(list)
+    for node_id in rms_nodes:
+        widths = {dims[-1] for dims in
+                  (_main_buffers(node_id, layer_input_dims) or ()) if dims}
+        if len(widths) == 1:
+            rms_by_width[next(iter(widths))].append(node_id)
+    assigned_rms: set = set()
+    for op_id in rms_ops:
+        shapes = ir_ops[op_id].get("input_shapes") or []
+        width = shapes[0][-1] if shapes and isinstance(shapes[0][-1], int) else None
+        candidates = [n for n in rms_by_width.get(width, [])
+                      if n not in assigned_rms]
+        if len(candidates) > 1:
+            roles = _ir_user_roles(op_id)
+            if roles:
+                matched = [n for n in candidates
+                           if _gemm_roles_after(n) & roles]
+                if len(matched) == 1:
+                    candidates = matched
+        if not candidates:
+            # 证据缺失时仍把算子送到统一形状验证器，报出缺证据原因。
+            remaining = [n for n in rms_nodes if n not in assigned_rms]
+            unknown = [n for n in remaining
+                       if all(n not in nodes
+                              for nodes in rms_by_width.values())]
+            if len(unknown) == 1:
+                candidates = unknown
+            elif remaining:
+                candidates = [remaining[0]]
+        if len(candidates) != 1:
+            continue
+        node_id = candidates[0]
         _emit(op_id, node_id, "name_id")
         pending.discard(op_id)
+        assigned_rms.add(node_id)
     # 3d. VECTOR_MUL 单对位；VECTOR_ADD 按边数据流对位（上游含 o_proj 优先）
     mul_nodes = sorted(n for n in node_layers
                        if _classify(node_label[n])[0] == "vector_mul")
@@ -596,24 +695,60 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
     rope_nodes = sorted(n for n in node_layers
                         if _classify(node_label[n])[0] == "rope")
     rope_ops = sorted(o for o in pending if ir_ops[o]["op_type"] == "ROPE")
-    valid_rope_ops: List[int] = []
-    for op_id in rope_ops:
-        failure = next((reason for reason in
-                        (_shape_failure(op_id, node_id)
-                         for node_id in rope_nodes) if reason), None)
-        if failure is not None:
-            _gap(op_id, ir_ops[op_id]["op_type"], failure)
-        else:
-            valid_rope_ops.append(op_id)
-    if rope_nodes and valid_rope_ops:
+    ir_inputs: Dict[int, List[str]] = defaultdict(list)
+    for dep in ir.get("dependencies") or []:
+        tid = str(dep.get("tensor_id") or "")
+        if tid and isinstance(dep.get("dst_op_id"), int):
+            ir_inputs[dep["dst_op_id"]].append(tid)
+
+    def _rope_op_role(op_id: int) -> Optional[str]:
+        tids = ir_inputs.get(op_id, [])
+        if any(".q." in tid for tid in tids):
+            return "q"
+        if any(".k_current" in tid or ".k." in tid for tid in tids):
+            return "k"
+        return None
+
+    def _rope_node_role(node_id: int) -> Optional[str]:
+        widths = {dims[-1] for dims in
+                  (_main_buffers(node_id, layer_input_dims) or ()) if dims}
+        q_width, kv_width = num_heads * head_dim, num_kv_heads * head_dim
+        if q_width == kv_width:
+            return None
+        if q_width in widths and kv_width not in widths:
+            return "q"
+        if kv_width in widths and q_width not in widths:
+            return "k"
+        return None
+
+    rope_roles = {node_id: _rope_node_role(node_id) for node_id in rope_nodes}
+    op_roles = {op_id: _rope_op_role(op_id) for op_id in rope_ops}
+    role_split = (rope_nodes and all(rope_roles.values())
+                  and len(set(rope_roles.values())) == len(rope_nodes)
+                  and all(op_roles.values()))
+    if role_split:
         for node_id in rope_nodes:
+            role = rope_roles[node_id]
+            factor = num_heads if role == "q" else num_kv_heads
+            ops_of_role = [op_id for op_id in rope_ops
+                           if op_roles[op_id] == role]
+            valid: List[int] = []
+            for op_id in ops_of_role:
+                failure = next((reason for reason in
+                                (_shape_failure(op_id, other, head_factor=factor)
+                                 for other in rope_nodes
+                                 if rope_roles[other] == role) if reason), None)
+                if failure is not None:
+                    _gap(op_id, ir_ops[op_id]["op_type"], failure)
+                else:
+                    valid.append(op_id)
+            if not valid:
+                continue
             for name in node_layers[node_id]:
                 layer = vendor_phases[name]
                 total = int(layer["memory_bytes"])
-                for op_id, memory in zip(valid_rope_ops,
-                                         _split_int(total,
-                                                    len(valid_rope_ops))):
-                    share = memory / total if total else 1.0 / len(valid_rope_ops)
+                for op_id, memory in zip(valid, _split_int(total, len(valid))):
+                    share = memory / total if total else 1.0 / len(valid)
                     op_layers[op_id].append(
                         (_share_entry(layer, share, memory), share))
                     op_node[op_id] = node_id
@@ -621,8 +756,36 @@ def map_operators(vendor_phases: Dict[str, Dict[str, Any]],
                     op_label[op_id] = node_label[node_id]
                     op_join[op_id] = "signature"
                 claimed_nodes.add(node_id)
-        for op_id in valid_rope_ops:
-            pending.discard(op_id)
+            for op_id in valid:
+                pending.discard(op_id)
+    else:
+        valid_rope_ops: List[int] = []
+        for op_id in rope_ops:
+            failure = next((reason for reason in
+                            (_shape_failure(op_id, node_id)
+                             for node_id in rope_nodes) if reason), None)
+            if failure is not None:
+                _gap(op_id, ir_ops[op_id]["op_type"], failure)
+            else:
+                valid_rope_ops.append(op_id)
+        if rope_nodes and valid_rope_ops:
+            for node_id in rope_nodes:
+                for name in node_layers[node_id]:
+                    layer = vendor_phases[name]
+                    total = int(layer["memory_bytes"])
+                    for op_id, memory in zip(valid_rope_ops,
+                                             _split_int(total,
+                                                        len(valid_rope_ops))):
+                        share = memory / total if total else 1.0 / len(valid_rope_ops)
+                        op_layers[op_id].append(
+                            (_share_entry(layer, share, memory), share))
+                        op_node[op_id] = node_id
+                        node_op_map[node_id] = op_id
+                        op_label[op_id] = node_label[node_id]
+                        op_join[op_id] = "signature"
+                    claimed_nodes.add(node_id)
+            for op_id in valid_rope_ops:
+                pending.discard(op_id)
     # 3f. DQ 组：块首量化整份归 QUANT；其余按 gml 边归属到消费算子，
     # 多消费者按消费层直接周期比例拆分
     node_op = node_op_map

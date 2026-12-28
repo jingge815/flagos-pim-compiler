@@ -332,7 +332,8 @@ def write_zero_point(files: WrittenFiles, name: str) -> None:
 
 def write_dq_phases(
     files: WrittenFiles, node_id: int, phases: DynamicScalingPhases,
-    *, per_group_fpsu: bool = False, fpsu_groups: int | None = None
+    *, per_group_fpsu: bool = False, fpsu_groups: int | None = None,
+    phase0_bias_groups: int | None = None,
 ) -> None:
     """写一个 DynamicScaling 节点的四相：缓冲、定标、LUT、Kantor 系数。
 
@@ -348,6 +349,7 @@ def write_dq_phases(
     groups = phases.phase1.size
     # 逐组 FPSU 按一行（一个 token）的组数发：prefill 多行时厂商仍只发一行那么宽。
     fpsu_width = (fpsu_groups or groups) if per_group_fpsu else 1
+    phase0_bias_width = phase0_bias_groups or fpsu_width
 
     # 各相的输入缓冲。**四相各有一个**，尺寸各不相同 —— 每一相的输入就是
     # 上一相的输出，只有 p0 与 p3 吃完整张量。实测节点 12（4096 元素 / 32 组）：
@@ -378,7 +380,8 @@ def write_dq_phases(
         bias = DQ_PHASE0_BIAS if phase == 0 else 0.0
         files._write(
             names.phase_fpsu_bias(node_id, phase),
-            np.full(fpsu_width, bias, dtype=np.float32))
+            np.full(phase0_bias_width if phase == 0 else fpsu_width,
+                    bias, dtype=np.float32))
         files._write(
             names.phase_fpsu_post_shift(node_id, phase),
             np.zeros(fpsu_width, dtype=np.uint8))

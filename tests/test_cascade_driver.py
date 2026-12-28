@@ -478,3 +478,61 @@ def test_segment_diagnostics_tp2(tmp_path) -> None:
     rows = [json.loads(l) for l in
             (tmp_path / "diagnostics.jsonl").read_text().splitlines()]
     assert rows[-1]["top5"][0][0] == 13
+
+
+def test_record_step_runner_writes_path_and_digest(tmp_path) -> None:
+    """加载记录写下段式 runner 的路径与内容摘要，落在运行目录的 results 下。"""
+    import hashlib
+
+    from cascade.driver import record_step_runner
+
+    elf = tmp_path / "build" / "StepRunner.elf"
+    elf.parent.mkdir()
+    elf.write_bytes(b"step runner")
+
+    record = record_step_runner(tmp_path, elf)
+
+    assert record == {"path": str(elf),
+                      "sha256": hashlib.sha256(b"step runner").hexdigest()}
+    assert json.loads((tmp_path / "results" / "step_runner.json").read_text()) == record
+
+
+def test_driver_main_records_the_step_runner_it_loads(tmp_path, monkeypatch) -> None:
+    """级联入口在加载段式 runner 之前留下它的记录，交给各段进程的就是记录的那一份。"""
+    import hashlib
+    import struct
+    import sys
+    from types import SimpleNamespace
+
+    from cascade import driver, plan
+
+    elf = tmp_path / "build" / "StepRunner.elf"
+    elf.parent.mkdir()
+    elf.write_bytes(b"step runner")
+    run_dir = tmp_path / "run"
+    index = run_dir / "inputs" / "outputs" / "index.bin"
+    index.parent.mkdir(parents=True)
+    index.write_bytes(struct.pack("<h", 7))
+    loaded = []
+
+    class FakeRunner:
+        def __init__(self, workspace, run_dir, elf, **kwargs):
+            loaded.append(Path(elf))
+
+        def core_io(self, core):
+            return {"inputs": {"index_file": str(index)}}
+
+    monkeypatch.setattr(plan, "from_bundle", lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setattr(driver, "SegmentProcessRunner", FakeRunner)
+    monkeypatch.setattr(driver, "run_pp2_processes",
+                        lambda plan, runner, steps, **kwargs: [13, 29902])
+    monkeypatch.setenv("STEP_ELF", str(elf))
+    monkeypatch.setattr(sys, "argv", [
+        "driver", "--run-dir", str(run_dir), "--bundle", str(tmp_path / "bundle.json"),
+        "--strategy", "pp2", "--steps", "1", "--workspace", str(tmp_path)])
+
+    assert driver.main() == 0
+
+    assert loaded == [elf]
+    assert json.loads((run_dir / "results" / "step_runner.json").read_text()) == {
+        "path": str(elf), "sha256": hashlib.sha256(b"step runner").hexdigest()}

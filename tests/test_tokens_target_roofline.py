@@ -60,6 +60,62 @@ def test_roofline_minimum_bandwidth_matches_hand_computation():
     assert result["per_core_tops_int8"] == pytest.approx(49.152)
 
 
+# 站点上 Qwen3-32B 的 config.json 形状：head_dim 写在配置里（不是 hidden 除以查询头数），
+# 8 个 KV 头服务 64 个查询头，词嵌入与输出头不共享。
+_QWEN3_32B_CONFIG = {
+    "hidden_size": 5120, "intermediate_size": 25600, "num_hidden_layers": 64,
+    "vocab_size": 151936, "num_attention_heads": 64, "num_key_value_heads": 8,
+    "head_dim": 128, "tie_word_embeddings": False,
+}
+# Qwen3-32B 每层的线性参数：Q、O 宽 8192（64 个查询头 × 128），K、V 宽 1024（8 个 KV 头 × 128）。
+_QWEN3_LAYER_LINEAR = 2 * 5120 * 8192 + 2 * 5120 * 1024 + 3 * 5120 * 25600
+_QWEN3_PARAMS = 64 * _QWEN3_LAYER_LINEAR + 2 * 5120 + 2 * 151936 * 5120
+
+
+def test_qwen3_param_count_reads_head_dim_query_and_kv_heads():
+    """Qwen3-32B 手推：投影宽度按查询头、KV 头与配置里的 head_dim 算。"""
+    assert model_param_count(_QWEN3_32B_CONFIG) == _QWEN3_PARAMS == 32_761_456_640
+    # 盘上权重数 32,762,123,264 比它多出的正好是归一化小项（每层两个归一化、
+    # 逐头归一化各两个、末层一个）：本函数按既有口径只计两处 hidden。
+    norms_on_disk = 64 * (2 * 5120 + 2 * 128) + 5120
+    assert 32_762_123_264 - _QWEN3_PARAMS == norms_on_disk - 2 * 5120 == 666_624
+
+
+def test_qwen3_roofline_kv_and_bandwidth_match_hand_computation():
+    """Qwen3-32B 手推：每 token 的 KV 按 8 个 KV 头 × head_dim 128 算，FP16 是 262,144 字节。"""
+    result = roofline_analysis(
+        config=_QWEN3_32B_CONFIG, target_tokens_per_s=100.0, concurrency=1,
+        seq_len=1, bytes_per_element=2,
+        per_core_bandwidth_gbs=202.5, per_core_spec_cap_gbs=384.0,
+        intra_core_bandwidth_gbs=800.0, num_cores=64)
+    kv_per_token = 2 * 8 * 128 * 2 * 64
+    assert kv_per_token == 262_144
+    assert result["kv_bytes_per_step"] == kv_per_token
+    weights = 2 * _QWEN3_PARAMS
+    assert result["weights_bytes"] == weights
+    required = (weights + kv_per_token) / (1 / 100.0) / 1e9
+    assert result["required_aggregate_bandwidth_gbs"] == pytest.approx(
+        required, rel=1e-9)
+    assert result["min_cores_effective"] == math.ceil(required / 202.5) == 33
+    assert result["min_cores_spec_cap"] == math.ceil(required / 384.0) == 18
+
+
+def test_head_dim_without_config_key_falls_back_to_hidden_over_heads():
+    """配置没写 head_dim 时才用 hidden 除以查询头数，KV 头没写时等于查询头数。"""
+    from scripts.tokens_target_roofline import model_geometry
+
+    assert model_geometry(_MODEL_CONFIG).head_dim == 128
+    assert model_geometry(_QWEN3_32B_CONFIG).head_dim == 128
+    explicit = dict(_QWEN3_32B_CONFIG, head_dim=256)
+    assert model_geometry(explicit).head_dim == 256
+    untied_heads = dict(_MODEL_CONFIG, num_key_value_heads=8)
+    geometry = model_geometry(untied_heads)
+    assert (geometry.heads, geometry.kv_heads) == (32, 8)
+    without_kv_heads = {k: v for k, v in _MODEL_CONFIG.items()
+                        if k != "num_key_value_heads"}
+    assert model_geometry(without_kv_heads).kv_heads == 32
+
+
 def test_roofline_marks_spec_cap_violation():
     """每核需求超过 512 BPC 上限时必须显式标记（单核不可达）。"""
     result = roofline_analysis(

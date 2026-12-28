@@ -128,3 +128,15 @@ def test_gml_has_no_placement_fields() -> None:
     hits = [name for name in emitted
             if any(word in name for word in forbidden)]
     assert hits == [], f"GML 不该产出放置类字段: {hits}"
+
+
+def test_explicit_head_dim_drives_qkv_width() -> None:
+    strategy = llama_strategy(
+        num_dpus=2, num_stages=1, num_heads=64, num_kv_heads=8,
+        intermediate_size=25600, vocab_size=151936, num_layers=64)
+    shapes = local_shapes(
+        strategy, hidden_size=5120, num_heads=64, num_kv_heads=8,
+        intermediate_size=25600, head_dim=128)
+    assert shapes.q_out == 4096
+    assert shapes.k_out == shapes.v_out == 512
+    assert shapes.o_in == 4096

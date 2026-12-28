@@ -382,6 +382,39 @@ def test_head_dim_of_reads_config(small_model, monkeypatch) -> None:
         assert CompileSlots.from_config(fallback).head_dim == 24
 
 
+def test_compile_slots_separates_query_and_kv_heads(small_model) -> None:
+    from contracts.compile_slots import CompileSlots, DEFAULT_SLOTS
+    from gml_bridge.ceva import shard_ceva_spec
+    from gml_bridge.from_fx import _slot_dims
+
+    config = copy.copy(small_model.config)
+    config.num_attention_heads = 64
+    config.num_key_value_heads = 8
+    config.head_dim = 128
+    slots = CompileSlots.from_config(config, max_seq=1024)
+    assert slots.heads == 64
+    assert slots.kv_heads == 8
+    assert slots.kv_cache_elems == 1_048_576
+    assert slots.kv_index_elems == 24
+    assert slots.kv_new_elems == 1_024
+    assert _slot_dims("KV_Cache_DMA", None, slots, None, rewrite=True) == \
+        "1x8x1024x128"
+
+    spec = shard_ceva_spec(
+        "decode", 0, "attn", core_id=0, slots=slots)
+    bindings = {binding.name: binding for binding in spec.io}
+    assert bindings["nprm_0_i1"].shape == (1, 8, 1024, 128)
+    assert bindings["nprm_0_i4"].shape == (3, 1, 8, 1)
+    outputs = {binding.label: binding for binding in spec.io}
+    assert outputs["key_cache_out"].shape == (1, 8, 1024, 128)
+    assert outputs["value_cache_out"].shape == (1, 8, 1024, 128)
+
+    assert DEFAULT_SLOTS.kv_heads == DEFAULT_SLOTS.heads
+    no_kv_field = copy.copy(config)
+    del no_kv_field.num_key_value_heads
+    assert CompileSlots.from_config(no_kv_field).kv_heads == 64
+
+
 @_group("tp4_pp1")
 def test_compile_reports_config_widths(small_model, run_cache) -> None:
     """tp4_pp1 编译：宽度取自 config，每个张量节点有规格，每台 DPU 的三区无重叠。"""

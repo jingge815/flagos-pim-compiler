@@ -496,10 +496,9 @@ def check_dequantization_recovers_weights(
     若达到 100% 量级，说明比对的根本不是同一个张量。
     """
     import torch
-    from transformers import LlamaForCausalLM
+    from runtime.compile import load_causal_lm
 
-    model = LlamaForCausalLM.from_pretrained(
-        model_dir, torch_dtype=torch.float32, low_cpu_mem_usage=True).eval()
+    model = load_causal_lm(model_dir, dtype=torch.float32)
     if layers is not None:
         model.model.layers = model.model.layers[:layers]
 
@@ -1100,7 +1099,7 @@ def main() -> int:
     parser.add_argument("--ceva-manifest", type=Path, default=None,
                         help="CEVA 包的 bundle.json：核对全部文件由我方生成、尺寸与摘要一致")
     parser.add_argument("--model", type=Path, default=None,
-                        help="7B 模型目录，给了就做反量化比对")
+                        help="模型目录，给了就做反量化比对；按 config.json 的 architectures 选模型类")
     parser.add_argument("--layers", type=int, default=None,
                         help="模型只取前 N 层，要与导出时一致")
     args = parser.parse_args()

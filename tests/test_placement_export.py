@@ -2327,6 +2327,74 @@ def test_ceva_dpu_to_cluster_follows_the_genesim_one_to_one_plan() -> None:
         ceva_dpu_to_cluster(ceva, partial)
 
 
+def test_global_shape_export_is_a_tp1_single_instance(tmp_path) -> None:
+    """A/B 对照的全局形状侧：tp=1 单实例放置，算子按模型级全局形状编译，核映射取自方案。
+
+    GeneSim 的正式运行只接受“执行形状等于编译器产物的本地分片”，全局形状要有自己的
+    编译产物。默认口径下同样的调用仍被“用满全部核”拒绝，只有显式声明全局形状口径
+    才放行，并且只接受带核映射的 tp=1 单实例放置。
+    """
+    from contracts.hardware_profile import load_profile
+    from contracts.partition_plan import PartitionPlan
+    from genesim_bridge.placement_export import export_placement_for_strategy
+
+    ceva = load_profile(REPO_ROOT / "contracts" / "profiles" / "ceva_64core_4e.json")
+    single = llama_strategy(
+        1, num_stages=1, num_heads=NUM_HEADS, num_kv_heads=NUM_HEADS,
+        intermediate_size=INTERMEDIATE_SIZE, vocab_size=32000, num_layers=1)
+    ir_path = tmp_path / "base.ir"
+    _write_fixture_ir(ir_path)
+    common = dict(hw=ceva.to_hw_budget(), hardware=ceva.to_pim_hardware_config(1, 4),
+                  prefill_seq_len=16, max_seq=32, profile=ceva,
+                  measure_kernel_tiles=False)
+    plan = PartitionPlan(num_dpus=1, num_stages=1, dpu_to_cluster=((2, 3),),
+                         source="ab_global_shapes")
+    no_mapping = PartitionPlan(num_dpus=1, num_stages=1,
+                               source="ab_global_shapes")
+    with pytest.raises(ValueError, match="用满全部核"):
+        export_placement_for_strategy(
+            _tiny_llama_model(), ir_path, tmp_path / "default",
+            strategy=single, plan=no_mapping, **common)
+
+    result = export_placement_for_strategy(
+        _tiny_llama_model(), ir_path, tmp_path / "global",
+        strategy=single, plan=plan, shape_caliber="global", **common)
+
+    sidecar = json.loads(result.sidecar.read_text())
+    operators = {op["op_id"]: op for op in json.loads(ir_path.read_text())["operators"]}
+    assert sidecar["dpu_to_cluster"] == [[2, 3]]
+    assert sidecar["compiler"]["shape_caliber"] == "global"
+    assert sidecar["compiler"]["strategy"]["name"] == "tp1_pp1"
+    # 没有段内的跨 DPU 通信：剩下的集合通信边都只落在同一台 DPU 上。
+    assert all(len(item["dpu_ids"]) == 1 for item in sidecar["collectives"])
+    gemms = [entry for entry in sidecar["operators"].values() if entry["shards"]]
+    assert gemms
+    for entry in gemms:
+        (shard,) = entry["shards"]
+        assert "shard_axis" not in entry
+        # 每个投影只有 1 个分片，宽度就是 IR 里的模型级全局形状。
+        op = operators[int(next(key for key, value in sidecar["operators"].items()
+                                if value is entry))]
+        assert shard["local_in_features"] == op["input_shapes"][0][-1]
+        assert shard["local_out_features"] == op["output_shapes"][0][-1]
+
+    # 口径的守门条件：段内切分的策略、没带核映射的方案都不能冒充全局形状侧。
+    split = llama_strategy(
+        2, num_stages=1, num_heads=NUM_HEADS, num_kv_heads=NUM_HEADS,
+        intermediate_size=INTERMEDIATE_SIZE, vocab_size=32000, num_layers=1)
+    with pytest.raises(ValueError, match="tp=1 单实例"):
+        export_placement_for_strategy(
+            _tiny_llama_model(), ir_path, tmp_path / "split",
+            strategy=split, plan=PartitionPlan(
+                num_dpus=2, num_stages=1, dpu_to_cluster=((0, 0), (0, 1))),
+            shape_caliber="global", **common)
+    with pytest.raises(ValueError, match="tp=1 单实例"):
+        export_placement_for_strategy(
+            _tiny_llama_model(), ir_path, tmp_path / "no-mapping",
+            strategy=single, plan=PartitionPlan(num_dpus=1, num_stages=1),
+            shape_caliber="global", **common)
+
+
 @pytest.mark.xdist_group("placement-export-cross-repo")
 def test_standalone_export_under_ceva_carries_a_consumable_mapping(tmp_path) -> None:
     """CEVA 画像下不带方案的导出：产物带一对一核映射，精化与严格运行清单的校验都能通过。

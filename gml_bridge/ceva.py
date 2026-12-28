@@ -295,31 +295,49 @@ def generated_io(io, nodes, scales) -> list[CevaIoBinding]:
 
 
 def load_ceva_spec(reference_root: Path, stage: str, layer_id: int | None,
-                   slots: CompileSlots) -> CevaGraphSpec:
+                   slots: CompileSlots, *, model_type: str = "llama") -> CevaGraphSpec:
     """读厂商同名子图，生成 I/O 契约与静态文件绑定。"""
     if stage not in ("prefill", "decode", "lm_head"):
         raise ValueError(f"未知阶段 {stage!r}")
-    runtime_dir = graph_dir(reference_root, stage, layer_id) / RUNTIME_DIR
+    contract_layer = 0 if model_type == "qwen3" and stage != "lm_head" else layer_id
+    runtime_dir = graph_dir(reference_root, stage, contract_layer) / RUNTIME_DIR
     if not (runtime_dir / GML_NAME).is_file():
         raise FileNotFoundError(f"厂商子图不存在：{runtime_dir / GML_NAME}")
     graph = parse_vendor_graph(runtime_dir)
 
     io_info = _parse_io_info((runtime_dir / "IO_info.txt").read_text())
+    query_tokens = 1 if stage != "prefill" else slots.seq
     io: list[CevaIoBinding] = []
     for direction, table in (("input", io_info["inputs"]),
                              ("output", io_info["outputs"])):
         for entry in table.values():
+            name = str(entry["node_name"])
+            label = entry.get("previous_name")
+            shape = tuple(int(x) for x in entry["shape"])
+            if model_type == "qwen3":
+                if name == "nprm_0_i0" or label == "output":
+                    shape = (1, query_tokens, slots.hidden)
+                elif name in ("nprm_0_i1", "nprm_0_i3"):
+                    shape = (1, slots.kv_heads, slots.seq, slots.head_dim)
+                elif name == "nprm_0_i4":
+                    shape = (3, 1, slots.kv_heads, 1)
+                elif name == "nprm_0_i15":
+                    shape = (1, 1, 1, slots.seq)
+                elif name == "nprm_0_i164":
+                    shape = (1, 1, query_tokens, query_tokens)
+                elif label in ("key_cache_out", "value_cache_out"):
+                    cache_tokens = query_tokens if stage == "prefill" else slots.seq
+                    shape = (1, slots.kv_heads, cache_tokens, slots.head_dim)
             io.append(CevaIoBinding(
                 direction=direction,
                 index=int(entry["input_idx" if direction == "input" else "output_idx"]),
-                name=str(entry["node_name"]),
-                label=entry.get("previous_name"),
-                shape=tuple(int(x) for x in entry["shape"]),
+                name=name,
+                label=label,
+                shape=shape,
                 dtype=str(entry["dtype"]),
                 sf=float(entry["sf"])))
     io.sort(key=lambda b: (b.direction != "input", b.index))
 
-    query_tokens = 1 if stage != "prefill" else slots.seq
     slots = dataclasses.replace(slots, tokens=query_tokens)
     return CevaGraphSpec(stage=stage, layer_id=layer_id, query_tokens=query_tokens,
                          slots=slots, version=graph.version, io=tuple(io),
@@ -331,7 +349,7 @@ def shard_ceva_spec(stage: str, layer_id: int | None, shard_kind: str, *,
                     local_vocab: int | None = None) -> CevaGraphSpec:
     """构造 TP 分片图的契约（设计 4.5）：attn 沿用厂商 decode 的 I/O 名，KV 槽是本地头数。
 
-    `slots.heads` 必须已是本地头数（`heads // tp_width`）。分片图没有厂商同名
+    `slots.heads` 与 `slots.kv_heads` 必须已是本地头数。分片图没有厂商同名
     子图，`runtime_dir` 指向包内自身目录、vendor 对齐链路整体跳过。
     """
     if stage not in ("prefill", "decode", "lm_head"):
@@ -351,11 +369,11 @@ def shard_ceva_spec(stage: str, layer_id: int | None, shard_kind: str, *,
 
     io = []
     if shard_kind == "attn":
-        kv = (1, slots.heads, S, hd)
+        kv = (1, slots.kv_heads, S, hd)
         if stage == "decode":
             io = [bind("input", 0, "nprm_0_i0", (1, 1, slots.hidden)),
                   bind("input", 1, "nprm_0_i1", kv), bind("input", 3, "nprm_0_i3", kv),
-                  bind("input", 4, "nprm_0_i4", (3, 1, slots.heads, 1), "int16"),
+                  bind("input", 4, "nprm_0_i4", (3, 1, slots.kv_heads, 1), "int16"),
                   bind("input", 9, "nprm_0_i9", (1, 1, 1, hd)),
                   bind("input", 10, "nprm_0_i10", (1, 1, 1, hd)),
                   bind("input", 15, "nprm_0_i15", (1, 1, 1, S)),
@@ -366,8 +384,8 @@ def shard_ceva_spec(stage: str, layer_id: int | None, shard_kind: str, *,
             io = [bind("input", 0, "nprm_0_i0", (1, T, slots.hidden)),
                   bind("input", 164, "nprm_0_i164", (1, 1, T, T)),
                   out(0, "output", (1, T, slots.hidden)),
-                  out(1, "key_cache_out", (1, slots.heads, T, hd)),
-                  out(2, "value_cache_out", (1, slots.heads, T, hd))]
+                  out(1, "key_cache_out", (1, slots.kv_heads, T, hd)),
+                  out(2, "value_cache_out", (1, slots.kv_heads, T, hd))]
     elif shard_kind == "mlp":
         io = [bind("input", 0, "nprm_0_i0", (1, T, slots.hidden)),
               out(0, "output", (1, T, slots.hidden))]
@@ -408,13 +426,13 @@ def batched_decode_spec(stage: str, layer_id: int | None, *, rows: int,
         return bind("output", index, f"tvmgen_default_nprm_main_0_output_{index}",
                     shape, dtype=dtype, label=label)
 
-    kv = (rows, slots.heads, S, hd)
+    kv = (rows, slots.kv_heads, S, hd)
     io = [
         bind("input", 0, "nprm_0_i0", (rows, 1, slots.hidden)),
         bind("input", 1, "nprm_0_i9", (rows, 1, 1, hd)),
         bind("input", 2, "nprm_0_i10", (rows, 1, 1, hd)),
         bind("input", 3, "nprm_0_i3", kv, "int8"),
-        bind("input", 4, "nprm_0_i4", (3, 1, slots.heads, 1), "int16"),
+        bind("input", 4, "nprm_0_i4", (3, 1, slots.kv_heads, 1), "int16"),
         bind("input", 5, "nprm_0_i15", (rows, 1, 1, S)),
         bind("input", 6, "nprm_0_i1", kv, "int8"),
         out(0, "output", (rows, 1, slots.hidden)),
@@ -454,6 +472,15 @@ def _rope(x: torch.Tensor, cos: torch.Tensor, sin_hf: torch.Tensor) -> torch.Ten
     return x * cos + rotated * sin_hf
 
 
+def _gqa_inputs(q, key, value):
+    """把 KV 头按分组倍数展开到查询头，缓存本身仍保留 KV 头。"""
+    if q.shape[1] != key.shape[1]:
+        groups = q.shape[1] // key.shape[1]
+        key = key.repeat_interleave(groups, dim=1)
+        value = value.repeat_interleave(groups, dim=1)
+    return q, key, value
+
+
 class _LayerBody(torch.nn.Module):
     """解码层的公共部分：注意力之外的 norm、投影、残差与 MLP。"""
 
@@ -467,21 +494,27 @@ class _LayerBody(torch.nn.Module):
     def project(self, hidden, cos, sin):
         """返回 RoPE 后的 Q/K（[B,T,nh,hd]）与 V（换轴为 [B,nh,T,hd]）。"""
         attn = self.layer.self_attn
-        B, T, H = hidden.shape
-        nh = H // self.head_dim
+        B, T, _ = hidden.shape
         x = self.layer.input_layernorm(hidden)
         sin_hf = sin * self.sign_half
-        q = _rope(attn.q_proj(x).view(B, T, nh, self.head_dim), cos, sin_hf)
-        k = _rope(attn.k_proj(x).view(B, T, nh, self.head_dim), cos, sin_hf)
-        v = attn.v_proj(x).view(B, T, nh, self.head_dim).transpose(1, 2)
+        q = attn.q_proj(x).view(B, T, -1, self.head_dim)
+        k = attn.k_proj(x).view(B, T, -1, self.head_dim)
+        if hasattr(attn, "q_norm"):
+            q = attn.q_norm(q)
+            k = attn.k_norm(k)
+        q = _rope(q, cos, sin_hf)
+        k = _rope(k, cos, sin_hf)
+        v = attn.v_proj(x).view(B, T, k.shape[2], self.head_dim).transpose(1, 2)
         return q, k, v
 
     def finish(self, hidden, q, key, value, mask):
         attn = self.layer.self_attn
-        B, T, H = hidden.shape
+        B, T, _ = hidden.shape
+        q, key, value = _gqa_inputs(q, key, value)
         out = torch.nn.functional.scaled_dot_product_attention(
             q, key, value, attn_mask=mask, scale=self.head_dim ** -0.5)
-        out = attn.o_proj(out.transpose(1, 2).reshape(B, T, H))
+        out_width = attn.o_proj.weight.shape[1]
+        out = attn.o_proj(out.transpose(1, 2).reshape(B, T, out_width))
         h = hidden + out
         return h + self.layer.mlp(self.layer.post_attention_layernorm(h))
 
@@ -549,10 +582,13 @@ class _AttnShardBody(torch.nn.Module):
         T = hidden.shape[1]
         x = self.layer.input_layernorm(hidden)
         sin_hf = sin * self.sign_half
-        q = _rope(attn.q_proj(x).view(1, T, self.local_heads, self.head_dim),
-                  cos, sin_hf)
-        k = _rope(attn.k_proj(x).view(1, T, self.local_kv, self.head_dim),
-                  cos, sin_hf)
+        q = attn.q_proj(x).view(1, T, self.local_heads, self.head_dim)
+        k = attn.k_proj(x).view(1, T, self.local_kv, self.head_dim)
+        if hasattr(attn, "q_norm"):
+            q = attn.q_norm(q)
+            k = attn.k_norm(k)
+        q = _rope(q, cos, sin_hf)
+        k = _rope(k, cos, sin_hf)
         v = attn.v_proj(x).view(1, T, self.local_kv, self.head_dim).transpose(1, 2)
         return q, k.transpose(1, 2), v
 
@@ -573,8 +609,9 @@ class AttnShardPrefill(_AttnShardBody):
 
     def forward(self, hidden, mask):
         q, key, value = self.qkv(hidden, self.cos, self.sin)
+        query, key_attn, value_attn = _gqa_inputs(q.transpose(1, 2), key, value)
         out = torch.nn.functional.scaled_dot_product_attention(
-            q.transpose(1, 2), key, value, attn_mask=mask,
+            query, key_attn, value_attn, attn_mask=mask,
             scale=self.head_dim ** -0.5)
         return self.o_partial(out), key, value
 
@@ -591,8 +628,9 @@ class AttnShardDecode(_AttnShardBody):
         pos = position[2, 0, 0, 0].to(torch.long).reshape(1)
         key_out = torch.index_copy(key, 2, pos, k_new)
         value_out = torch.index_copy(value, 2, pos, v_new)
+        q, key_attn, value_attn = _gqa_inputs(q.transpose(1, 2), key_out, value_out)
         out = torch.nn.functional.scaled_dot_product_attention(
-            q.transpose(1, 2), key_out, value_out, attn_mask=mask,
+            q, key_attn, value_attn, attn_mask=mask,
             scale=self.head_dim ** -0.5)
         return self.o_partial(out), key_out, value_out
 
@@ -632,7 +670,9 @@ def shard_model(model, *, tp_width: int, core_id: int) -> None:
     shapes = local_shapes(
         strategy, hidden_size=cfg.hidden_size, num_heads=cfg.num_attention_heads,
         num_kv_heads=cfg.num_key_value_heads,
-        intermediate_size=cfg.intermediate_size, dpu_id=core_id)
+        intermediate_size=cfg.intermediate_size, dpu_id=core_id,
+        head_dim=int(getattr(cfg, "head_dim", 0) or
+                     cfg.hidden_size // cfg.num_attention_heads))
 
     def col(tensor, local_out):
         tensor.data = tensor.data[core_id * local_out:(core_id + 1) * local_out, :]
@@ -1024,16 +1064,16 @@ def write_ceva_io_info(nodes, spec: CevaGraphSpec, out_dir: Path) -> Path:
 def _stage_module(model, spec: CevaGraphSpec):
     """按阶段包好模型并给出导出用的样例输入（形状取自契约）。"""
     slots = spec.slots
-    nh, hd, S = slots.heads, slots.head_dim, slots.seq
+    kv, hd, S = slots.kv_heads, slots.head_dim, slots.seq
     kind = getattr(spec, "shard_kind", None)
     if kind:
         layer = model.model.layers[spec.layer_id] if spec.layer_id is not None else None
         if kind == "attn":
             if spec.stage == "decode":
                 args = (torch.zeros(1, 1, slots.hidden), torch.zeros(1, 1, 1, hd),
-                        torch.zeros(1, 1, 1, hd), torch.zeros(1, nh, S, hd),
-                        torch.zeros(3, 1, nh, 1, dtype=torch.int16),
-                        torch.zeros(1, 1, 1, S), torch.zeros(1, nh, S, hd))
+                        torch.zeros(1, 1, 1, hd), torch.zeros(1, kv, S, hd),
+                        torch.zeros(3, 1, kv, 1, dtype=torch.int16),
+                        torch.zeros(1, 1, 1, S), torch.zeros(1, kv, S, hd))
                 return AttnShardDecode(layer), args
             T = spec.query_tokens
             cos, sin = _prefill_rope(model, T)
@@ -1053,9 +1093,9 @@ def _stage_module(model, spec: CevaGraphSpec):
         rows = spec.query_tokens
         rope = (rows, 1, 1, hd)
         args = (torch.zeros(rows, 1, slots.hidden), torch.zeros(*rope),
-                torch.zeros(*rope), torch.zeros(rows, nh, S, hd),
-                torch.zeros(3, 1, nh, 1, dtype=torch.int16),
-                torch.zeros(rows, 1, 1, S), torch.zeros(rows, nh, S, hd))
+                torch.zeros(*rope), torch.zeros(rows, kv, S, hd),
+                torch.zeros(3, 1, kv, 1, dtype=torch.int16),
+                torch.zeros(rows, 1, 1, S), torch.zeros(rows, kv, S, hd))
         return DecodeLayer(layer), args
     T = spec.query_tokens
     cos, sin = _prefill_rope(model, T)
@@ -1135,7 +1175,8 @@ def export_ceva_graph(model, spec: CevaGraphSpec, out_dir: Path, *,
         weight_params=artifact.weight_params, dq_specs=artifact.dq_specs)
     # 要在重编号之后：入口的「第一个读者」按厂商编号定。
     apply_vendor_conventions(nodes, edges, stage=spec.stage,
-                             heads=spec.slots.heads)
+                             heads=spec.slots.heads,
+                             kv_heads=spec.slots.kv_heads)
     if vendor_align:
         # 非参考窗口的档位（如补编 prefill=128）：形状按位允许序列维差异。
         seq_pair = (spec.slots.seq, 1024) if spec.slots.seq != 1024 else None
@@ -1180,7 +1221,8 @@ def export_ceva_graph(model, spec: CevaGraphSpec, out_dir: Path, *,
 
 
 def apply_vendor_conventions(nodes, edges, *, stage: str = "decode",
-                             heads: int | None = None) -> None:
+                             heads: int | None = None,
+                             kv_heads: int | None = None) -> None:
     """补齐厂商子图的几处边界口径（逐图实测：decode/prompt/head 一致）。
 
     - 入口缓冲带 `original_name`；喂残差的入口带旁路槽的定标文件名。
@@ -1233,7 +1275,8 @@ def apply_vendor_conventions(nodes, edges, *, stage: str = "decode",
             # KV 维度对不上，GC 的 test_app 直接失败（实测）。
             count = heads if heads is not None else fields.get("group_attention_data_num")
             fields["group_attention_data_num"] = str(count)
-            fields["group_attention_weight_num"] = str(count)
+            fields["group_attention_weight_num"] = str(
+                kv_heads if kv_heads is not None else count)
         if stage == "prefill":
             # 厂商 prefill：Q 拆头的 Split 把 RoPE-DQ 输出按 fp16 记、不带
             # input_sf；EltwiseMul 不带 transpose（与 decode 不同，逐层实测）。
@@ -1324,14 +1367,19 @@ def _calibration_tokenizer():
 def calibrate_model(model):
     """用固定标定语料跑整模型。
 
-    输入走 runner 同源的已旋转 embedding：权重是旋转后的，用 HF 原始 embedding 跑出的
-    激活不在同一个坐标系里，KV scale 会偏几倍。
+    Llama 输入走 runner 同源的已旋转 embedding，Qwen 使用自己的 tokenizer 与 embedding，
+    避免跨模型的坐标系和词表。
     """
     from quant import calibration
 
-    table = torch.load(ceva_embedding(), map_location="cpu")["weight"]
-    model.model.embed_tokens.weight.data = table.to(model.model.embed_tokens.weight.dtype)
-    tokenizer = _calibration_tokenizer()
+    if model.config.model_type == "qwen3":
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(model.config._name_or_path)
+    else:
+        table = torch.load(ceva_embedding(), map_location="cpu")["weight"]
+        model.model.embed_tokens.weight.data = table.to(model.model.embed_tokens.weight.dtype)
+        tokenizer = _calibration_tokenizer()
     samples = [tokenizer(text, return_tensors="pt").input_ids
                for text in calibration.CALIBRATION_PROMPTS]
     return calibration.calibrate_llama(model, samples)
@@ -1486,14 +1534,22 @@ def export_ceva_bundle(model, reference_root: Path, out_dir: Path,
         if batched:
             spec = batched_decode_spec(
                 stage, layer_id, rows=decode_rows, slots=slots)
+            export_kwargs = {"vendor_align": False}
+        elif model.config.model_type == "qwen3":
+            # Qwen 没有厂商同名子图：I/O 契约借用 Llama 第 0 层的、形状按模型配置改写，
+            # 不做逐节点对齐。
+            spec = load_ceva_spec(reference_root, stage, layer_id, slots,
+                                  model_type="qwen3")
+            export_kwargs = {"vendor_align": False}
         else:
             spec = load_ceva_spec(reference_root, stage, layer_id, slots)
+            export_kwargs = {}
         directory = bundle_subdir(stage, layer_id)
         entry = export_ceva_graph(
             model, spec, out_dir / directory, use_opcompiler=use_opcompiler,
             scales=calibration.scales_for(layer_id),
             calibration_inputs=calibration.head_inputs if stage == "lm_head" else None,
-            **({"vendor_align": False} if batched else {}))
+            **export_kwargs)
         entry["directory"] = str(directory)
         entry["generation_digest"] = digest
         entry["decode_rows"] = decode_rows
@@ -1527,7 +1583,8 @@ def _export_tp2_bundle(model, out_dir: Path, targets, *, use_opcompiler: bool,
         shard_model(sharded, tp_width=2, core_id=core)
         slots = dataclasses.replace(
             CompileSlots.from_config(cfg, max_seq=1024),
-            heads=cfg.num_attention_heads // 2)
+            heads=cfg.num_attention_heads // 2,
+            kv_heads=cfg.num_key_value_heads // 2)
         core_dir = out_dir / f"core{core}"
         core_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = core_dir / "bundle.json"

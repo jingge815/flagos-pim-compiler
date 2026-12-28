@@ -26,6 +26,10 @@ class HwBudget:
     sys_reserve_bytes: int    # 系统预留：kernel 二进制 + runtime 栈 + workspace 等非三区占用
 
 
+class DpuMemoryOverflow(ValueError):
+    """单台 DPU 的峰值占用超过可用预算。主流程在导出子进程的回溯里靠类名认出它。"""
+
+
 @dataclass
 class DPUPlan:
     """保存单台 DPU 的静态内存偏移和读者依赖。"""
@@ -406,7 +410,7 @@ def plan_dpu(
         culprits = [name for name, size in region_bytes.items() if size > budget]
         stuck = "/".join(culprits) if culprits else "合计"
         breakdown = " + ".join(f"{name} {size}" for name, size in region_bytes.items())
-        raise ValueError(
+        raise DpuMemoryOverflow(
             f"dpu{dpu_id} 内存超限: peak={peak}（{breakdown}）> 可用预算={budget}，"
             f"卡在: {stuck}")
 

@@ -390,3 +390,68 @@ def test_audit_output_matches_module_and_implementation_docs():
     assert "79 条" in comm_doc and "75 条成功" in comm_doc
     assert "3 条为容量拒绝" in comm_doc and "8 台设备" in comm_doc
     assert "14.6822963" in comm_doc
+
+
+def _harvest_lane(root: Path, name: str, total: float) -> None:
+    lane = root / name
+    results = lane / "sim" / f"key-{name}" / "attempt-a1" / "results"
+    results.mkdir(parents=True)
+    results.joinpath("summary.json").write_text(json.dumps({
+        "total_time_s": total, "throughput_tokens_per_s": 10.0,
+        "average_mean_tpot_s": 0.5, "average_ttft_s": 0.1,
+        "pipeline_utilization": 0.5, "throughput_output_tokens_per_s": 5.0,
+        "communication_time_s": 1.0, "memory_service_time_s": 1.0,
+        "pim_capacity_max_resident_bytes": 1_000_000_000}))
+    results.joinpath("batch_metrics.json").write_text(json.dumps({
+        "group_size": 1, "group_count": 1, "groups": [{"decode_tokens": 9}]}))
+    lane.joinpath("best.json").write_text(json.dumps({
+        "status": "success", "score": total, "candidate_id": "c1",
+        "sim_key": f"key-{name}", "paths": {"sim_dir": f"key-{name}/attempt-a1"},
+        "metrics": {"total_time_s": total}}))
+
+
+def _strategy_rows(text: str) -> list[str]:
+    """策略维度表的行首列（去掉表头）。"""
+    table = text.split("## 策略维度")[1].split("## 批量维度")[0]
+    return [line.split("|")[1].strip() for line in table.splitlines()
+            if line.startswith("| ")][1:]
+
+
+def test_harvest_discovers_strategy_lanes_from_root_content(tmp_path, capsys):
+    """收割按根目录里实际有的泳道出表：Qwen3 的 pp64 进表，Llama2 才有的泳道不报缺。"""
+    from scripts import harvest_phase_results
+
+    root = tmp_path / "ceva-phase-bench-qwen3-32b"
+    for name, total in (("baseline", 100.0), ("single", 90.0),
+                        ("strategy-pp64", 80.0), ("strategy-pp16", 70.0)):
+        _harvest_lane(root, name, total)
+    # 目录在、结果还没出来的泳道仍然记进缺产物清单。
+    (root / "strategy-pp32").mkdir()
+
+    assert harvest_phase_results.main(["--root", str(root)]) == 0
+
+    text = capsys.readouterr().out
+    strategy = text.split("## 策略维度")[1].split("## 批量维度")[0]
+    assert _strategy_rows(text) == ["single（单请求）", "pp64", "pp16"]
+    assert "**缺产物策略泳道**: strategy-pp32" in strategy
+    assert "pp8" not in strategy and "tp2c" not in strategy
+
+
+def test_harvest_keeps_default_root_and_llama_lane_order(tmp_path, monkeypatch, capsys):
+    """反向对照：不带参数时仍读缺省根目录，Llama2 各泳道的展示名与行序不变。"""
+    from scripts import harvest_phase_results
+
+    root = tmp_path / "test-results" / "ceva-phase-bench"
+    lanes = (("single", "single（单请求）"), ("strategy-pp16", "pp16"),
+             ("strategy-pp8", "pp8"), ("strategy-pp4", "pp4"), ("strategy-pp2", "pp2"),
+             ("strategy-pp1-b16", "pp1（B=16）"), ("strategy-pp1-b32", "pp1（B=32）"),
+             ("strategy-pp1-b1", "pp1（B=1）"), ("single-smpu-out128", "pp1（B=1，O=128）"),
+             ("strategy-tp2-contrast", "tp2c（对照）"))
+    for index, (name, _) in enumerate(lanes):
+        _harvest_lane(root, name, float(index + 1))
+    monkeypatch.chdir(tmp_path)
+
+    assert harvest_phase_results.main([]) == 0
+
+    assert _strategy_rows(capsys.readouterr().out) == [label for _, label in lanes]
+

@@ -190,6 +190,28 @@ def _small_llama():
         max_position_embeddings=64)).eval()
 
 
+def _small_qwen():
+    import torch
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    torch.manual_seed(0)
+    return Qwen3ForCausalLM(Qwen3Config(
+        vocab_size=128, hidden_size=64, intermediate_size=176,
+        num_hidden_layers=1, num_attention_heads=8, num_key_value_heads=2,
+        head_dim=16, max_position_embeddings=64)).eval()
+
+
+def _gml_qwen():
+    import torch
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    torch.manual_seed(0)
+    return Qwen3ForCausalLM(Qwen3Config(
+        vocab_size=128, hidden_size=128, intermediate_size=256,
+        num_hidden_layers=1, num_attention_heads=8, num_key_value_heads=2,
+        head_dim=16, max_position_embeddings=64)).eval()
+
+
 def _vendor_rope(model, positions):
     """HF cos/sin 换成厂商编码：sin 后半维取反，形状 [1,T,1,hd]。"""
     import torch
@@ -241,6 +263,300 @@ def test_prefill_and_decode_match_hf_layer() -> None:
         key_cache, position, mask, value_cache)
     torch.testing.assert_close(h_dec, ref[:, T - 1:], rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(key_out[:, :, :T], key, rtol=1e-5, atol=1e-6)
+
+
+def test_qwen_prefill_and_decode_match_hf_layer() -> None:
+    """Qwen 的 GQA 与逐头归一化在 CEVA 包装层和导出图中都保持数值语义。"""
+    import torch
+
+    from gml_bridge.ceva import DecodeLayer, PrefillLayer, causal_mask
+
+    model = _small_qwen()
+    layer = model.model.layers[0]
+    S, T, kv_heads, hd = 16, 6, 2, 16
+    torch.manual_seed(1)
+    hidden = torch.randn(1, T, 64)
+    cos_all, sin_all = _vendor_rope(model, list(range(S)))
+    pos_ids = torch.arange(T).unsqueeze(0)
+    emb = model.model.rotary_emb(hidden, pos_ids)
+    ref = layer(hidden, attention_mask=causal_mask(T, T)[:, :, :T, :T],
+                position_ids=pos_ids, position_embeddings=emb)
+    ref = ref[0] if isinstance(ref, tuple) else ref
+
+    prefill = PrefillLayer(layer, cos_all[:, :T], sin_all[:, :T])
+    h, key, value = prefill(hidden, causal_mask(T, T))
+    torch.testing.assert_close(h, ref, rtol=1e-4, atol=1e-5)
+    gm, _ = _fused(prefill, (hidden, causal_mask(T, T)))
+    torch.testing.assert_close(gm(hidden, causal_mask(T, T))[0], ref,
+                               rtol=1e-4, atol=1e-5)
+    k_splits = [node for node in gm.graph.nodes if node.name.startswith("split_k")]
+    v_splits = [node for node in gm.graph.nodes if node.name.startswith("split_v")]
+    assert len(k_splits) == 2
+    assert len(v_splits) == 2
+
+    _, k_prev, v_prev = PrefillLayer(layer, cos_all[:, :T - 1], sin_all[:, :T - 1])(
+        hidden[:, :T - 1], causal_mask(T - 1, T - 1))
+    key_cache = torch.zeros(1, kv_heads, S, hd)
+    value_cache = torch.zeros(1, kv_heads, S, hd)
+    key_cache[:, :, :T - 1] = k_prev
+    value_cache[:, :, :T - 1] = v_prev
+    position = torch.full((3, 1, kv_heads, 1), T - 1, dtype=torch.int16)
+    mask = torch.full((1, 1, 1, S), torch.finfo(torch.float32).min)
+    mask[..., :T] = 0
+    h_dec, key_out, value_out = DecodeLayer(layer)(
+        hidden[:, T - 1:], cos_all[:, T - 1:T], sin_all[:, T - 1:T],
+        key_cache, position, mask, value_cache)
+    torch.testing.assert_close(h_dec, ref[:, T - 1:], rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(key_out[:, :, :T], key, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(value_out[:, :, :T], value, rtol=1e-5, atol=1e-6)
+
+
+def test_qwen_ceva_spec_uses_model_geometry(tmp_path) -> None:
+    from contracts.compile_slots import CompileSlots
+    from gml_bridge.ceva import load_ceva_spec
+
+    _write_vendor_graph(tmp_path / "decode" / "model_layers_0_decode_v2")
+    spec = load_ceva_spec(
+        tmp_path, "decode", 0,
+        CompileSlots.from_config(_small_qwen().config, max_seq=16),
+        model_type="qwen3")
+    assert spec.io_for("nprm_0_i0").shape == (1, 1, 64)
+    assert spec.io_for("tvmgen_default_nprm_main_0_output_0").shape == (1, 1, 64)
+
+
+def test_qwen_gml_bundle_shapes_and_files(tmp_path) -> None:
+    from contracts.compile_slots import CompileSlots
+    from genesim_bridge.paths import ceva_reference_dir
+    from gml_bridge.ceva import (
+        _parse_io_info, export_ceva_graph, load_ceva_spec,
+    )
+    from quant.calibration import ActivationScales
+
+    model = _gml_qwen()
+    spec = load_ceva_spec(
+        ceva_reference_dir(), "decode", 0,
+        CompileSlots.from_config(model.config, max_seq=16), model_type="qwen3")
+    out = tmp_path / "decode"
+    entry = export_ceva_graph(
+        model, spec, out, use_opcompiler=True, vendor_align=False,
+        scales=ActivationScales(key=0.01, value=0.01))
+
+    assert (out / "relay2gml_graph.gml").is_file()
+    io = _parse_io_info((out / "IO_info.txt").read_text())
+    caches = [value for value in io["inputs"].values()
+              if value["node_name"] in ("nprm_0_i1", "nprm_0_i3")]
+    assert len(caches) == 2
+    assert all(value["shape"] == [1, 2, 16, 16] for value in caches)
+    assert entry["files"]
+    assert all((out / item["path"]).is_file() for item in entry["files"])
+
+
+def test_qwen_prefill_gml_has_key_and_value_outputs(tmp_path) -> None:
+    from contracts.compile_slots import CompileSlots
+    from genesim_bridge.paths import ceva_reference_dir
+    from gml_bridge.ceva import (
+        _parse_io_info, export_ceva_graph, load_ceva_spec,
+    )
+    from quant.calibration import ActivationScales
+
+    model = _gml_qwen()
+    spec = load_ceva_spec(
+        ceva_reference_dir(), "prefill", 0,
+        CompileSlots.from_config(model.config, max_seq=16), model_type="qwen3")
+    out = tmp_path / "prefill"
+    entry = export_ceva_graph(
+        model, spec, out, use_opcompiler=True, vendor_align=False,
+        scales=ActivationScales(key=0.01, value=0.01))
+
+    io = _parse_io_info((out / "IO_info.txt").read_text())
+    caches = [value for value in io["outputs"].values()
+              if value["previous_name"] in ("key_cache_out", "value_cache_out")]
+    assert len(caches) == 2
+    assert all(value["shape"] == [1, 2, 16, 16] for value in caches)
+    assert all((out / item["path"]).is_file() for item in entry["files"])
+    text = (out / "relay2gml_graph.gml").read_text()
+    from scripts.gml_structure_check import field, parse_blocks
+    norm_weights = sorted((out / field(node, "weight_buffer")).stat().st_size
+                          for node in parse_blocks(text, "node")
+                          if field(node, "op_type") == "RMSNorm_vpu")
+    assert norm_weights == [32, 128, 128, 128]
+    nodes = {int(field(node, "node_id")): node
+             for node in parse_blocks(text, "node")}
+    rope_ids = {node_id for node_id, node in nodes.items()
+                if field(node, "op_type") in ("Llama2Activation", "Llama2ActivationDQ")}
+    edges = list(parse_blocks(text, "edge"))
+    head_norms = [node for node in nodes.values()
+                  if field(node, "op_type") == "RMSNorm_vpu"
+                  and any(int(field(edge, "source")) == int(field(node, "node_id"))
+                          and int(field(edge, "target")) in rope_ids for edge in edges)]
+    assert len(head_norms) == 2
+    head_norm_dims = set()
+    for node in head_norms:
+        outgoing = [edge for edge in edges
+                    if int(field(edge, "source")) == int(field(node, "node_id"))]
+        assert len(outgoing) == 1
+        head_norm_dims.add(field(outgoing[0], "dims"))
+    assert head_norm_dims == {"1x16x128", "1x16x32"}
+
+
+def test_qwen_hidden_width_triggers_compile_slot_rewrite() -> None:
+    import torch
+    from gml_bridge.export import _looks_like_llama7b
+
+    graph = torch.fx.Graph()
+    node = graph.placeholder("hidden")
+    node.meta["val"] = torch.zeros(1, 1, 5120)
+    graph.output(node)
+    gm = torch.fx.GraphModule({}, graph)
+    assert _looks_like_llama7b(gm)
+
+
+def test_qwen_dynamic_quantization_edges_have_four_dimensions(tmp_path) -> None:
+    import torch
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from contracts.compile_slots import CompileSlots
+    from genesim_bridge.paths import ceva_reference_dir
+    from gml_bridge.ceva import export_ceva_graph, load_ceva_spec
+    from quant.calibration import ActivationScales
+    from scripts.gml_structure_check import field, parse_blocks
+
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(Qwen3Config(
+        vocab_size=128, hidden_size=5120, intermediate_size=256,
+        num_hidden_layers=1, num_attention_heads=64, num_key_value_heads=8,
+        head_dim=128, max_position_embeddings=64)).eval()
+    spec = load_ceva_spec(
+        ceva_reference_dir(), "decode", 0,
+        CompileSlots.from_config(model.config, max_seq=256), model_type="qwen3")
+    out = tmp_path / "decode"
+    export_ceva_graph(
+        model, spec, out, use_opcompiler=False, vendor_align=False,
+        scales=ActivationScales(key=0.01, value=0.01))
+
+    text = (out / "relay2gml_graph.gml").read_text()
+    nodes = {int(field(node, "node_id")): node
+             for node in parse_blocks(text, "node")}
+    dq_dims = [field(edge, "dims") for edge in parse_blocks(text, "edge")
+               if field(nodes[int(field(edge, "source"))], "op_type") ==
+               "DynamicScaling"]
+    assert dq_dims
+    assert all(len(dims.split("x")) == 4 for dims in dq_dims)
+    for node in nodes.values():
+        if field(node, "op_type") == "MatMul":
+            assert field(node, "group_attention_data_num") == "64"
+            assert field(node, "group_attention_weight_num") == "8"
+
+    edges = list(parse_blocks(text, "edge"))
+    rope_ids = {int(field(node, "node_id")) for node in nodes.values()
+                if field(node, "op_type") in ("Llama2Activation", "Llama2ActivationDQ")}
+    head_norms = [node for node in nodes.values()
+                  if field(node, "op_type") == "RMSNorm_vpu"
+                  and any(int(field(edge, "source")) == int(field(node, "node_id"))
+                          and int(field(edge, "target")) in rope_ids for edge in edges)]
+    assert len(head_norms) == 2
+    for norm in head_norms:
+        incoming = next(edge for edge in edges
+                        if int(field(edge, "target")) == int(field(norm, "node_id")))
+        outgoing = next(edge for edge in edges
+                        if int(field(edge, "source")) == int(field(norm, "node_id")))
+        reshape = nodes[int(field(incoming, "source"))]
+        rope = nodes[int(field(outgoing, "target"))]
+        heads = 64 if (out / field(norm, "weight_buffer")).stat().st_size == 8192 else 8
+        assert field(reshape, "op_type") == "Reshape"
+        assert field(incoming, "dims") == f"1x1x{heads}x128"
+        assert field(outgoing, "dims") == f"1x1x1x{heads * 128}"
+
+    q_rope = next(node for node in nodes.values()
+                  if field(node, "op_type") == "Llama2ActivationDQ")
+    assert (out / field(q_rope, "Bias_buffer_phase_0")).stat().st_size == 4
+    assert (out / field(q_rope, "kantor_A_bias_buffer_file_phase_3")).stat().st_size == 256
+    assert (out / field(q_rope, "kantor_A_scale_buffer_file_phase_3")).stat().st_size == 128
+    assert (out / field(q_rope, "kantor_A_Shift_buffer_file_phase_3")).stat().st_size == 64
+
+    k_rope = next(node for node in nodes.values()
+                  if field(node, "op_type") == "Llama2Activation")
+    k_rope_out = next(edge for edge in edges
+                      if int(field(edge, "source")) == int(field(k_rope, "node_id")))
+    assert field(k_rope, "num_heads") == "8"
+    assert field(k_rope_out, "dims") == "1x1x1x1024"
+
+
+def test_qwen_ceva_spec_reuses_layer_zero_contract_above_reference_depth(tmp_path) -> None:
+    from contracts.compile_slots import CompileSlots
+    from gml_bridge.ceva import RUNTIME_DIR, graph_dir, load_ceva_spec
+
+    _write_vendor_graph(tmp_path / "decode" / "model_layers_0_decode_v2")
+    spec = load_ceva_spec(
+        tmp_path, "decode", 32,
+        CompileSlots.from_config(_small_qwen().config, max_seq=16),
+        model_type="qwen3")
+    assert spec.layer_id == 32
+    assert spec.runtime_dir == graph_dir(tmp_path, "decode", 0) / RUNTIME_DIR
+    assert spec.io_for("nprm_0_i0").shape == (1, 1, 64)
+
+
+def test_qwen_calibration_uses_own_tokenizer_and_embedding(monkeypatch) -> None:
+    import torch
+    from types import SimpleNamespace
+
+    import quant.calibration as calibration
+    from gml_bridge.ceva import calibrate_model
+
+    model = _small_qwen()
+    model.config._name_or_path = "qwen-model-dir"
+    embedding = model.model.embed_tokens.weight.detach().clone()
+    seen = {}
+    monkeypatch.setattr(
+        torch, "load", lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Qwen 不应加载 Llama 旋转嵌入")))
+
+    class Tokenizer:
+        def __call__(self, text, return_tensors):
+            return SimpleNamespace(input_ids=text)
+
+    def tokenizer_factory(path):
+        seen["tokenizer_path"] = path
+        return Tokenizer()
+
+    def fake_calibrate(loaded, samples):
+        seen["samples"] = samples
+        return "calibrated"
+
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", tokenizer_factory)
+    monkeypatch.setattr(calibration, "calibrate_llama", fake_calibrate)
+
+    assert calibrate_model(model) == "calibrated"
+    assert seen["tokenizer_path"] == "qwen-model-dir"
+    assert seen["samples"] == list(calibration.CALIBRATION_PROMPTS)
+    torch.testing.assert_close(model.model.embed_tokens.weight, embedding)
+
+
+def test_cli_ceva_qwen_does_not_load_llama_checkpoint(monkeypatch, tmp_path) -> None:
+    from scripts import export_gml
+
+    model = _small_qwen()
+    monkeypatch.setattr(
+        export_gml, "_load_model", lambda layers=None, model_name=None: model)
+    monkeypatch.setattr(
+        "gml_bridge.ceva.load_vendor_checkpoint",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Qwen 不应加载 Llama 检查点")))
+    seen = {}
+
+    def fake_bundle(loaded, *args, **kwargs):
+        seen["model"] = loaded
+        return tmp_path / "bundle.json"
+
+    monkeypatch.setattr("gml_bridge.ceva.export_ceva_bundle", fake_bundle)
+    args = export_gml.build_parser().parse_args([
+        "--model", "qwen3-32b", "--ceva-reference", "/r",
+        "--use-opcompiler", "--stage", "decode", "--layer-index", "0",
+        "--out-dir", str(tmp_path / "bundle"),
+    ])
+
+    assert export_gml._main_ceva(args) == 0
+    assert seen["model"] is model
 
 
 def test_cache_update() -> None:
@@ -1433,13 +1749,44 @@ def test_calibrate_model_uses_runner_embedding(monkeypatch, tmp_path) -> None:
     assert torch.equal(seen["w"], table)
 
 
+def _llama_run_assets(monkeypatch, workspace: Path) -> Path:
+    """给厂商工作区替身放上 Llama2 登记的运行资产，并登记它们的内容摘要。
+
+    直接 CEVA 在导出之前核对运行资产非空、内容摘要与本仓登记的一致，替身工作区
+    不带它们就到不了导出。登记基线运行的 inputs 下还要放着基线用的输入文件，运行清单
+    要登记它们的摘要。
+    """
+    import dataclasses
+    import hashlib
+
+    from scripts import run_full_pipeline
+
+    digests = {}
+    for field in dataclasses.fields(run_full_pipeline.CEVA_RUN_ASSETS["llama2-7b"]):
+        if field.name == "require_token_match":
+            continue
+        path = workspace / getattr(run_full_pipeline.CEVA_RUN_ASSETS["llama2-7b"], field.name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"asset of llama2-7b: {field.name}\n")
+        digests[field.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    baseline_inputs = workspace / "baseline" / "inputs"
+    baseline_inputs.mkdir(parents=True, exist_ok=True)
+    (baseline_inputs / "hidden_states.bin").write_bytes(b"input tokens of the baseline")
+    monkeypatch.setattr(run_full_pipeline, "CEVA_ASSET_SHA256", {
+        **run_full_pipeline.CEVA_ASSET_SHA256, "llama2-7b": digests})
+    return workspace
+
+
 def test_full_pipeline_ceva_passes_token_check(monkeypatch, tmp_path) -> None:
     """全流程强制走 FlagTree，透传对拍档位；我方 bin 默认 warn。"""
     from scripts import run_full_pipeline
 
     calls = []
     monkeypatch.setattr(run_full_pipeline, "_run", lambda cmd, **k: calls.append(cmd))
-    monkeypatch.setattr(run_full_pipeline, "ceva_workspace", lambda: tmp_path)
+    monkeypatch.setattr(run_full_pipeline, "ceva_workspace",
+                        lambda: _llama_run_assets(monkeypatch, tmp_path))
+    # 这里只核对命令路由；运行之后的运行清单核对另有专门用例。
+    monkeypatch.setattr(run_full_pipeline, "verify_ceva_run", lambda *args: None)
     monkeypatch.setattr(run_full_pipeline, "ceva_verdict", lambda p: [])
     monkeypatch.setattr(sys, "argv", ["run_full_pipeline.py", "--backend", "ceva",
                                       "--run-name", "x", "--token-check", "strict"])
@@ -2040,6 +2387,52 @@ def test_cli_ceva_strategy_must_match_cores(monkeypatch, capsys) -> None:
         assert exc.value.code == 2
 
 
+@pytest.mark.parametrize("argv, problem", [
+    (["--num-ceva", "0"], "正整数"),
+    (["--num-ceva", "-2"], "正整数"),
+    (["--num-ceva", "3", "--strategy", "pp2"], "只支持"),
+    (["--num-ceva", "4", "--strategy", "tp2"], "只支持"),
+    (["--strategy", "pp2"], "只支持策略"),
+    (["--num-ceva", "2"], "只支持策略")])
+def test_cli_ceva_rejects_illegal_core_counts_before_export(monkeypatch, capsys, argv, problem) -> None:
+    """直接导出入口与主流程用同一份核数契约：0、负数、超过 2 核、核数与策略矛盾都在导出之前报参数错误。
+
+    以前 3 核配 pp2 能一路进入导出函数。
+    """
+    import sys
+
+    import pytest
+
+    from scripts import export_gml
+
+    monkeypatch.setattr(export_gml, "_main_ceva",
+                        lambda args: pytest.fail("参数不合法时不应导出"))
+    monkeypatch.setattr(sys, "argv", ["export_gml.py", "--ceva-reference", "/r",
+                                      "--use-opcompiler", *argv])
+    with pytest.raises(SystemExit) as exc:
+        export_gml.main()
+    assert exc.value.code == 2
+    assert problem in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("num_ceva, strategy", [
+    (3, "pp2"), (0, "single"), (-2, "single"), (1, "pp2"), (2, "single"), (2, "tensor")])
+def test_main_ceva_rejects_illegal_core_count_before_loading(monkeypatch, tmp_path, num_ceva, strategy) -> None:
+    """导出入口的内部函数 _main_ceva 直接调用时也先过核数契约：非法的核数与策略在装载模型之前就被拒绝。"""
+    import pytest
+
+    from scripts import export_gml
+
+    monkeypatch.setattr(export_gml, "_load_model",
+                        lambda *args, **kwargs: pytest.fail("参数不合法时不应装载模型"))
+    args = export_gml.build_parser().parse_args(
+        ["--ceva-reference", "/r", "--use-opcompiler", "--out-dir", str(tmp_path / "b")])
+    args.num_ceva, args.strategy = num_ceva, strategy
+
+    with pytest.raises(ValueError, match="num-ceva"):
+        export_gml._main_ceva(args)
+
+
 def test_cli_ceva_tp2_rejects_non_1024_window(monkeypatch, capsys) -> None:
     """round21 问题3：tp2 只支持 1024 编译窗口，非法组合须走 argparse
     的清晰报错（退出码 2），不能变成 NameError 栈回溯。"""
@@ -2095,6 +2488,41 @@ def _sharded(core_id: int):
     sharded = copy.deepcopy(model)
     shard_model(sharded, tp_width=2, core_id=core_id)
     return model, sharded
+
+
+def test_shard_model_qwen_uses_config_head_dim() -> None:
+    from gml_bridge.ceva import shard_model
+
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    model = Qwen3ForCausalLM(Qwen3Config(
+        vocab_size=128, hidden_size=64, intermediate_size=256,
+        num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=32, max_position_embeddings=64)).eval()
+    shard_model(model, tp_width=2, core_id=0)
+    attn = model.model.layers[0].self_attn
+    assert attn.q_proj.weight.shape == (64, 64)
+    assert attn.k_proj.weight.shape == (32, 64)
+    assert attn.v_proj.weight.shape == (32, 64)
+    assert attn.o_proj.weight.shape == (64, 64)
+
+
+def test_tp2_qwen_prefill_returns_unexpanded_kv_cache() -> None:
+    import torch
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from gml_bridge.ceva import AttnShardPrefill, causal_mask, shard_model
+
+    model = Qwen3ForCausalLM(Qwen3Config(
+        vocab_size=128, hidden_size=64, intermediate_size=256,
+        num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=32, max_position_embeddings=64)).eval()
+    shard_model(model, tp_width=2, core_id=0)
+    cos, sin = _vendor_rope(model, list(range(6)))
+    _, key, value = AttnShardPrefill(model.model.layers[0], cos, sin)(
+        torch.randn(1, 6, 64), causal_mask(6, 6))
+    assert key.shape == (1, 1, 6, 32)
+    assert value.shape == (1, 1, 6, 32)
 
 
 def test_shard_model_slice_shapes() -> None:
@@ -2201,7 +2629,8 @@ def _local_slots(model):
 
     return dataclasses.replace(
         CompileSlots.from_config(model.config, max_seq=16),
-        heads=model.config.num_attention_heads // 2)
+        heads=model.config.num_attention_heads // 2,
+        kv_heads=model.config.num_key_value_heads // 2)
 
 
 def test_shard_ceva_spec_io() -> None:
@@ -2213,7 +2642,7 @@ def test_shard_ceva_spec_io() -> None:
     names = {b.name: b for b in attn.io if b.direction == "input"}
     assert set(names) == {"nprm_0_i0", "nprm_0_i1", "nprm_0_i3", "nprm_0_i4",
                           "nprm_0_i9", "nprm_0_i10", "nprm_0_i15"}
-    assert names["nprm_0_i3"].shape == (1, slots.heads, slots.seq, slots.head_dim)
+    assert names["nprm_0_i3"].shape == (1, slots.kv_heads, slots.seq, slots.head_dim)
     outs = {b.label: b for b in attn.io if b.direction == "output"}
     assert outs["output"].shape == (1, 1, slots.hidden)
     mlp = shard_ceva_spec("decode", 0, "mlp", core_id=0, slots=slots)
@@ -2494,12 +2923,21 @@ def test_run_ceva_dispatches_cascade(monkeypatch, tmp_path) -> None:
 
     commands = []
     # 工作区/参考目录指向 tmp：fake_run 的产物（verdict 等）只允许落临时目录
-    monkeypatch.setattr(run_full_pipeline, "ceva_workspace", lambda: tmp_path)
+    monkeypatch.setattr(run_full_pipeline, "ceva_workspace",
+                        lambda: _llama_run_assets(monkeypatch, tmp_path))
     monkeypatch.setattr(run_full_pipeline, "ceva_reference_dir",
                         lambda: tmp_path / "reference")
+    # 这里只核对命令路由；运行之后的运行清单核对另有专门用例。
+    monkeypatch.setattr(run_full_pipeline, "verify_ceva_run", lambda *args: None)
 
     def fake_run(cmd, *, cwd, log_path, env=None):
         commands.append([str(c) for c in cmd])
+        if any("03_generate_inputs.sh" in str(c) for c in cmd):
+            # 登记的输入生成脚本：像真实脚本那样，把与基线相同的那份输入落到本次运行的目录。
+            outputs = Path(cwd) / "runs" / env["RUN_NAME"] / "inputs" / "outputs"
+            outputs.mkdir(parents=True, exist_ok=True)
+            (outputs / "hidden_states.bin").write_bytes(b"input tokens of the baseline")
+            return
         # 只有 run_cascade.sh 那步会产 verdict：导出/清单校验步的 cwd 是仓库根，
         # 无条件落盘会把伪 PASS 写进本仓 runs/（round03 问题1，conftest 守卫拦截）。
         if not any("run_cascade.sh" in str(c) for c in cmd):
@@ -2534,8 +2972,11 @@ def test_run_ceva_pipeline_sh_passthrough() -> None:
     assert '"$@"' in text
 
 
-def _dispatch_sh(tmp_path, *cli: str) -> tuple[int, list[str]]:
-    """把外壳的 exec 换成 echo 后实跑，只校验参数分派（不起 python）。"""
+def _dispatch_sh(tmp_path, *cli: str, errors: list[str] | None = None) -> tuple[int, list[str]]:
+    """把外壳的 exec 换成 echo 后实跑，只校验参数分派（不起 Python 主流程）。
+
+    errors 给了时顺带收集外壳写到标准错误的内容。
+    """
     import subprocess
 
     src = Path("scripts/run_ceva_pipeline.sh").read_text()
@@ -2552,6 +2993,8 @@ def _dispatch_sh(tmp_path, *cli: str) -> tuple[int, list[str]]:
     stub.write_text(patched)
     proc = subprocess.run(["bash", str(stub), *cli], capture_output=True, text=True,
                           cwd=Path(__file__).resolve().parent.parent)
+    if errors is not None:
+        errors.extend(proc.stderr.splitlines())
     return proc.returncode, [l for l in proc.stdout.splitlines() if l.strip()]
 
 
@@ -2571,6 +3014,103 @@ def test_run_ceva_pipeline_sh_single_core_allows_baseline_names(tmp_path) -> Non
     assert code == 2
     code, _ = _dispatch_sh(tmp_path, "--run-name", "pp2_v3", "--num-ceva=2")
     assert code == 2
+
+
+@pytest.mark.parametrize("argv, problem", [
+    (["--num-ceva", "0"], "正整数"),
+    (["--num-ceva=-2"], "正整数"),
+    (["--num-ceva", "1.5"], "invalid int value"),
+    (["--num-ceva", "3", "--strategy", "pp2"], "只支持"),
+    (["--strategy", "pp2"], "只支持策略"),
+    (["--num-ceva", "2"], "只支持策略"),
+    (["--num-ceva", "2", "--strategy", "single"], "只支持策略")])
+def test_run_ceva_pipeline_sh_rejects_illegal_core_counts(tmp_path, argv, problem) -> None:
+    """外壳入口与主流程用同一份核数契约：不合法的命令在外壳里就按同一个说法拒绝，不启动主流程的运行。
+
+    以前 0、-2 与 --strategy pp2 都原样透传，要等 Python 主流程走错分支或报错。非整数由主流程自己的
+    参数解析拒绝，外壳与主流程的说法本来就一样。
+    """
+    errors: list[str] = []
+    code, passed = _dispatch_sh(tmp_path, "--run-name", "x", *argv, errors=errors)
+    assert (code, passed) == (2, [])
+    assert any(problem in line and "num-ceva" in line for line in errors), errors
+
+
+def test_run_ceva_pipeline_sh_checks_the_core_count_before_the_protected_names(tmp_path) -> None:
+    """核数不合法时先报核数，不去判断运行名是不是在用的基线。"""
+    errors: list[str] = []
+    code, passed = _dispatch_sh(
+        tmp_path, "--run-name", "ours_e2e", "--num-ceva", "3", "--strategy", "pp2", errors=errors)
+    assert (code, passed) == (2, [])
+    assert any("只支持" in line for line in errors) and not any("在用基线" in line for line in errors)
+
+
+def test_run_ceva_pipeline_sh_reads_options_like_the_main_flow(tmp_path) -> None:
+    """外壳脚本不再自己认选项：缩写、--opt=value 这些 argparse 接受的写法，外壳与主流程的理解一致。
+
+    以前外壳只认完整的 --num-ceva 与 --strategy，缩写的 --num-cev 2 被当成缺省的 1 核。
+    """
+    errors: list[str] = []
+    code, passed = _dispatch_sh(tmp_path, "--run-name", "x", "--num-cev", "2",
+                                "--strategy", "pp2", errors=errors)
+    assert code == 0, errors
+    assert passed[-4:] == ["--num-cev", "2", "--strategy", "pp2"]
+    code, _ = _dispatch_sh(tmp_path, "--run-name", "x", "--num-ceva", "1",
+                           "--strateg", "single", errors=errors)
+    assert code == 0, errors
+    # 缩写的 --num-ceva 写法同样是多核：在用的基线名照旧拦下。
+    code, passed = _dispatch_sh(tmp_path, "--run-name", "ours_e2e", "--num-cev", "2",
+                                "--strategy", "pp2", errors=errors)
+    assert (code, passed) == (2, []), errors
+    assert any("在用基线" in line for line in errors), errors
+
+
+@pytest.mark.parametrize("argv", [
+    ["--run-name", "x", "--num-ceva", "1", "--strategy", "single"],
+    ["--run-n", "x", "--num-ceva", "1", "--strategy", "single"],
+    ["--run-n=x", "--num-ceva", "1", "--strategy", "single"],
+    ["--run-name=x", "--num-ceva=1", "--strategy=single"],
+    ["--run-n", "x", "--num-ceva", "2", "--strategy", "pp2"],
+    ["--run-n=x", "--num-ceva", "2", "--strategy", "tp2"],
+    ["--run-n", "x"],
+    ["--run-n", "ours_e2e", "--num-ceva", "1", "--strategy", "single"]])
+def test_run_ceva_pipeline_sh_accepts_run_names_like_the_main_flow(tmp_path, argv) -> None:
+    """外壳脚本的接受条件与主流程一致：运行名的完整写法、无歧义的缩写与 --opt=value 写法，单核与两核都
+    放行并原样透传。
+
+    以前外壳在调用主流程的参数解析之前，先在整条命令里找完整的 --run-name，主流程接受的 --run-n 被误拒。
+    """
+    errors: list[str] = []
+    code, passed = _dispatch_sh(tmp_path, *argv, errors=errors)
+    assert code == 0, errors
+    assert passed == ["--backend", "ceva", *argv]
+
+
+@pytest.mark.parametrize("argv, problem", [
+    (["--num-ceva", "1", "--strategy", "single"], "--run-name"),
+    (["--num-ceva", "3", "--strategy", "pp2"], "--run-name"),
+    (["--run-n", "ours_e2e", "--num-ceva", "3", "--strategy", "pp2"], "只支持"),
+    (["--run-n=ours_e2e", "--num-ceva", "0"], "正整数"),
+    (["--run-n", "ours_e2e", "--num-ceva", "2", "--strategy", "pp2"], "在用基线"),
+    (["--run-n=ours_e2e", "--num-ceva=2", "--strategy=tp2"], "在用基线"),
+    (["--run-n", "pp2_v3", "--num-cev", "2", "--strategy", "pp2"], "在用基线"),
+    (["--run-n", "x", "--num-ceva", "2"], "只支持策略"),
+    (["--run-n", "x", "--decode-steps", "0"], "decode"),
+    (["--run-n", "x", "--num-ceva", "1.5"], "invalid int value")])
+def test_run_ceva_pipeline_sh_rejects_like_the_main_flow(tmp_path, argv, problem) -> None:
+    """外壳脚本拒绝命令的条件、顺序与说法都与主流程一致：先按主流程的顺序报参数错误（缺运行名、decode
+    步数、核数与策略），参数都合法时才按解析出的核数与运行名保护在用的基线。"""
+    errors: list[str] = []
+    code, passed = _dispatch_sh(tmp_path, *argv, errors=errors)
+    assert (code, passed) == (2, []), errors
+    assert any(problem in line for line in errors), errors
+
+
+def test_run_ceva_pipeline_sh_has_no_option_check_of_its_own() -> None:
+    """外壳脚本里不再有按选项名写的预检：参数是否合法只由主流程的参数解析与契约来判。"""
+    text = Path("scripts/run_ceva_pipeline.sh").read_text()
+    assert '"$*" != *"--run-name"*' not in text
+    assert "ceva_argument_problem" in text
 
 
 def test_cli_ceva_tp2_uses_shard_targets(monkeypatch, tmp_path) -> None:
@@ -3074,3 +3614,28 @@ def test_batched_decode_slots_put_group_on_frames() -> None:
                       rewrite=True) == "1x1x1024x1024"
     assert _slot_dims("Llama2Activation", None, prompt, "1x1024x32x128",
                       rewrite=True) == "1x1024x32x128"
+
+
+def test_stage_module_kv_args_follow_kv_heads() -> None:
+    """整层与 attn 分片的导出样例输入：KV 缓存与位置索引按 KV 头数。"""
+    import dataclasses
+
+    from contracts.compile_slots import CompileSlots
+    from contracts.ceva import CevaGraphSpec
+    from gml_bridge.ceva import _stage_module, shard_ceva_spec
+
+    model = _small_llama()
+    slots = dataclasses.replace(CompileSlots.from_config(model.config, max_seq=16),
+                                heads=4, kv_heads=2)
+    layer = CevaGraphSpec(stage="decode", layer_id=0, query_tokens=1, slots=slots,
+                          version="26.8.0", io=(), runtime_dir=Path("unused"))
+    _, args = _stage_module(model, layer)
+    assert tuple(args[3].shape) == (1, 2, 16, 16)
+    assert tuple(args[4].shape) == (3, 1, 2, 1)
+    assert tuple(args[6].shape) == (1, 2, 16, 16)
+
+    shard = shard_ceva_spec("decode", 0, "attn", core_id=0, slots=slots)
+    _, args = _stage_module(model, shard)
+    assert tuple(args[3].shape) == (1, 2, 16, 16)
+    assert tuple(args[4].shape) == (3, 1, 2, 1)
+    assert tuple(args[6].shape) == (1, 2, 16, 16)

@@ -96,7 +96,7 @@ def calibrate_llama(model, samples) -> LlamaCalibration:
         for ids in samples:
             with torch.no_grad():
                 cache = model(ids, use_cache=True).past_key_values
-            for layer, entry in enumerate(cache.layers):
+            for layer, entry in enumerate(cache.layers[:len(model.model.layers)]):
                 if layer == len(keys):
                     keys.append([])
                     values.append([])

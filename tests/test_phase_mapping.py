@@ -1366,3 +1366,23 @@ def test_frames_batch_dims_domain_accepts_frames_axis_shapes() -> None:
         1: (2, 1, 1, 4096), 2: (2, 1, 1, 11008),
         3: (2, 1, 1, 1024), 4: (2, 1, 1, 1024), 5: (2, 1, 1, 1024),
     }) == {"Tq": 2, "KV": 1024}
+
+
+def test_gqa_kv_dims_domain_accepts_decode_cache_and_prefill_flattened() -> None:
+    """Qwen3 GQA：K/V 缓冲支持解码 kv 头维与预填充末维展开两种切片。"""
+    # 解码 KV 缓存 [1, kv_heads, KV, head_dim]：去掉 kv 头维后与逐头 IR 同形
+    assert pm._dims_domain_ok(
+        [1024, 128], [1, 8, 1024, 128], True, 64, kv_heads=8)
+    # 预填充 K/V [1, 1, KV, kv_heads*head_dim]：末维按 kv_heads 展开
+    assert pm._dims_domain_ok(
+        [256, 128], [1, 1, 256, 1024], True, 64, kv_heads=8)
+    assert not pm._dims_domain_ok(
+        [256, 128], [1, 1, 256, 1024], False, 64, kv_heads=8)
+    assert not pm._dims_domain_ok(
+        [1024, 128], [1, 9, 1024, 128], True, 64, kv_heads=8)
+
+
+def test_prefill_mask_layer_name_aliases_gml_masking_node() -> None:
+    """qwen3 预填充 profile 的 mha_mask_* 层名回到 mha_masking_* GML 节点。"""
+    labels = {"mha_masking_head0_qidx61_params_335": 14}
+    assert pm.reduce_to_node("mha_mask_head0_qidx61_params_335", labels) == 14

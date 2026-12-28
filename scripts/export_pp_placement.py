@@ -50,6 +50,7 @@ from contracts.partition_plan import PartitionPlan
 from genesim_bridge.paths import MODEL_NAMES, genesim_models_dir, model_dir_of
 from genesim_bridge.placement_export import (
     ceva_dpu_to_cluster,
+    check_shape_caliber,
     count_sidecar_classes,
     export_placement_for_strategy,
 )
@@ -237,9 +238,18 @@ def parse_args() -> argparse.Namespace:
             "需要 CUDA 和 FlagTree。"
         ),
     )
+    parser.add_argument(
+        "--global-shapes", action="store_true",
+        help=(
+            "A/B 对照的全局形状侧：放置是带核映射的 tp=1 单实例（须配 "
+            "--partition-plan），每台 DPU 算整个算子，不要求用满画像的全部核。"
+        ),
+    )
     args = parser.parse_args()
     if (args.num_stages is None) == (args.partition_plan is None):
         parser.error("必须给 --num-stages 或 --partition-plan，且只能给一个")
+    if args.global_shapes and args.partition_plan is None:
+        parser.error("--global-shapes 必须配 --partition-plan（tp=1 单实例放置的核映射由方案给出）")
     if args.replicas <= 0:
         parser.error("--replicas 必须为正")
     return args
@@ -277,12 +287,16 @@ def main() -> None:
         print(f"切分方案来自 {args.partition_plan}（source={plan.source or '未标注'}）")
     strategy = build_strategy(args, cfg, plan)
     # 方案自带核映射时校验映射本身；没有映射时要求策略用满全部核。
-    # 与导出函数共用同一份映射判定，都在装载权重之前核对。
+    # 与导出函数共用同一份映射判定，都在装载权重之前核对。全局形状口径
+    # （A/B 对照的全局侧）不占满核，它的输入条件同样在装载权重之前核对。
+    shape_caliber = "global" if args.global_shapes else "local"
     try:
-        ceva_dpu_to_cluster(
-            profile, strategy,
-            tuple(plan.dpu_to_cluster)
-            if plan is not None and plan.dpu_to_cluster else None)
+        check_shape_caliber(shape_caliber, strategy, plan)
+        if shape_caliber == "local":
+            ceva_dpu_to_cluster(
+                profile, strategy,
+                tuple(plan.dpu_to_cluster)
+                if plan is not None and plan.dpu_to_cluster else None)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     num_dpus = plan.num_dpus if plan is not None else args.num_dpus
@@ -334,6 +348,7 @@ def main() -> None:
         # KV 按档案的部署位宽落盘：8 位是 int8 加每层标定的 scale。
         kv_dtype_bytes=profile.kv_bits // 8,
         kv_scales=kv_scales_for_deployment(model, model_dir, profile.kv_bits),
+        shape_caliber=shape_caliber,
         # 旧单次链路沿用带策略名的文件名，不能和共享目录里的其他策略相撞。
         file_stem=f"{stem}_{strategy.name}",
     )

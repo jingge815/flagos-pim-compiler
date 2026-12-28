@@ -36,7 +36,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from genesim_bridge.paths import gml_llama2_reference_dir, llama2_7b_model_dir
+from genesim_bridge.paths import MODEL_NAMES, gml_llama2_reference_dir, model_dir_of
 from gml_bridge.export import (
     format_summary,
     fuse_for_gml,
@@ -55,17 +55,14 @@ from scripts.gml_structure_check import (
 )
 
 
-def _load_model(layers: int | None) -> torch.nn.Module:
-    """加载真实 7B 权重；`layers` 非空时只保留前若干层。
+def _load_model(layers: int | None, model_name: str = "llama2-7b") -> torch.nn.Module:
+    """按模型配置加载权重；`layers` 非空时只保留前若干层。
 
     截层是为了快速验证结构——完整 32 层要 13 GiB 内存，导一次很慢。
     """
-    from transformers import LlamaForCausalLM
+    from runtime.compile import load_causal_lm
 
-    model_dir = llama2_7b_model_dir()
-    model = LlamaForCausalLM.from_pretrained(
-        model_dir, torch_dtype=torch.float32, low_cpu_mem_usage=True
-    ).eval()
+    model = load_causal_lm(model_dir_of(model_name), dtype=torch.float32)
 
     if layers is not None:
         model.model.layers = model.model.layers[:layers]
@@ -365,6 +362,7 @@ def _check_dtype_coverage(gml_text: str, log: CheckLog) -> None:
 def build_parser() -> argparse.ArgumentParser:
     """命令行参数表。单独一个函数，让默认值本身可被测试断言。"""
     parser = argparse.ArgumentParser()
+    parser.add_argument("--model", choices=list(MODEL_NAMES), default="llama2-7b")
     parser.add_argument("--seq-len", type=int, default=16,
                         help="prefill 序列长度")
     parser.add_argument("--layers", type=int, default=None,
@@ -388,7 +386,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--layer-index", type=int, default=None,
                         help="CEVA 模式只导某一层，调试用")
     parser.add_argument("--num-ceva", type=int, default=1,
-                        help="级联核数，默认 1（单核行为不变）")
+                        help="级联核数，默认 1：1 是单核，配 --strategy single；2 是级联，配 pp2 或 tp2；"
+                             "现在只支持这两种")
     parser.add_argument("--ceva-max-seq", type=int, default=1024,
                         help="CEVA 整包编译窗口（prefill Tq 与 decode KV 窗口），"
                         "默认 1024；补编其他形状档位时指定（如 128），"
@@ -419,12 +418,14 @@ def main() -> int:
                      "CEVA 链路用 --ceva-reference")
 
     if args.ceva_reference is not None:
+        from contracts.ceva import ceva_core_problem
+
         if not args.use_opcompiler:
             # 设计 3.2：CEVA 链路的相位必须来自 FlagTree，并校验跨相依赖。
             parser.error("--ceva-reference 必须同时给 --use-opcompiler")
-        if (args.num_ceva == 1) != (args.strategy == "single"):
-            parser.error("--num-ceva 与 --strategy 不匹配：单核用 single，"
-                         "多核用 pp2/tp2")
+        problem = ceva_core_problem(args.num_ceva, args.strategy)
+        if problem:
+            parser.error(problem)
         if args.strategy == "tp2" and args.ceva_max_seq != 1024:
             parser.error("--strategy tp2 只支持 --ceva-max-seq 1024 编译窗口")
         if args.ceva_decode_rows < 1:
@@ -436,7 +437,7 @@ def main() -> int:
     from contracts.compile_slots import CompileSlots
     from runtime.compile import export_annotated_graph
 
-    model = _load_model(args.layers)
+    model = _load_model(args.layers, args.model)
     slots = CompileSlots.from_config(model.config, max_seq=1024)
     position_ids = torch.arange(args.seq_len, dtype=torch.long).unsqueeze(0)
     graph = export_annotated_graph(
@@ -522,13 +523,22 @@ def main() -> int:
 def _main_ceva(args) -> int:
     """CEVA 模式：逐图导出 GML + IO_info + bin，并写清单 bundle.json。
 
-    权重先取厂商反量化浮点（已旋转、norm 已折叠）装进模型，bin 全部由我方重新生成。
+    Llama 的权重先取厂商反量化浮点（已旋转、norm 已折叠）装进模型，bin 全部由我方重新生成；
+    其他模型没有厂商检查点，直接用自己的权重。核数与级联策略先过契约（与命令行入口同一份），
+    直接调用时非法的取值在装载模型之前就被拒绝。
     """
+    from contracts.ceva import ceva_core_problem
     from gml_bridge import ceva
     from gml_bridge.ceva import bundle_targets
 
-    model = _load_model(args.layers)
-    ceva.load_vendor_checkpoint(model, args.ceva_reference, include_head=True)
+    problem = ceva_core_problem(getattr(args, "num_ceva", 1), getattr(args, "strategy", "single"))
+    if problem:
+        raise ValueError(problem)
+
+    model = (_load_model(args.layers) if args.model == "llama2-7b"
+             else _load_model(args.layers, args.model))
+    if model.config.model_type == "llama":
+        ceva.load_vendor_checkpoint(model, args.ceva_reference, include_head=True)
     if args.strategy == "tp2":
         # tp2 每层拆 attn/mlp 两段，目标是 (stage, layer, shard_kind) 三元组。
         # 编译窗口组合校验在 main() 的参数校验区（round21 问题3）。

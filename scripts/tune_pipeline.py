@@ -19,7 +19,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tune.candidate import CandidateSpace, model_dims
-from tune.config import TuneConfig, cli_overrides, load_config, write_effective_config
+from tune.config import (
+    TuneConfig,
+    add_scan_override_args,
+    cli_overrides,
+    load_config,
+    write_effective_config,
+)
 from tune.inputs import (
     file_sha256,
     prepare_inputs,
@@ -62,6 +68,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true",
                         help="沿用输出目录里已有的响应日志继续")
     parser.add_argument("--output-dir", default=None, help="输出目录")
+    add_scan_override_args(parser)
     parser.add_argument("--evaluate-candidate", default=None,
                         help="严格重编并重跑一个 best.json 记录的候选")
     parser.add_argument("--replay-rounds", action="store_true",

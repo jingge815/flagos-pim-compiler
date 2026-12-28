@@ -28,17 +28,25 @@
     # 只想快速验证接线、不跑完整仿真：
     python scripts/run_full_pipeline.py --num-stages 4 --skip-simulation
 
-    # A/B 对照：同一份 sidecar，关掉本地分片形状再跑一次
+    # A/B 对照：再按模型级全局形状（每段首台 DPU 算整个算子）编译并仿真一次；
+    # 请求的段数放不下时自动改试更大的合法段数（主流程不变），记录里写明实际段数
     python scripts/run_full_pipeline.py --num-stages 4 --ab-compare
+
+    # A/B 对照显式点名段数：放不下时直接失败，不改试别的段数
+    python scripts/run_full_pipeline.py --num-stages 8 --model qwen3-32b --ab-compare --ab-num-stages 8
 
 CEVA 后端（我方 GML/bin 走厂商 GC 与 CEVA 仿真）：
 
     bash scripts/run_ceva_pipeline.sh --run-name ours_e2e --decode-steps 10
 
-    启动脚本自动加载 paths.json 中的编译环境。主流程导出 65 张子图并强制走
-    FlagTree → 来源清单校验 → 工作区 run_all.sh --gml-bundle（GC、DDR、仿真、判定）。
+    启动脚本自动加载 paths.json 中的编译环境。主流程导出该模型的全部子图（Llama2-7B
+    是 65 张）并强制走 FlagTree → 来源清单校验 → 工作区里该模型的单核入口脚本
+    --gml-bundle（GC、DDR、仿真、判定）。
     我方 bin 默认用 --token-check warn；需要逐 token 一致时显式传 strict。
-    整轮约 10 小时，建议 nohup 后台运行。
+    整轮约 10 小时，建议 nohup 后台运行。每个模型用厂商工作区里它自己的 runner、
+    输入 token、token 基线与入口脚本（见 CEVA_RUN_ASSETS）；资产要非空且内容摘要
+    与本仓登记的一致，没备齐或没登记的模型在导出之前失败；跑完后按运行清单
+    （日志目录下的 ceva_run_manifest.json）核对判定报告、输出 token 与输入。
 
 每一步跑完都会核对产物，不满足就直接失败——这个脚本的用途是回答「链路通没通」，
 所以任何一段静默退化都必须变成非零退出码。
@@ -54,14 +62,17 @@ import re
 import shutil
 import struct
 import subprocess
+import time
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from contracts.ceva import ceva_core_problem
 from contracts.vendor_phase import verify_phase_results_contract
+from graph.strategy import llama_strategies, stage_count_problem
 from genesim_bridge.paths import (MODEL_NAMES, ceva_reference_dir, ceva_workspace,
                                   genesim_models_dir, genesim_root, model_dir_of)
 from genesim_bridge.refine_identity import (refine_identity,
@@ -1110,6 +1121,7 @@ def step_bcd_export(
     max_seq: Optional[int] = None, replicas: int = 1, kv_head_pin: bool = False,
     per_slot_prefill: bool = False, profile: Path = DEFAULT_PROFILE,
     models_dir: Optional[Path] = None, ir_path: Optional[Path] = None,
+    global_shapes: bool = False,
 ) -> Path:
     """(B)(C)(D) 图编译 + 算子编译 + 导出 sidecar，核对各类字段都写了。
 
@@ -1122,12 +1134,15 @@ def step_bcd_export(
     `replicas`/`kv_head_pin` 透传 DP 副本与执行侧 KV head 分片开关（缺省
     关闭，经典路径产物不变）。`per_slot_prefill` 把逐槽执行策略传给图编译
     （R25-03：额外导出 [1,S] 逐槽图与 B 份槽位平移计划，缺省合批）。
+    `global_shapes` 给 A/B 对照的全局形状侧用：`plan_path` 必须是带核映射的
+    tp=1 单实例方案，算子按模型级全局形状编译。
     """
     print("\n[B+C+D] 图编译 → 算子编译（真实分块）→ placement sidecar")
     strategy_args = (
         ["--partition-plan", str(plan_path)] if plan_path is not None
         else ["--num-stages", str(num_stages), "--num-dpus", str(num_dpus)]
     )
+    caliber_args = ["--global-shapes"] if global_shapes else []
     batch_args = ([] if batch_sizes == (1,)
                   else ["--batch", ",".join(str(b) for b in batch_sizes)])
     max_seq_args = ([] if max_seq is None else ["--max-seq", str(max_seq)])
@@ -1144,7 +1159,7 @@ def step_bcd_export(
     _run(
         ["python", "scripts/export_pp_placement.py",
          *model_args, *strategy_args, "--measure-kernel-tiles",
-         "--profile", str(profile),
+         "--profile", str(profile), *caliber_args,
          *path_args, *out_args,
          *batch_args, *max_seq_args, *replica_args, *pin_args, *slot_args],
         cwd=_REPO_ROOT, log_path=log_dir / "bcd_export.log",
@@ -1348,6 +1363,225 @@ def ceva_sim_config(source: Path, conf_dir: Path, placement: Path, *,
     return out
 
 
+def verify_sim_config_accepted(genesim: Path, config_path: Path, label: str) -> None:
+    """让 genesim 按仿真口径校验一份配置，不通过就地失败。
+
+    校验口径只在 genesim 一份：这里调的就是它启动仿真前的同一次校验。
+    A/B 的任一侧跑不了，都要在仿真之前知道，而不是几小时之后。
+    """
+    check = ("import sys\n"
+             "from config_loader import GeneSimConfig\n"
+             "config = GeneSimConfig(sys.argv[1])\n"
+             "sys.exit(0 if config.validate(mode='simulation') else 1)")
+    result = subprocess.run(
+        [sys.executable, "-c", check, str(config_path)],
+        cwd=genesim, capture_output=True, text=True,
+        env={**os.environ, "PYTHONPATH": "src"})
+    if result.returncode == 0:
+        return
+    errors = [line for line in result.stderr.splitlines() if "[ERROR]" in line]
+    # genesim 没走到校验（比如导入失败）时，至少把它最后一句报错带回来。
+    detail = errors[-8:] if errors else [result.stderr.strip().splitlines()[-1]]
+    raise StepFailed(
+        f"{label}配置没有通过 genesim 的仿真口径校验"
+        f"（{config_path}）。" + "".join(f"\n    {line}" for line in detail))
+
+
+# A/B 记录里随总时延一并落盘的时间分解：键与 genesim summary.json 同名，后面是展示名。
+AB_TIME_KEYS = (("total_time_s", "总时延"), ("communication_time_s", "通信"),
+                ("memory_service_time_s", "访存"),
+                ("host_orchestration_service_time_s", "主机编排"))
+
+
+def ab_global_plan(mapping_source: Path, log_dir: Path, stages: int, num_dpus: int,
+                   replicas: int = 1) -> Path:
+    """A/B 对照全局形状侧的切分方案：stages 段的 tp=1 单实例，核映射沿用本地侧。
+
+    mapping_source 是本地侧的方案或放置，都带 dpu_to_cluster。本地侧是 tp{W}_pp{S}
+    时第 s 段落在第 s×W 到 (s+1)×W−1 台 DPU 上；全局侧按同样的排布规则取“该段的
+    首台 DPU”所在的核。带 DP 副本时逐副本取。
+    """
+    from contracts.partition_plan import PartitionPlan
+
+    problem = stage_count_problem("A/B 全局形状侧的段数", stages, num_dpus)
+    if problem:
+        raise ValueError(problem)
+    mapping = json.loads(Path(mapping_source).read_text())["dpu_to_cluster"]
+    lead = num_dpus // stages
+    plan = PartitionPlan(
+        num_dpus=stages, num_stages=stages, replicas=replicas,
+        dpu_to_cluster=tuple(
+            tuple(mapping[replica * num_dpus + stage * lead])
+            for replica in range(replicas)
+            for stage in range(stages)),
+        source="ab_global_shapes")
+    log_dir = Path(log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    path = log_dir / "ab_global_plan.json"
+    plan.write(path)
+    return path
+
+
+def ab_stage_candidates(args: argparse.Namespace, model_dir: Path) -> list[int]:
+    """A/B 对照可以用的流水段数，升序。
+
+    显式点名（--ab-num-stages）时只有那一个；否则从主流程的段数起，取这台机器上
+    该模型全部合法的段数，全局形状在较小段数放不下时依次往后试。
+    """
+    # 主流程的段数是自动候选的起点，显式对照段数是它的例外取值：两个都先过同一道检查。
+    problem = stage_count_problem("--num-stages", args.num_stages, args.num_dpus)
+    if problem is None and args.ab_num_stages is not None:
+        problem = stage_count_problem("--ab-num-stages", args.ab_num_stages, args.num_dpus)
+    if problem:
+        raise ValueError(problem)
+    if args.ab_num_stages is not None:
+        return [args.ab_num_stages]
+    cfg = json.loads((Path(model_dir) / "config.json").read_text())
+    heads = int(cfg["num_attention_heads"])
+    return [
+        strategy.num_stages for strategy in llama_strategies(
+            args.num_dpus, num_heads=heads,
+            num_kv_heads=int(cfg.get("num_key_value_heads") or heads),
+            intermediate_size=int(cfg["intermediate_size"]),
+            vocab_size=int(cfg["vocab_size"]),
+            num_layers=int(cfg["num_hidden_layers"]))
+        if strategy.num_stages >= args.num_stages]
+
+
+def step_ab_global_export(
+    candidates: list[int], mapping_source: Path, args: argparse.Namespace,
+    log_dir: Path, export_kwargs: Dict[str, Any],
+) -> Tuple[int, Path, Optional[str]]:
+    """导出 A/B 对照的全局形状侧，返回（实际段数，放置文件，改试更大段数的原因或 None）。
+
+    放不放得下由导出里的内存规划判定，预算不变。某个段数放不下而后面还有候选段数
+    时自动改试下一段；显式点名（只有一个候选）、已到最后一个候选，或失败与容量
+    无关时就地失败。
+    """
+    from memory.mem_planner import DpuMemoryOverflow
+
+    ab_log = Path(log_dir) / "ab-global"
+    ab_log.mkdir(parents=True, exist_ok=True)
+    reason = None
+    for index, stages in enumerate(candidates):
+        try:
+            placement = step_bcd_export(
+                stages, stages, ab_log,
+                plan_path=ab_global_plan(mapping_source, log_dir, stages,
+                                         args.num_dpus, args.replicas),
+                models_dir=ab_log / "models", global_shapes=True, **export_kwargs)
+            break
+        except StepFailed as exc:
+            # 容量超限以导出子进程回溯里的异常类名辨认，不靠报错文字的措辞。
+            overflow = (re.search(r"dpu\d+ 内存超限[^\n]*", str(exc))
+                        if DpuMemoryOverflow.__name__ in str(exc) else None)
+            # 放不下的那一次的导出日志留档，不被下一次尝试覆盖。
+            failed_log = ab_log / "bcd_export.log"
+            if failed_log.is_file():
+                failed_log.replace(ab_log / f"bcd_export_pp{stages}_failed.log")
+            if index == len(candidates) - 1 or overflow is None:
+                if overflow is None:
+                    advice = "这次失败与容量无关，没有改试别的段数"
+                elif args.ab_num_stages is None:
+                    advice = (f"全局形状在这台机器的合法段数里都放不下"
+                              f"（{overflow.group()}），做不了 A/B 对照")
+                else:
+                    advice = ("--ab-num-stages 显式点名的段数放不下时不会改试别的段数："
+                              "把它改成更大的段数，或去掉它让主流程自动派生")
+                raise StepFailed(
+                    f"A/B 对照的全局形状侧（tp1_pp{stages}）没有通过放置导出：{exc}\n"
+                    f"    {advice}。") from exc
+            reason = f"全局形状在 pp{stages} 放不下（{overflow.group()}）"
+            print(f"    {reason}，自动改试 pp{candidates[index + 1]}")
+    return stages, placement, reason
+
+
+def _results_copy_dir(kind: str) -> Path:
+    """仿真结果副本目录：缺省模型不带模型名，其他模型带。kind 是 pimir、global 或 ab_local。"""
+    stem = "" if _ACTIVE_STEM == _DEFAULT_STEM else f"_{_ACTIVE_STEM}"
+    return Path(f"/tmp/full_pipeline_{kind}{stem}")
+
+
+def verify_ab_same_origin(local_placement: Path, global_placement: Path) -> None:
+    """A/B 两侧的放置必须是同一轮编译的对应产物，不是就失败。
+
+    逐项核对：算子集合、硬件预算、画像摘要、工具链、融合清单全部相同；本地侧
+    tp{W}_pp{S} 的每个投影切成等宽的 W 份，全局侧 tp1_pp{S} 的同一个投影只有
+    1 份，落在本地侧该段的首台 DPU 所在的核上，宽度是 W 份拼起来的整体；
+    算子级节点与本地侧同在一个流水段。
+    """
+    local = json.loads(Path(local_placement).read_text())
+    global_ = json.loads(Path(global_placement).read_text())
+    problems = []
+    for key, label in (("hardware", "硬件预算"), ("fused_activations", "融合清单"),
+                       ("ir_num_operators", "算子总数")):
+        if local.get(key) != global_.get(key):
+            problems.append(f"两侧的{label}不同")
+    for key, label in (("compile_profile_sha256", "画像摘要"),
+                       ("toolchain", "工具链")):
+        if local["compiler"].get(key) != global_["compiler"].get(key):
+            problems.append(f"两侧的{label}不同")
+    if global_["compiler"].get("shape_caliber") != "global":
+        problems.append("全局侧放置没有全局形状口径的标记")
+
+    local_ops, global_ops = local["operators"], global_["operators"]
+    if set(local_ops) != set(global_ops):
+        problems.append(
+            f"两侧的算子编号集合不同：只在本地侧 {sorted(set(local_ops) - set(global_ops))[:5]}"
+            f"，只在全局侧 {sorted(set(global_ops) - set(local_ops))[:5]}")
+    strategy = local["compiler"]["strategy"]
+    width, stages = strategy["tp_width"], strategy["num_stages"]
+    local_cores, global_cores = local["dpu_to_cluster"], global_["dpu_to_cluster"]
+
+    def same_stage(local_dpu: int, global_dpu: int) -> bool:
+        # 两侧的 DPU 编号都是“副本 × 每副本台数 + 段 × 段内宽度 + 段内序号”。
+        return ((local_dpu % strategy["num_dpus"]) // width
+                == global_dpu % stages)
+
+    for op_id in sorted(set(local_ops) & set(global_ops), key=int):
+        before, after = local_ops[op_id], global_ops[op_id]
+        if before.get("op_type") != after.get("op_type"):
+            problems.append(f"op{op_id} 两侧的算子类型不同")
+            continue
+        if not before.get("shards"):
+            if not same_stage(before["dpu_id"], after["dpu_id"]):
+                problems.append(
+                    f"op{op_id} 两侧不在同一个流水段：本地侧 dpu{before['dpu_id']}，"
+                    f"全局侧 dpu{after['dpu_id']}")
+            continue
+        shards = after.get("shards") or []
+        if len(shards) != 1:
+            problems.append(f"op{op_id} 的全局侧放置不止 1 个分片：{len(shards)} 份")
+            continue
+        widths = {(shard["local_in_features"], shard["local_out_features"])
+                  for shard in before["shards"]}
+        if len(widths) != 1:
+            problems.append(f"op{op_id} 本地侧各分片宽度不一致：{sorted(widths)}")
+            continue
+        (local_in, local_out), = widths
+        whole = (
+            (shards[0]["local_in_features"], shards[0]["local_out_features"])
+            == ((local_in, local_out * width) if before.get("shard_axis")
+                == "output_channel" else (local_in * width, local_out)))
+        if not whole:
+            problems.append(
+                f"op{op_id} 的全局侧分片宽度不是本地侧分片拼起来的整体："
+                f"全局侧 {shards[0]['local_in_features']}×"
+                f"{shards[0]['local_out_features']}，本地侧每份 "
+                f"{local_in}×{local_out} 共 {len(before['shards'])} 份")
+        if not same_stage(before["shards"][0]["dpu_id"], shards[0]["dpu_id"]) or (
+                local_cores[before["shards"][0]["dpu_id"]]
+                != global_cores[shards[0]["dpu_id"]]):
+            problems.append(
+                f"op{op_id} 的全局侧分片没有落在本地侧该段的首台 DPU 上："
+                f"本地侧首片 dpu{before['shards'][0]['dpu_id']}，"
+                f"全局侧 dpu{shards[0]['dpu_id']}")
+    if problems:
+        raise StepFailed(
+            "A/B 两侧的放置不是同一轮编译的对应产物：\n    "
+            + "\n    ".join(problems[:10]))
+
+
 def _phase_sim_config(source: Path, conf_dir: Path, vendor_sidecar: Path) -> Path:
     """复制临时 conf，把 scheduler.vendor_phase_file 指向 phase sidecar，原文件不动。"""
     import yaml
@@ -1478,12 +1712,23 @@ def _find_main_log(profile_json: Path) -> Path:
     return matches[0]
 
 
+def _model_args(args: argparse.Namespace) -> list[str]:
+    """给子进程的 `--model` 参数：缺省模型不带，保持 Llama2 的命令行不变。"""
+    return ([] if getattr(args, "model", _DEFAULT_MODEL) == _DEFAULT_MODEL
+            else ["--model", args.model])
+
+
 def _phase_export_bundle(args: argparse.Namespace, log_dir: Path,
                          workspace: Path) -> Path:
-    """P1：复用 run_ceva 第 1 步命令整包导出（complete=true 才能进厂商脚本）。"""
+    """P1：复用 run_ceva 第 1 步命令整包导出（complete=true 才能进厂商脚本）。
+
+    导出当前模型；编译窗口不是默认的 1024 时把窗口一并传下去。
+    """
     bundle = workspace / "bundles" / args.phase_run_name
     print(f"\n[P1/3] 图编译器导出整包 CEVA 子图 → {bundle}")
-    _run([sys.executable, "scripts/export_gml.py",
+    window = getattr(args, "ceva_max_seq", 1024)
+    window_args = [] if window == 1024 else ["--ceva-max-seq", str(window)]
+    _run([sys.executable, "scripts/export_gml.py", *_model_args(args), *window_args,
           "--ceva-reference", str(ceva_reference_dir()),
           "--use-opcompiler", "--out-dir", str(bundle)],
          cwd=_REPO_ROOT, log_path=log_dir / "phase_export.log")
@@ -1526,9 +1771,17 @@ def _phase_export_costs(args: argparse.Namespace, bundle: Path,
                         passes: list[tuple[Path, Path]], log_dir: Path,
                         genesim: Path, placement: Path,
                         models_dir: Path | None = None) -> Path:
-    """P3：采集 + 映射，产 sidecar 到本流程 models 目录。"""
+    """P3：采集 + 映射，产 sidecar 到本流程 models 目录。
+
+    输入的精化 IR 与输出的 sidecar 都按当前模型命名；编译窗口不是 1024 时
+    文件名带上窗口与流水段数，与性能扫描各泳道的 sidecar 同名。
+    """
     models_dir = Path(models_dir) if models_dir is not None else genesim / "models"
-    out = models_dir / "llama2_7b_vendor_phase.json"
+    out_name = f"{_ACTIVE_STEM}_vendor_phase.json"
+    window = getattr(args, "ceva_max_seq", 1024)
+    if window != 1024:
+        out_name = f"{_ACTIVE_STEM}_vendor_phase_in{window}_pp{args.num_stages}.json"
+    out = models_dir / out_name
     print(f"\n[P3/3] 采集 phase 代价并建映射（{len(passes)} 档）→ {out.name}")
     argv = [sys.executable, "scripts/export_phase_costs.py",
             "--bundle", str(bundle)]
@@ -1536,7 +1789,7 @@ def _phase_export_costs(args: argparse.Namespace, bundle: Path,
         argv += ["--profile-json", str(profile),
                  "--main-log", str(main_log)]
     # 末尾 RMSNORM 在实测块外：按同型参考折算（join=formula）。
-    argv += ["--ir", str(models_dir / _PIMIR_IR_NAME),
+    argv += ["--ir", str(models_dir / _pimir_ir_name()),
              "--placement", str(placement),
              "--out", str(out), "--allow-formula"]
     _run(argv, cwd=_REPO_ROOT, log_path=log_dir / "phase_costs.log")
@@ -1743,6 +1996,33 @@ def relocate_manifest_to_tier(results_dir: Path) -> None:
                                         indent=2))
 
 
+def sim_config_of(results_dir: Path) -> Dict[str, str]:
+    """运行清单里登记的、仿真实际读过的配置：来源路径与内容摘要。
+
+    genesim 装载时记下配置的摘要，并把配置冻结成内容寻址副本：清单的 path 指向
+    副本，origin_path 指向装载时的文件；没有冻结时 path 就是它。
+    """
+    entry = json.loads((Path(results_dir) / "run_manifest.json").read_text())["config_file"]
+    return {"path": entry.get("origin_path") or entry["path"], "sha256": entry["sha256"]}
+
+
+def verify_sim_config_snapshot(results_dir: Path, config_path: Path) -> None:
+    """仿真清单登记的配置必须就是这份限请求配置：来源路径相同，摘要与文件现状一致。
+
+    仿真期间或两次仿真之间限请求配置被改写，摘要就对不上了。
+    """
+    manifest_path = Path(results_dir) / "run_manifest.json"
+    if not manifest_path.is_file():
+        raise StepFailed(f"仿真没产出 {manifest_path}，无法核对限请求配置")
+    entry = sim_config_of(results_dir)
+    if (Path(entry["path"]) != config_path.resolve()
+            or entry["sha256"] != _sha256_file(config_path)):
+        raise StepFailed(
+            f"仿真清单登记的限请求配置与 {config_path} 对不上：清单记的是 "
+            f"{entry['path']}（摘要 {entry['sha256'][:16]}），文件现状是 "
+            f"{_sha256_file(config_path)[:16]}")
+
+
 def step_e_simulate(
     genesim: Path, config: str | Path, log_dir: Path, *, label: str,
     results_dir: Optional[Path] = None, max_requests: Optional[int] = None,
@@ -1758,9 +2038,10 @@ def step_e_simulate(
     if not config_path.is_absolute():
         config_path = genesim / "conf" / config_path
     if max_requests is not None:
-        # 临时配置放日志目录，不写进 genesim 仓，免得留下一份请求数被改过的副本。
-        config_path = limited_config(config_path, log_dir, max_requests)
-        print(f"    请求数收成 {max_requests}：{config_path.name}")
+        # 临时配置放日志目录下按侧别命名的子目录，不写进 genesim 仓：A/B 两侧的
+        # 源配置同名，放在同一个目录会互相覆盖。
+        config_path = limited_config(config_path, log_dir / f"limited_{label}", max_requests)
+        print(f"    请求数收成 {max_requests}：{config_path.parent.name}/{config_path.name}")
     # sidecar 与磁盘产物不是一套时，仿真跑出来的数字没有意义，先拦下来，
     # 省掉十几分钟的无效仿真。
     verify_sidecar_freshness(genesim, config_path)
@@ -1791,6 +2072,8 @@ def step_e_simulate(
     if not summary_path.is_file():
         raise StepFailed(f"仿真没产出 {summary_path}")
     summary = json.loads(summary_path.read_text())
+    if max_requests is not None:
+        verify_sim_config_snapshot(sim_results, config_path)
     if results_dir is not None:
         if results_dir.exists():
             shutil.rmtree(results_dir)
@@ -1988,24 +2271,475 @@ def ceva_verdict(verdict_path: Path) -> list[str]:
     return [line for line in text.splitlines() if "token 与 baseline" in line]
 
 
-def run_ceva(args: argparse.Namespace, log_dir: Path) -> Path:
-    """CEVA 后端：我方导出 65 图，交给工作区 run_all.sh 编译、仿真并判定。
+@dataclass(frozen=True)
+class CevaRunAssets:
+    """直接 CEVA 在厂商工作区里属于同一个模型的运行资产，路径相对工作区根目录。
 
-    `--num-ceva >= 2` 时改走工作区 run_cascade.sh（设计 4.8）：导出带策略、
-    按核 GC 与 DDR 布局、级联仿真与判定，全在工作区脚本里编排。
+    runner 是单核运行加载的设备程序，step_runner 是级联运行加载的段式设备程序；
+    input_creator 按模型的分词与词嵌入生成输入 token，input_script 是调用它的输入
+    生成脚本（按 RUN_NAME 把输入生成到运行目录；主流程在级联分支启动入口之前直接
+    调它，两个入口脚本在运行中也调它）；baseline_tokens 是判定的 token 基线，
+    它所在运行目录的 inputs 下放着基线用的输入文件；single_core 与 cascade 是单核、
+    级联两个入口脚本，命令行接口与 Llama2 的 run_all.sh、run_cascade.sh 相同。
+    require_token_match 为真时 token 与基线不一致判失败：验收中的模型不能靠告警放行。
     """
+
+    runner: str
+    step_runner: str
+    input_creator: str
+    input_script: str
+    baseline_tokens: str
+    single_core: str
+    cascade: str
+    require_token_match: bool = False
+
+
+# 每个模型一套运行资产，互不共用。Llama2 是厂商工作区的既有资产；Qwen3 的图包由
+# 本仓导出，runner、输入生成器与它的生成脚本、token 基线和入口脚本要由厂商侧按下表的名字提供。
+CEVA_RUN_ASSETS = {
+    "llama2-7b": CevaRunAssets(
+        runner="src/llama_runner/build/Llama2Runner.elf",
+        step_runner="src/llama_runner/build/Llama2StepRunner.elf",
+        input_creator="src/InputBinCreator/main.py",
+        input_script="scripts/03_generate_inputs.sh",
+        baseline_tokens="baseline/results/argmax_results.bin",
+        single_core="run_all.sh", cascade="run_cascade.sh"),
+    "qwen3-32b": CevaRunAssets(
+        runner="src/qwen3_runner/build/Qwen3Runner.elf",
+        step_runner="src/qwen3_runner/build/Qwen3StepRunner.elf",
+        input_creator="src/Qwen3InputBinCreator/main.py",
+        input_script="scripts/03_generate_inputs_qwen3.sh",
+        baseline_tokens="baseline_qwen3/results/argmax_results.bin",
+        single_core="run_all_qwen3.sh", cascade="run_cascade_qwen3.sh",
+        require_token_match=True),
+}
+
+
+# 已核对过属于该模型的运行资产内容摘要。名称对了还不够，内容摘要也要与这里登记的一致：
+# 空文件、别的模型的文件、没核对过的新文件都在导出之前拦下；厂商侧更新了资产，要先核对
+# 再更新这里。Qwen3 的运行资产厂商侧还没有提供，所以没有它的条目。
+CEVA_ASSET_SHA256 = {
+    "llama2-7b": {
+        "runner": "87f0ab56dc9979ce8b73ee1adf56a209d481e36d67d2890d5ad5722f19f942c7",
+        "step_runner": "a3d15e4feb54a4de1c1925fe2654d56f071edb9165234319243524d67b67baef",
+        "input_creator": "3b61eece50b9a8ac2f943bf854179dd26615745547199f54e16b4f32c344290f",
+        "input_script": "bb94ec4227cf299dffeac1e666f9cf549117473dd5ae0f6a1f5a3cf00ee9b525",
+        "baseline_tokens": "9fd59a7b2c86cdad4c0bac5eaf16a75ebb868eeb92e5eef7d60f6c1c1982bcee",
+        "single_core": "3eedd9ac0630a4f893ab8ff676d292827700a09b20bc484ef8810ff3bbb6deeb",
+        "cascade": "c802ae9fee162f508824a232d67f9048b49b0506341e0d5dd3061e17e48c34f0"},
+    "qwen3-32b": {},
+}
+
+# 每个模型的结束符：Llama2 是厂商判定脚本里的 DELIMITER，Qwen3 取模型 generation_config
+# 里的两个（与名字、接口约定一起等厂商确认，Q23）。解码遇到结束符可以提前停止。
+CEVA_EOS_TOKENS = {"llama2-7b": (2,), "qwen3-32b": (151645, 151643)}
+
+# token 文件每个元素的宽度（struct 的格式符）：Llama2 沿用厂商的小端 16 位；Qwen3 的
+# 词表有 151936 个 token，16 位放不下，用小端 32 位（同样等厂商确认，Q23）。
+CEVA_TOKEN_FORMAT = {"llama2-7b": "H", "qwen3-32b": "I"}
+
+# 级联的布局清单里，除了输入目录里的文件只认这两个派生文件，而且必须落在引用它的那一核自己的布局
+# 目录里：embedding_row.bin 是布局从本次运行的词向量里切出的当前 token 那一行（级联驱动每步解码重写），
+# handoff_hidden.bin 是级联驱动在段间交接的隐状态。
+CEVA_LAYOUT_DERIVED = ("embedding_row.bin", "handoff_hidden.bin")
+
+# 直接 CEVA 的运行清单落在日志目录下的这个文件里。
+CEVA_RUN_MANIFEST = "ceva_run_manifest.json"
+
+
+def check_ceva_run_assets(workspace: Path, model: str) -> Dict[str, Dict[str, Any]]:
+    """核对厂商工作区里该模型登记的全部运行资产，返回每样的路径、字节数与内容摘要。
+
+    每样都是非空的普通文件，内容摘要还要与本仓登记的一致。放在导出与任何子进程
+    之前：资产不对时导出图包没有意义，也不能拿别的模型的资产接着往下跑。
+    """
+    import dataclasses
+
+    assets, registered = CEVA_RUN_ASSETS[model], CEVA_ASSET_SHA256[model]
+    entries, problems = {}, []
+    for field in dataclasses.fields(assets):
+        if field.name == "require_token_match":
+            continue
+        path = Path(workspace) / getattr(assets, field.name)
+        if not path.is_file():
+            problems.append(f"{path}：不存在")
+            continue
+        digest, size = _sha256_file(path), path.stat().st_size
+        expected = registered.get(field.name)
+        if size == 0:
+            problems.append(f"{path}：是空文件")
+        elif expected is None:
+            problems.append(f"{path}：本仓没有登记它的内容摘要，不能确认它属于 {model}")
+        elif digest != expected:
+            problems.append(f"{path}：内容摘要 {digest[:16]} 与登记的 {expected[:16]} 不同，"
+                             f"不是核对过的 {model} 资产")
+        entries[field.name] = {"path": str(path), "bytes": size, "sha256": digest}
+    if problems:
+        raise StepFailed(
+            f"直接 CEVA 不能跑 {model}：厂商工作区 {workspace} 缺它的运行资产，或资产"
+            "不可用（未导出图包，未启动厂商流程）：\n    " + "\n    ".join(problems)
+            + "\n"
+            f"图包由本仓按 {model} 导出；runner、输入生成器与它的生成脚本、token 基线与入口脚本"
+            "由厂商侧提供，接口与 Llama2 的同名脚本相同；备齐并核对登记内容摘要后本流程自动接上。")
+    return entries
+
+
+def write_ceva_run_manifest(log_dir: Path, model: str, run_name: str, branch: str,
+                            assets: Dict[str, Dict[str, Any]], bundle: Path,
+                            decode_steps: int, baseline_inputs: Dict[str, str],
+                            layouts: list[str], started_at: float) -> Path:
+    """启动厂商流程之前写下运行清单，返回它的路径。
+
+    清单把这次运行的身份钉在一处：模型、运行名、分支、登记的运行资产的内容摘要、我方
+    图包、启动时刻，按厂商执行约定登记的预期输出数量（请求的 decode 步数加 1 个
+    prompt token）与该模型的结束符，登记基线运行用的输入文件摘要，以及这次运行
+    应当有的布局目录 layouts（单核是 ddr_output，级联每核一个 ddr_core<N>）。输入
+    由登记的输入生成脚本生成：级联分支在启动入口之前由主流程生成，单核分支由入口
+    脚本在运行中生成。运行之后 verify_ceva_run 按清单核对预期的每个布局目录及其
+    消费的输入、输出 token 与判定报告是不是都属于这一次、这一个模型。
+    """
+    path = Path(log_dir) / CEVA_RUN_MANIFEST
+    path.write_text(json.dumps({
+        "model": model, "run_name": run_name, "branch": branch,
+        "started_at": started_at, "assets": assets, "bundle": str(bundle),
+        "expected_tokens": decode_steps + 1,
+        "eos_tokens": list(CEVA_EOS_TOKENS[model]),
+        "token_format": CEVA_TOKEN_FORMAT[model],
+        "input_generation": {"script": assets["input_script"]["path"],
+                             "env": {"RUN_NAME": run_name},
+                             "before_launch": branch == "cascade"},
+        "baseline_inputs": baseline_inputs, "layouts": layouts},
+        indent=2, ensure_ascii=False))
+    return path
+
+
+def _ceva_input_problem(path: Path) -> Optional[str]:
+    """一个输入文件的结构要求：不是软链、是普通文件、字节数大于零。不满足时返回说明。"""
+    if path.is_symlink():
+        return f"{path} 是软链"
+    if not path.is_file():
+        return f"{path} 不存在或不是普通文件"
+    if path.stat().st_size == 0:
+        return f"{path} 是空文件"
+    return None
+
+
+def _ceva_input_problems(inputs: Path) -> list[str]:
+    """一个输入目录的结构问题：目录本身或其中任何一项是软链，或有文件不满足输入文件的结构要求。"""
+    inputs = Path(inputs)
+    if inputs.is_symlink() or not inputs.is_dir():
+        return [f"{inputs} 是软链或不是普通目录"]
+    return [problem for path in sorted(inputs.rglob("*"))
+            if not (path.is_dir() and not path.is_symlink())
+            and (problem := _ceva_input_problem(path))]
+
+
+def _ceva_input_digests(inputs: Path, what: str) -> Dict[str, str]:
+    """一个输入目录下每个文件的内容摘要，键是相对该目录的路径。
+
+    先验结构再算摘要：目录本身与其中每一项（子目录也算）都要是非空的普通文件或普通
+    目录，任何一项不满足就带着 what 指明的来历抛错。
+    """
+    problems = _ceva_input_problems(inputs)
+    if problems:
+        raise StepFailed(f"{what}的结构不合格，输入必须是非空的普通文件：\n    "
+                         + "\n    ".join(problems))
+    inputs = Path(inputs)
+    return {str(path.relative_to(inputs)): _sha256_file(path)
+            for path in sorted(inputs.rglob("*")) if path.is_file()}
+
+
+def _ceva_require_baseline_inputs(baseline_inputs: Dict[str, str]) -> None:
+    """登记基线运行用的输入至少要有输入 token 的 hidden_states.bin：本次运行的输入全靠它当参照。"""
+    if "hidden_states.bin" not in baseline_inputs:
+        raise StepFailed(
+            f"登记基线运行用的输入里没有 hidden_states.bin（共 {len(baseline_inputs)} 个文件），"
+            "绑定不了本次运行的输入")
+
+
+def generate_ceva_inputs(workspace: Path, run_name: str, script: Path,
+                         baseline_inputs: Dict[str, str], log_dir: Path) -> None:
+    """级联分支启动入口之前，用登记的输入生成脚本为本次运行生成输入，并与登记基线的输入比摘要。
+
+    入口脚本在运行目录没有输入、而归档运行 runs/ours_e2e 有输入时，会把那份输入
+    软链进来，不调用输入生成器。这里先按入口脚本自己的生成方式把输入生成到本次
+    运行的目录，入口见到输入已存在就只认这一份。运行目录的 inputs 已经是软链时
+    直接失败：生成脚本会在它指向的目录里删掉旧的输出再写，不能让它写进别的运行。生成
+    的输入要成套：outputs 是普通目录，里面没有软链和空文件，文件集合与基线完全相同。
+    """
+    _ceva_require_baseline_inputs(baseline_inputs)
+    inputs = Path(workspace) / "runs" / run_name / "inputs"
+    if inputs.is_symlink():
+        raise StepFailed(
+            f"runs/{run_name}/inputs 是软链（指到 {os.readlink(inputs)}）：别的运行的输入不能当作"
+            "本次运行的输入，输入生成脚本也不能写进它指向的目录。换一个运行名，或先把这个软链移走")
+    _run(["bash", str(script)], cwd=workspace, log_path=log_dir / "ceva_inputs.log",
+         env={"RUN_NAME": run_name})
+    outputs = inputs / "outputs"
+    if outputs.is_symlink() or not outputs.is_dir():
+        raise StepFailed(
+            f"输入生成脚本没有在 runs/{run_name}/inputs 下生成 outputs 目录，或它是软链：{outputs}"
+            f"\n    生成日志：{log_dir / 'ceva_inputs.log'}")
+    generated = _ceva_input_digests(outputs, "输入生成脚本落下的 inputs/outputs 目录")
+    if generated != baseline_inputs:
+        differing = sorted(name for name in set(generated) | set(baseline_inputs)
+                           if generated.get(name) != baseline_inputs.get(name))
+        raise StepFailed(
+            "登记的输入生成脚本为本次运行生成的输入与登记基线运行的输入不一致，没有启动级联入口：\n    "
+            + "\n    ".join(differing) + f"\n    生成日志：{log_dir / 'ceva_inputs.log'}")
+
+
+def _ceva_tokens(path: Path, fmt: str) -> list[int]:
+    """按登记的元素宽度读 CEVA 流程的 token 文件（小端），文件不存在时返回空列表。"""
+    data = path.read_bytes() if path.is_file() else b""
+    width = struct.calcsize(fmt)
+    return list(struct.unpack(f"<{len(data) // width}{fmt}", data[: len(data) // width * width]))
+
+
+def _ceva_fresh(path: Path, since: float) -> bool:
+    """文件存在，且修改时间不早于本次运行的启动时刻（留 1 毫秒容差）。"""
+    return path.is_file() and path.stat().st_mtime >= since - 1e-3
+
+
+def _ceva_loaded_runner(record: Path, cascade: bool) -> Tuple[Optional[str], Optional[str]]:
+    """从运行记录里取出实际加载的 runner：它的路径与内容摘要，取不到的那一项是 None。
+
+    单核的记录是厂商运行记录里的 ELF= 那一行，摘要现算；级联的记录是级联驱动
+    加载时写下的 results/step_runner.json，摘要取加载时的那一个。
+    """
+    if not record.is_file():
+        return None, None
+    if not cascade:
+        found = re.search(r"^ELF=(\S+)", record.read_text(), re.M)
+        loaded = found.group(1) if found else None
+        return loaded, (_sha256_file(Path(loaded))
+                        if loaded and Path(loaded).is_file() else None)
+    entry = json.loads(record.read_text())
+    return entry.get("path"), entry.get("sha256")
+
+
+def _ceva_layout_category(path: Path, outputs: Path, layout_dir: Path,
+                          cascade: bool) -> str:
+    """布局清单里一条 input_file 的类别：输入目录里的文件、级联本核布局目录里的派生文件，或别处的文件。"""
+    if path.is_relative_to(outputs):
+        return "input"
+    if cascade and path.parent == layout_dir and path.name in CEVA_LAYOUT_DERIVED:
+        return "derived"
+    return "foreign"
+
+
+def verify_ceva_run(manifest_path: Path, workspace: Path,
+                    verdict_path: Path) -> Dict[str, Any]:
+    """厂商流程跑完后按运行清单核对这次运行，结果补记进清单后返回。
+
+    单核与级联走同一份核对：登记的运行资产的内容摘要与启动时相同；判定报告与输出
+    token 文件都是本次运行写出的；输出 token 的数量等于登记的预期（请求的 decode
+    步数加 1 个 prompt token），以结束符提前停止的可以少，结束符必须唯一且在末尾，
+    并与运行自己的进度记录对得上；输出 token 与登记的基线逐个一致，验收中的模型
+    不一致就失败；启动时登记的每个布局目录都要在（级联多出的核心目录也不行），
+    每份布局清单消费的每个文件都逐条归类：输入目录 inputs/outputs 里的必须是本次
+    运行写出的非空普通文件、不经过软链、内容与登记基线运行的输入相同，级联只在本核
+    的布局目录里认两个派生文件（也要是本次运行写出的非空普通文件），其余路径一律
+    拒绝；实际加载的 runner 的内容摘要与登记的那一份相同（单核看运行记录，级联看
+    级联驱动的加载记录）。
+    """
+    manifest = json.loads(Path(manifest_path).read_text())
+    started = manifest["started_at"]
+    run_dir = Path(workspace) / "runs" / manifest["run_name"]
+    cascade = manifest["branch"] == "cascade"
+    if not verdict_path.is_file():
+        raise StepFailed(f"没有判定报告 {verdict_path}")
+    ceva_verdict(verdict_path)
+    problems = []
+    # 1. 登记的运行资产内容摘要与启动时相同
+    for name, entry in manifest["assets"].items():
+        if (not Path(entry["path"]).is_file()
+                or _sha256_file(Path(entry["path"])) != entry["sha256"]):
+            problems.append(f"运行期间 {name} 的内容变了：{entry['path']}")
+    # 2. 判定报告与输出 token 文件都是本次运行写出的，同名旧运行留下的不算
+    if not _ceva_fresh(verdict_path, started):
+        problems.append(f"判定报告 {verdict_path} 早于本次运行的启动时刻，"
+                        "是旧运行留下的陈旧报告")
+    output = run_dir / "run" / "argmax_results.bin"
+    if not _ceva_fresh(output, started):
+        problems.append(f"输出 token 文件 {output} 不存在或早于本次运行的启动时刻，"
+                        "不是本次运行写出的")
+    # 3. 输出 token 的数量与结束符：与厂商判定用的是同一条约定
+    tokens = _ceva_tokens(output, manifest["token_format"])
+    baseline = _ceva_tokens(Path(manifest["assets"]["baseline_tokens"]["path"]),
+                           manifest["token_format"])
+    expected, eos = manifest["expected_tokens"], set(manifest["eos_tokens"])
+    ends = [index for index, token in enumerate(tokens) if token in eos]
+    closed = ends == [len(tokens) - 1]
+    complete = len(tokens) == expected or (closed and len(tokens) < expected)
+    if ends and not closed:
+        problems.append(f"输出 token 里的结束符必须唯一且位于末尾：出现在下标 {ends}，"
+                        f"共 {len(tokens)} 个 token")
+    elif not complete:
+        problems.append(f"输出 token {len(tokens)} 个，与预期的 {expected} 个"
+                        f"（请求 {expected - 1} 步 decode 加 1 个 prompt token）不符")
+    # 4. 输出与运行自己的进度记录对得上：单核是运行记录里的 decode 步数，级联是 head 段数
+    if cascade:
+        state = run_dir / "results" / "state.json"
+        heads = None
+        if state.is_file():
+            try:
+                done = json.loads(state.read_text())["done"]
+            except (ValueError, KeyError):
+                done = None
+            if isinstance(done, dict):
+                heads = {int(m.group(1)) for name in done
+                         if (m := re.match(r"^head:(\d+)", name))}
+        if heads is None or len(heads) != len(tokens):
+            problems.append("级联进度记录 results/state.json 里的 head 段数"
+                            "与输出 token 数对不上")
+    else:
+        info = run_dir / "run" / "run_info.txt"
+        steps = re.search(r"STEPS=(\d+)", info.read_text() if info.is_file() else "")
+        if steps is None or int(steps.group(1)) != expected - 1:
+            problems.append(f"单核运行记录里的 decode 步数与请求的 {expected - 1} 步对不上")
+    # 5. 数量完整的输出才与登记的基线逐个比；验收中的模型不一致就失败
+    match = (complete and len(baseline) >= len(tokens)
+             and tokens == baseline[:len(tokens)])
+    if (complete and not match
+            and CEVA_RUN_ASSETS[manifest["model"]].require_token_match):
+        problems.append(f"输出 token {tokens[:8]} 与登记的基线 "
+                        f"{baseline[:len(tokens)][:8]} 不一致")
+    # 6. 输入：按启动时登记的预期布局目录逐核、逐条核对，全部对上了才往下走
+    outputs = run_dir / "inputs" / "outputs"
+    if (run_dir / "inputs").is_symlink():
+        problems.append(f"运行目录的 inputs 是软链（指到 {os.readlink(run_dir / 'inputs')}），"
+                        "别的运行的输入不能当作本次运行的输入")
+    # 输入目录整体的结构要求与启动前相同：目录与其中每一项都不是软链，文件都是非空的普通文件。
+    problems.extend(f"{problem}，不是本次运行要消费的输入"
+                    for problem in _ceva_input_problems(outputs))
+    layouts = manifest["layouts"]
+    layout_dirs = []
+    for name in layouts:
+        layout_dir = run_dir / name
+        if layout_dir.is_symlink():
+            problems.append(f"预期的布局目录 {layout_dir} 是软链（指到 {os.readlink(layout_dir)}）")
+        elif not layout_dir.is_dir():
+            problems.append(f"预期的布局目录 {layout_dir} 不存在，它的布局输入清单无从核对")
+        else:
+            layout_dirs.append(layout_dir)
+    if cascade:
+        # 检查范围只由清单登记的预期核集合决定：核心目录少一个不行，多出来一个也不行。
+        for path in sorted(run_dir.glob("ddr_core[0-9]*")):
+            if path.name not in layouts:
+                problems.append(f"运行目录里有预期之外的核心目录 {path}（预期 {layouts}）")
+    # 每份清单逐条核对：同一路径出现在别的核的清单里要按那份清单重新归类，派生文件只认本核目录里的。
+    checked, consumed, hidden = set(), set(), outputs / "hidden_states.bin"
+    for layout_dir in layout_dirs:
+        inputs_map = layout_dir / "inputs_map.ini"
+        if not inputs_map.is_file():
+            problems.append(f"没有布局输入清单 {inputs_map}")
+            continue
+        # 按布局里写的原样取路径，不解析软链：解析之后，运行目录里指向别处的软链会被当成运行目录自己的文件。
+        for name in re.findall(r"^input_file=(\S+)\s*$", inputs_map.read_text(), re.M):
+            path = Path(name)
+            if (layout_dir, path) in checked:
+                continue
+            checked.add((layout_dir, path))
+            consumed.add(path)
+            category = _ceva_layout_category(path, outputs, layout_dir, cascade)
+            if category == "foreign":
+                problems.append(f"布局 {inputs_map} 引用的输入 {path} 不是本次运行生成的 inputs/outputs 里的文件，"
+                                "也不是本核布局目录里的派生文件")
+                continue
+            structure = _ceva_input_problem(path)
+            if structure:
+                problems.append(f"{structure}，不是本次运行{'写出' if category == 'derived' else '要消费'}的"
+                                f"{'派生文件' if category == 'derived' else '输入'}")
+            elif not _ceva_fresh(path, started):
+                problems.append(f"布局派生文件 {path} 早于本次运行的启动时刻，不是本次运行写出的"
+                                if category == "derived" else
+                                f"输入文件 {path} 早于本次运行的启动时刻，不是本次运行生成的")
+            elif category == "input" and (
+                    manifest["baseline_inputs"].get(str(path.relative_to(outputs))) != _sha256_file(path)):
+                problems.append(f"输入文件 {path} 与登记基线运行的输入 {path.relative_to(outputs)} 不同，"
+                                "不是这次要跑的输入")
+    if hidden not in consumed:
+        problems.append("DDR 布局引用的输入 token 不是本次运行生成的 hidden_states.bin")
+    # 同一个输入文件的同一个问题会在整目录检查和每核的清单里各报一次，只留一条。
+    problems = list(dict.fromkeys(problems))
+    # 7. 实际加载的 runner 按内容摘要与登记的那一份比，不比路径
+    asset = "step_runner" if cascade else "runner"
+    label = "级联实际加载的段式 runner " if cascade else "单核仿真加载的 runner "
+    record = run_dir / ("results/step_runner.json" if cascade else "run/run_info.txt")
+    loaded, digest = _ceva_loaded_runner(record, cascade)
+    if loaded is None:
+        problems.append(f"{label}没有留下记录（{record.name}）")
+    elif digest != manifest["assets"][asset]["sha256"]:
+        problems.append(f"{label}不是登记的那一个：{loaded}")
+    if problems:
+        raise StepFailed("直接 CEVA 的运行清单核对不通过（"
+                         f"{manifest_path}）：\n    " + "\n    ".join(problems))
+    bundle_json = Path(manifest["bundle"]) / "bundle.json"
+    manifest |= {
+        "bundle": {"path": manifest["bundle"], "manifest_sha256": _sha256_file(bundle_json)},
+        "verdict": {"path": str(verdict_path), "sha256": _sha256_file(verdict_path)},
+        "input_tokens": {"path": str(hidden), "sha256": _sha256_file(hidden)},
+        "output_tokens": {"path": str(output), "sha256": _sha256_file(output),
+                          "count": len(tokens)},
+        "token_match": match,
+        "runner_used": {"path": loaded, "sha256": digest}}
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
+    return manifest
+
+
+def ceva_argument_problem(args: argparse.Namespace) -> Optional[str]:
+    """CEVA 后端的参数检查，返回第一条不合法的说明，全部合法时返回 None。
+
+    命令行入口与外壳脚本共用这一处：外壳脚本据此决定要不要启动主流程。顺序是运行名、
+    代价来源、decode 步数、核数与级联策略（后者引用 contracts/ceva.py 的契约）。
+    """
+    if not args.run_name:
+        return "--backend ceva 需要 --run-name"
+    if getattr(args, "cost_source", "pimmlir") == "phase":
+        return ("--cost-source phase 只在 genesim 后端生效；CEVA 后端走厂商 GC 与仿真，"
+                "没有 genesim 代价通道。")
+    if args.decode_steps < 1:
+        return "CEVA 全流程至少需要 1 步 decode"
+    return ceva_core_problem(args.num_ceva, args.strategy)
+
+
+def run_ceva(args: argparse.Namespace, log_dir: Path) -> Path:
+    """CEVA 后端：我方导出当前模型的全部子图，交给工作区的入口脚本编译、仿真并判定。
+
+    模型名贯穿三处：图包按它导出（几何取自模型 config），运行资产按它选
+    （CEVA_RUN_ASSETS，导出之前核对非空且内容摘要与登记的一致），token 按它的
+    基线判定。单核与级联共用同一份运行清单：启动前写下预期输出数量，跑完后核对
+    判定报告、输出 token、输入与实际加载的 runner 都属于这次运行。输入由登记的输入
+    生成脚本生成：级联分支在启动入口之前由主流程生成并核对成套（否则入口会软链复用
+    归档运行的输入），单核分支由入口脚本在运行中生成。运行后逐条核对布局清单的消费
+    路径：输入目录里的文件要与登记基线用的输入相同，级联只认本核布局目录里的两个派生
+    文件，其余路径一律拒绝。
+
+    核数与级联策略先按 CEVA_CORES 核对（单核 1 配 single，级联 2 配 pp2 或 tp2），再去读
+    运行资产，非法的取值不会等到导出之后才失败。`--num-ceva 2` 时改走工作区的级联
+    入口脚本（Llama2 是 run_cascade.sh，设计 4.8）：导出带策略、
+    按核 GC 与 DDR 布局、级联仿真与判定，全在工作区脚本里编排；蓝图、级联驱动
+    与评估经 PIM_COMPILER_ROOT 用本仓的代码，与导出图包的是同一份。
+    """
+    num_ceva = getattr(args, "num_ceva", 1)
+    strategy = getattr(args, "strategy", "single")
+    problem = ceva_core_problem(num_ceva, strategy)
+    if problem:
+        raise ValueError(problem)
+    model = getattr(args, "model", _DEFAULT_MODEL)
     workspace = ceva_workspace()
+    assets = check_ceva_run_assets(workspace, model)
     if getattr(args, "skip_simulation", False):
         # 该开关只在 genesim 分支生效；CEVA 分支曾静默忽略，容易让人误以为没有仿真。
         raise StepFailed("CEVA 后端不支持 --skip-simulation；要只到蓝图请用 --dry-run")
     bundle = workspace / "bundles" / args.run_name
     verdict_path = workspace / "runs" / args.run_name / "results" / "verdict.txt"
-    num_ceva = getattr(args, "num_ceva", 1)
-    strategy = getattr(args, "strategy", "single")
     dry_run = getattr(args, "dry_run", False)
-    if num_ceva >= 2:
-        print(f"\n[级联 1/3] 图编译器按策略导出 {strategy} bundle（{num_ceva} 核）")
-        _run([sys.executable, "scripts/export_gml.py",
+    if num_ceva > 1:
+        print(f"\n[级联 1/3] 图编译器按 {model} 与策略导出 {strategy} bundle"
+              f"（{num_ceva} 核）")
+        _run([sys.executable, "scripts/export_gml.py", *_model_args(args),
               "--ceva-reference", str(ceva_reference_dir()), "--use-opcompiler",
               "--out-dir", str(bundle), "--num-ceva", str(num_ceva),
               "--strategy", strategy],
@@ -2016,34 +2750,59 @@ def run_ceva(args: argparse.Namespace, log_dir: Path) -> Path:
         _run([sys.executable, "scripts/verify_gml_artifact.py", str(manifest.parent),
               "--ceva-manifest", str(manifest)],
              cwd=_REPO_ROOT, log_path=log_dir / "ceva_cascade_manifest.log")
-        print(f"\n[级联 3/3] {num_ceva} CEVA、策略 {strategy}：run_cascade.sh 编排全流程")
-        cmd = ["bash", "run_cascade.sh", "-n", args.run_name,
+        print(f"\n[级联 3/3] {num_ceva} CEVA、策略 {strategy}：{assets['cascade']['path']}"
+              " 编排全流程")
+        cmd = ["bash", CEVA_RUN_ASSETS[model].cascade, "-n", args.run_name,
                "--cores", str(num_ceva), "--strategy", strategy,
                "--steps", str(args.decode_steps),
                "--token-check", args.token_check]
-        if dry_run:
-            cmd.append("--dry-run")
         if getattr(args, "fresh", False):
             cmd.append("--fresh")
-        _run(cmd, cwd=workspace, log_path=log_dir / "ceva_cascade.log")
-        if not dry_run:                      # 干跑到蓝图为止，没有判定报告
-            for line in ceva_verdict(verdict_path):
-                print(f"    {line.strip()}")
-        return verdict_path
-    print("\n[1] 图编译器导出 65 张 CEVA 子图（厂商反量化权重作 checkpoint，bin 全部我方生成）")
-    _run([sys.executable, "scripts/export_gml.py", "--ceva-reference", str(ceva_reference_dir()),
-          "--use-opcompiler", "--out-dir", str(bundle)],
-         cwd=_REPO_ROOT, log_path=log_dir / "ceva_export.log")
-    print("\n[2] 清单校验（全部文件由我方生成，尺寸与摘要一致）")
-    _run([sys.executable, "scripts/verify_gml_artifact.py", str(bundle),
-          "--ceva-manifest", str(bundle / "bundle.json")],
-         cwd=_REPO_ROOT, log_path=log_dir / "ceva_manifest.log")
-    print("\n[3] 厂商 GC → DDR 布局 → CEVA 仿真 → token 判定")
-    _run(["bash", "run_all.sh", "-n", args.run_name, "--gml-bundle", str(bundle),
-          "-s", str(args.decode_steps), "--token-check", args.token_check],
-         cwd=workspace, log_path=log_dir / "ceva_run_all.log")
-    for line in ceva_verdict(verdict_path):
-        print(f"    {line.strip()}")
+        # 入口脚本缺省到另一份编译器仓里启动级联驱动、拿 runs/ours_e2e 的输出当判定基线；
+        # 指到本仓与登记的基线，加载记录才是这一份驱动写的，判定与清单比的才是同一份基线。
+        env = {"PIM_COMPILER_ROOT": str(_REPO_ROOT),
+               "BASE_RUN": str(Path(assets["baseline_tokens"]["path"]).parents[1])}
+        branch, log_name = "cascade", "ceva_cascade.log"
+    else:
+        print(f"\n[1] 图编译器按 {model} 导出整包 CEVA 子图（bin 全部我方生成）")
+        _run([sys.executable, "scripts/export_gml.py", *_model_args(args),
+              "--ceva-reference", str(ceva_reference_dir()),
+              "--use-opcompiler", "--out-dir", str(bundle)],
+             cwd=_REPO_ROOT, log_path=log_dir / "ceva_export.log")
+        print("\n[2] 清单校验（全部文件由我方生成，尺寸与摘要一致）")
+        _run([sys.executable, "scripts/verify_gml_artifact.py", str(bundle),
+              "--ceva-manifest", str(bundle / "bundle.json")],
+             cwd=_REPO_ROOT, log_path=log_dir / "ceva_manifest.log")
+        print(f"\n[3] 厂商 GC → DDR 布局 → CEVA 仿真 → token 判定"
+              f"（{assets['single_core']['path']}）")
+        cmd = ["bash", CEVA_RUN_ASSETS[model].single_core, "-n", args.run_name,
+               "--gml-bundle", str(bundle),
+               "-s", str(args.decode_steps), "--token-check", args.token_check]
+        env = None
+        branch, log_name = "single_core", "ceva_run_all.log"
+    if dry_run:
+        cmd.append("--dry-run")
+    started = time.time()
+    # 登记基线运行用的输入文件：布局消费的输入要与它们逐个相同。
+    baseline = Path(assets["baseline_tokens"]["path"]).parents[1] / "inputs"
+    baseline_inputs = _ceva_input_digests(baseline, "登记基线运行用的输入目录")
+    _ceva_require_baseline_inputs(baseline_inputs)
+    # 级联入口在运行目录没有输入时会软链归档运行的输入；干跑也会走到入口的这一步，所以都先生成。
+    if branch == "cascade":
+        generate_ceva_inputs(workspace, args.run_name, Path(assets["input_script"]["path"]),
+                             baseline_inputs, log_dir)
+    # 预期的布局目录由请求的核数定下来并登记进清单：级联每核一个，单核只有 ddr_output。
+    layouts = ([f"ddr_core{core}" for core in range(num_ceva)] if branch == "cascade"
+               else ["ddr_output"])
+    manifest_path = write_ceva_run_manifest(
+        log_dir, model, args.run_name, branch, assets, bundle, args.decode_steps,
+        baseline_inputs, layouts, started)
+    _run(cmd, cwd=workspace, log_path=log_dir / log_name, env=env)
+    if not dry_run:
+        # 干跑到蓝图为止，没有判定报告；其余情况判定报告必须对得上这次运行的清单。
+        verify_ceva_run(manifest_path, workspace, verdict_path)
+        for line in ceva_verdict(verdict_path):
+            print(f"    {line.strip()}")
     return verdict_path
 
 
@@ -2499,7 +3258,8 @@ def parse_args() -> argparse.Namespace:
                         help=("模型名，缺省 llama2-7b。产物文件名与目录由它派生"
                               "（文件名里把连字符换成下划线），模型目录按它从 "
                               "paths.json 取；qwen3-32b 要显式给 --num-stages"
-                              "（缺省的 4 对它不合法，64 台 DPU 上合法取值 8、16、32、64）"))
+                              "（缺省的 4 对它不合法，64 台 DPU 上合法取值 8、16、32、64）。"
+                              "--backend ceva 要厂商工作区备齐该模型的运行资产"))
     parser.add_argument("--run-name", default=None,
                         help="CEVA 后端的实验名，包与运行目录都按它命名")
     parser.add_argument("--token-check", choices=("strict", "warn"), default="warn",
@@ -2507,9 +3267,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--decode-steps", type=int, default=10,
                         help="CEVA 后端的 decode 步数，至少 1（厂商基线为 10）")
     parser.add_argument("--num-ceva", type=int, default=1,
-                        help="CEVA 级联核数，默认 1（单核路径不变）")
+                        help="CEVA 核数，默认 1：1 是单核，配 --strategy single；2 是级联，配 pp2 或 tp2；"
+                             "现在只支持这两种")
     parser.add_argument("--strategy", choices=("single", "pp2", "tp2"),
-                        default="single", help="CEVA 级联切分策略")
+                        default="single", help="CEVA 级联切分策略，要和 --num-ceva 相配")
     parser.add_argument("--fresh", action="store_true",
                         help="级联仿真忽略断点状态重跑（保留已编译 GML）")
     parser.add_argument("--dry-run", action="store_true",
@@ -2567,7 +3328,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-simulation", action="store_true",
                         help="只验证到 sidecar，不跑仿真（几分钟 vs 十几分钟）")
     parser.add_argument("--ab-compare", action="store_true",
-                        help="额外跑一次关掉本地分片形状的对照，输出比值")
+                        help="额外按模型级全局形状（每段首台 DPU 算整个算子）编译并"
+                             "仿真一次，输出比值；请求的段数放不下时自动改试更大的"
+                             "合法段数，主流程不变")
+    parser.add_argument("--ab-num-stages", type=int, default=None, metavar="N",
+                        help="A/B 对照显式使用的流水段数：须配 --ab-compare，是能整除 "
+                             "--num-dpus 的正整数；放不下时直接失败，不改试别的段数")
     parser.add_argument("--log-dir", default=None,
                         help="日志目录，默认 <repo>/test-results/full-pipeline")
     parser.add_argument(
@@ -2591,6 +3357,8 @@ def parse_args() -> argparse.Namespace:
                              "phase=厂商 GS 编译 phase 级实测（需 vendor phase sidecar）")
     parser.add_argument("--phase-run-name", default=None,
                         help="phase 链路的厂商编译运行名（bundle 与运行目录按它命名）")
+    parser.add_argument("--ceva-max-seq", type=int, default=1024,
+                        help="phase 链路 P1 的 CEVA 编译窗口，默认 1024")
     parser.add_argument("--vendor-compile", action="store_true",
                         help="phase 链路在厂商工作区跑 GC+L2A 采集（不进设备仿真；"
                              "默认编 decode+prompt 双档）")
@@ -2651,17 +3419,16 @@ def main() -> int:
               " vendor phase sidecar，两侧代价源不一致的比值不可解释。",
               file=sys.stderr)
         return 2
+    if args.ab_num_stages is not None:
+        problem = (stage_count_problem("--ab-num-stages", args.ab_num_stages, args.num_dpus)
+                   or (None if args.ab_compare else "--ab-num-stages 只与 --ab-compare 一起使用"))
+        if problem:
+            print(f"错误: {problem}", file=sys.stderr)
+            return 2
     if args.backend == "ceva":
-        if not args.run_name:
-            print("错误: --backend ceva 需要 --run-name", file=sys.stderr)
-            return 2
-        if getattr(args, "cost_source", "pimmlir") == "phase":
-            print("错误: --cost-source phase 只在 genesim 后端生效；"
-                  "CEVA 后端走厂商 GC 与仿真，没有 genesim 代价通道。",
-                  file=sys.stderr)
-            return 2
-        if args.decode_steps < 1:
-            print("错误: CEVA 全流程至少需要 1 步 decode", file=sys.stderr)
+        problem = ceva_argument_problem(args)
+        if problem:
+            print(f"错误: {problem}", file=sys.stderr)
             return 2
         log_dir = Path(args.log_dir) if args.log_dir else _REPO_ROOT / "test-results" / f"ceva-{args.run_name}"
         # 入口处归一为绝对路径：下游 ceva_sim_config/trace 写入按各自基准拼
@@ -2675,17 +3442,21 @@ def main() -> int:
         except StepFailed as exc:
             print(f"\n失败: {exc}", file=sys.stderr)
             return 1
-        print("\nCEVA 全流程通过：图编译 → 算子编译 → GML/bin 生成 → 厂商 GC → CEVA 仿真")
         # 告警档的 PASS 只说明仿真正常，token 是否与基线一致要单独报。
         matched = bool(token_lines) and all(line.lstrip().startswith("[PASS]")
                                             for line in token_lines)
+        if not matched and CEVA_RUN_ASSETS[args.model].require_token_match:
+            print(f"\n失败: {args.model} 的 token 与厂商基线不一致，不能判为通过。"
+                  f"判定报告: {verdict_path}", file=sys.stderr)
+            return 1
+        print("\nCEVA 全流程通过：图编译 → 算子编译 → GML/bin 生成 → 厂商 GC → CEVA 仿真")
         print("token 对拍：通过（与厂商基线逐个一致）" if matched
               else "token 对拍：告警（与厂商基线不一致，见判定报告）")
         print(f"判定报告: {verdict_path}")
         return 0
-    if args.num_dpus % args.num_stages:
-        print(f"错误: num_stages={args.num_stages} 不能整除 num_dpus={args.num_dpus}",
-              file=sys.stderr)
+    problem = stage_count_problem("--num-stages", args.num_stages, args.num_dpus)
+    if problem:
+        print(f"错误: {problem}", file=sys.stderr)
         return 2
     if args.replicas <= 0:
         print("错误: --replicas 必须为正", file=sys.stderr)
@@ -2786,20 +3557,56 @@ def main() -> int:
         # 执行策略作为统一编译输入（R25-03）：本轮流水的执行策略含逐槽态
         # （--pipeline-overlap 的开态 / --weight-reuse 的关态）时，导出
         # 带逐槽编译，与各档仿真配置选择同一策略。
-        placement = step_bcd_export(
-            args.num_stages, args.num_dpus, log_dir, plan_path=plan_path,
+        export_kwargs = dict(
             batch_sizes=batches, max_seq=max_seq, replicas=args.replicas,
             kv_head_pin=args.kv_head_pin,
             per_slot_prefill=bool(
                 args.pipeline_overlap
                 or getattr(args, "weight_reuse", False)),
-            profile=profile_path,
-            models_dir=models_dir, ir_path=ir_path,
-        )
+            profile=profile_path, ir_path=ir_path)
+        # A/B 对照的全局形状侧先导出：放不放得下由导出里的内存规划判定（预算不变），
+        # 请求的段数放不下时自动改试更大的合法段数，显式点名段数时不改试。
+        ab_candidates = ab_stage_candidates(args, model_dir) if args.ab_compare else []
+        ab_stages, ab_global_placement, ab_reason = None, None, None
+        if ab_candidates and plan_path is not None:
+            ab_stages, ab_global_placement, ab_reason = step_ab_global_export(
+                ab_candidates, plan_path, args, log_dir, export_kwargs)
+        placement = step_bcd_export(
+            args.num_stages, args.num_dpus, log_dir, plan_path=plan_path,
+            models_dir=models_dir, **export_kwargs)
+        if ab_candidates and plan_path is None:
+            # 不带方案导出时没有现成的核映射：全局侧排在主流程导出之后，从放置里取。
+            ab_stages, ab_global_placement, ab_reason = step_ab_global_export(
+                ab_candidates, placement, args, log_dir, export_kwargs)
+        # A/B 对照的全局形状侧与本地侧出自同一轮编译：每段只用该段首台 DPU 的核，
+        # 算子按模型级全局形状编译。genesim 的正式运行只接受“执行形状等于编译器
+        # 产物的本地分片”，全局形状要有自己的编译产物，不能拿本地分片的产物
+        # 关掉 use_compiler_local_shapes 去跑。
+        ab_local_log = None
+        ab_local_placement = placement
+        if ab_global_placement is not None:
+            if ab_stages != args.num_stages:
+                # 全局形状在请求的段数放不下：对照改在更大的段数上做，本地侧也按它另导出。
+                ab_local_log = log_dir / "ab-local"
+                ab_local_log.mkdir(parents=True, exist_ok=True)
+                ab_local_plan = None if args.no_pu_mapping else step_zero_pu_mapping(
+                    genesim, ir_path, ab_stages, args.num_dpus, ab_local_log,
+                    replicas=args.replicas, sim_config=sim_config,
+                    out_dir=ab_local_log / "models")
+                ab_local_placement = step_bcd_export(
+                    ab_stages, args.num_dpus, ab_local_log, plan_path=ab_local_plan,
+                    models_dir=ab_local_log / "models", **export_kwargs)
+            verify_ab_same_origin(ab_local_placement, ab_global_placement)
         # 精化放在放置导出之后：融合清单随放置 sidecar 一起去，先跑就没有它。
         pimir_ir = step_a2_refine_pimir_ir(
             genesim, ir_path, log_dir, placement=placement,
             models_dir=models_dir)
+        ab_pimir_ir = pimir_ir
+        if ab_local_log is not None:
+            # 对照两侧共用按对照本地侧放置精化的 IR；主流程那一份按主流程的放置精化。
+            ab_pimir_ir = step_a2_refine_pimir_ir(
+                genesim, ir_path, ab_local_log, placement=ab_local_placement,
+                models_dir=ab_local_log / "models")
 
         # phase 态的 P1-P3 先于任何成功返回（round07 问题3）：--skip-simulation
         # 的契约是「只验证到 sidecar，不跑仿真」，编译与数据采集必须完成，
@@ -2849,39 +3656,107 @@ def main() -> int:
             # E'：临时 conf 增设 vendor_phase_file（沿用「临时配置放日志目录」约定）。
             config_path = _phase_sim_config(config_path, log_dir / "ceva-config",
                                             phase_steps[0])
-        # 仿真结果副本目录同样只有缺省模型用不带模型名的那个。
-        results_copy = (Path("/tmp/full_pipeline_pimir") if args.model == _DEFAULT_MODEL
-                        else Path(f"/tmp/full_pipeline_pimir_{_ACTIVE_STEM}"))
+        # A/B 两侧共用对照本地侧这一轮精化的 IR 与同一份场景配置，只换放置文件与输出
+        # 目录：硬件、轨迹与调度参数同源，比值才只反映形状口径的差别。
+        ab_local_config, ab_config = None, None
+        if ab_global_placement is not None:
+            ab_local_config = config_path
+            if ab_local_log is not None:
+                ab_local_config = ceva_sim_config(
+                    config_path, ab_local_log / "ceva-config", ab_local_placement,
+                    ir_path=ab_pimir_ir, results_dir=work_dir / "results_ab_local",
+                    pim_traces_dir=work_dir / "pim_traces_ab_local")
+            ab_config = ceva_sim_config(
+                ab_local_config, log_dir / "ab-config", ab_global_placement,
+                results_dir=work_dir / "results_global",
+                pim_traces_dir=work_dir / "pim_traces_global")
+            # 任一侧跑不了都在仿真之前失败，不先花几小时跑另一侧。
+            verify_sim_config_accepted(genesim, ab_local_config, "A/B 对照的本地侧")
+            verify_sim_config_accepted(genesim, ab_config, "A/B 对照的全局侧")
         main_summary = step_e_simulate(
             genesim, config_path, log_dir, label="ceva",
-            results_dir=results_copy,
+            results_dir=_results_copy_dir("pimir"),
             max_requests=args.max_requests,
             sim_results=sim_results, trace_dir=sim_traces,
         )
         if phase_steps is not None:
             _verify_phase_eval_results(main_summary,
-                                       results_copy,
+                                       _results_copy_dir("pimir"),
                                        sidecar_path=phase_steps[0])
         # 来源校验在 step_e_simulate 里已经做过，这里不再重扫一遍 trace。
 
-        if args.ab_compare:
-            ab_config = f"sim_llama2_7b_pp_tp{tp_width}pp{args.num_stages}_ab_global.yaml"
-            if not (genesim / "conf" / ab_config).is_file():
-                print(f"\n跳过 A/B：没有 conf/{ab_config}")
-            else:
-                ab_summary = step_e_simulate(
-                    genesim, ab_config, log_dir, label="global",
-                    results_dir=Path("/tmp/full_pipeline_global"),
+        if ab_config is not None:
+            local_summary, ab_width = main_summary, tp_width
+            if ab_local_log is not None:
+                # 对照改在更大的段数上：本地侧另跑一次，主流程的结果在记录里另记一项。
+                ab_width = args.num_dpus // ab_stages
+                local_summary = step_e_simulate(
+                    genesim, ab_local_config, log_dir, label="ab_local",
+                    results_dir=_results_copy_dir("ab_local"),
+                    max_requests=args.max_requests,
+                    sim_results=work_dir / "results_ab_local",
+                    trace_dir=work_dir / "pim_traces_ab_local")
+            ab_summary = step_e_simulate(
+                genesim, ab_config, log_dir, label="global",
+                results_dir=_results_copy_dir("global"), max_requests=args.max_requests,
+                sim_results=work_dir / "results_global",
+                trace_dir=work_dir / "pim_traces_global")
+            ratio = local_summary["total_time_s"] / ab_summary["total_time_s"]
+            dp_suffix = "" if args.replicas == 1 else f"_dp{args.replicas}"
+            local_name = f"tp{ab_width}_pp{ab_stages}{dp_suffix}"
+            # 每一侧的配置以它的运行清单为准：带 --max-requests 时仿真实际读的是
+            # 限请求配置，不是交给 step_e_simulate 的那一份，后者另记在来源字段里。
+            sides = {
+                "local": (local_name, ab_local_placement, ab_local_config,
+                          work_dir / "results_ab_local" if ab_local_log is not None
+                          else sim_results, local_summary),
+                "global": (f"tp1_pp{ab_stages}{dp_suffix}", ab_global_placement,
+                           ab_config, work_dir / "results_global", ab_summary)}
+            if ab_local_log is not None:
+                sides["main"] = (f"tp{tp_width}_pp{args.num_stages}{dp_suffix}",
+                                 placement, config_path, sim_results, main_summary)
+            record = log_dir / "ab_compare.json"
+            record.write_text(json.dumps({
+                side: {"strategy": name,
+                       "placement": str(placement_of_side),
+                       "placement_sha256": _sha256_file(placement_of_side),
+                       "config": simulated["path"],
+                       "config_sha256": simulated["sha256"],
+                       "source_config": str(config_of_side),
+                       "source_config_sha256": _sha256_file(config_of_side)}
+                       | {key: summary[key] for key, _ in AB_TIME_KEYS if key in summary}
+                for side, (name, placement_of_side, config_of_side, results_of_side,
+                           summary) in sides.items()
+                for simulated in [sim_config_of(results_of_side)]}
+                | {"ab_strategy": {"stages": ab_stages,
+                                   "requested_stages": args.ab_num_stages or args.num_stages,
+                                   "derived": ab_local_log is not None,
+                                   "reason": ab_reason},
+                   "model_ir": {"path": str(ab_pimir_ir),
+                                "sha256": _sha256_file(ab_pimir_ir)},
+                   "ratio": ratio},
+                indent=2, ensure_ascii=False))
+            # 比值没有固定的理论值：切分让每台 DPU 的计算与访存变少，段内张量并行
+            # 又带来通信，两项谁大谁小说明不了对照有没有生效，所以把分解一并给出。
+            print("\n[A/B] 本地分片形状 vs 模型级全局形状")
+            if ab_local_log is not None:
+                print(f"    {ab_reason}；对照两侧都按 pp{ab_stages} 导出，"
+                      f"主流程仍是 tp{tp_width}_pp{args.num_stages}{dp_suffix}")
+            for side, name, summary in (
+                    ("本地形状", f"{local_name}"
+                     f"（每段 {ab_width} 台 DPU 各算 1/{ab_width}）", local_summary),
+                    ("全局形状", f"tp1_pp{ab_stages}{dp_suffix}"
+                     f"（每段首台 DPU 算整个算子）", ab_summary)):
+                print(f"    {side} {name}")
+                print(f"        {AB_TIME_KEYS[0][1]} {summary['total_time_s']:.3f} s"
+                      + "".join(f"，{label} {summary[key]:.3f} s"
+                                for key, label in AB_TIME_KEYS[1:] if key in summary))
+            print(f"    比值 = {ratio:.4f}（本地 ÷ 全局；段内张量并行宽度 {ab_width}）")
+            print(f"    产物摘要与比值记在 {record}")
+            if abs(ratio - 1.0) < 1e-6:
+                raise StepFailed(
+                    "两次仿真结果完全相同——切分没有进入代价链。"
                 )
-                ratio = main_summary["total_time_s"] / ab_summary["total_time_s"]
-                print("\n[A/B] 本地分片形状 vs 模型级全局形状")
-                print(f"    全局形状 total_time_s = {ab_summary['total_time_s']:.3f}")
-                print(f"    本地分片 total_time_s = {main_summary['total_time_s']:.3f}")
-                print(f"    比值 = {ratio:.4f}（tp_width={tp_width}，理论上 ≈ 1/{tp_width}）")
-                if abs(ratio - 1.0) < 1e-6:
-                    raise StepFailed(
-                        "两次仿真结果完全相同——切分没有进入代价链。"
-                    )
     except StepFailed as exc:
         print(f"\n失败: {exc}", file=sys.stderr)
         return 1

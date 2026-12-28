@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""收割 phase 域矩阵结果：从 baseline/sweep-* 产物提取指标并生成对比表。
+"""收割 phase 域矩阵结果：从所选模型根目录的 baseline/sweep-* 与各泳道产物提取指标并生成对比表。
 
 每个泳道按 best.json/sweep.jsonl 记录声明的身份选中 attempt（复用聚合器
 _selected_attempt，多 attempt 未声明即报不可判定），取其 results/summary.json，
 与基线逐指标求差，输出 Markdown 表（stdout 或 -o 文件）。供 techdoc
-报告的数据节直接引用。
+报告的数据节直接引用。策略泳道按根目录里实际有的目录发现，不维护名单。
+
+用法：
+    python scripts/harvest_phase_results.py [-o 文件] [--root 结果根目录]
+
+缺省根目录是 Llama2 的 test-results/ceva-phase-bench；Qwen3-32B 传
+--root test-results/ceva-phase-bench-qwen3-32b。
 """
 import argparse
 import hashlib
@@ -40,6 +46,13 @@ STRATEGY_DIRS = [
     ("single-smpu-out128", "pp1（B=1，O=128）"),
     ("strategy-tp2-contrast", "tp2c（对照）"),
 ]
+
+# 展示名按目录名查表；strategy-ppN 直接按段数命名，未知目录回落目录名。
+STRATEGY_LABELS = dict(STRATEGY_DIRS)
+# 非 ppN 泳道的固定行序，沿用 STRATEGY_DIRS 的先后。
+STRATEGY_TAIL = tuple(
+    name for name, _ in STRATEGY_DIRS
+    if name != "single" and re.fullmatch(r"strategy-pp\d+", name) is None)
 
 # 批量扫描泳道：基线 pp32 配置只换并发请求数（B=1 与 B=64 见 single 与 baseline）。
 BATCH_DIRS = [(f"batch-{b}", f"B={b}") for b in (2, 4, 8, 16, 32, 128)]
@@ -538,18 +551,51 @@ def audit_phase_results(root: Path | None = None,
     }
 
 
-def main():
+def strategy_lanes(root: Path) -> list[tuple[str, str]]:
+    """按内容发现策略泳道：根目录下实际存在的 single* 与 strategy-* 目录，返回（目录名, 展示名）。
+
+    哪些切分合法随模型不同（Llama2 有 pp1 到 pp16，Qwen3-32B 只有 pp16、pp32、
+    pp64），所以不维护第二份名单，只认目录。行序：单请求在前，strategy-ppN 按
+    段数从大到小，其余固定泳道（32c、pp1 并发档与 tp2 对照）按 STRATEGY_TAIL。
+    """
+    lanes = []
+    for path in sorted(root.iterdir()) if root.is_dir() else []:
+        if not path.is_dir() or not path.name.startswith(("strategy-", "single")):
+            continue
+        depth = re.fullmatch(r"strategy-pp(\d+)", path.name)
+        label = f"pp{depth.group(1)}" if depth else STRATEGY_LABELS.get(path.name, path.name)
+        lanes.append((path.name, label))
+
+    def order(lane):
+        name = lane[0]
+        depth = re.fullmatch(r"strategy-pp(\d+)", name)
+        if name == "single":
+            return (0, 0, "")
+        if depth:
+            return (1, -int(depth.group(1)), "")
+        if name in STRATEGY_TAIL:
+            return (2, STRATEGY_TAIL.index(name), "")
+        return (3, 0, name)
+
+    return sorted(lanes, key=order)
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("-o", "--output", default=None, help="输出 md 文件（缺省 stdout）")
+    ap.add_argument("--root", default=None,
+                    help="phase 域扫描的结果根目录（Qwen3-32B 用 "
+                         "test-results/ceva-phase-bench-qwen3-32b）")
     ap.add_argument("--audit", action="store_true",
                     help="只读输出任务集合审计、比值与 tp2c 手推 JSON")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    root = Path(args.root) if args.root else ROOT
     if args.audit:
-        print(json.dumps(audit_phase_results(), ensure_ascii=False, indent=2))
-        return
+        print(json.dumps(audit_phase_results(root), ensure_ascii=False, indent=2))
+        return 0
 
     lanes = []
-    for d in sorted(ROOT.iterdir() if ROOT.exists() else []):
+    for d in sorted(root.iterdir() if root.exists() else []):
         if d.is_dir() and (d.name == "baseline" or d.name.startswith("sweep-")):
             s = lane_summary(d)
             lanes.append((d.name, s))
@@ -581,8 +627,8 @@ def main():
     # 策略维度表：基线（pp32）作参照行，single 为单请求口径。
     strategy_missing = []
     strategy_rows = []
-    for dname, label in STRATEGY_DIRS:
-        s = lane_summary(ROOT / dname)
+    for dname, label in strategy_lanes(root):
+        s = lane_summary(root / dname)
         if s is None:
             strategy_missing.append(dname)
             continue
@@ -606,7 +652,7 @@ def main():
     # 批量维度表：基线 pp32 配置，B=1（single）与 B=64（baseline）作两端参照。
     batch_rows, batch_missing = [], []
     for dname, label in [("single", "B=1")] + BATCH_DIRS + [("baseline", "B=64")]:
-        s = base if dname == "baseline" else lane_summary(ROOT / dname)
+        s = base if dname == "baseline" else lane_summary(root / dname)
         if s is None:
             batch_missing.append(dname)
             continue
@@ -629,7 +675,7 @@ def main():
     # 厂商链真多 batch 泳道（单颗 SMPU）
     vc_rows, vc_missing = [], []
     for dname, label in VCLOSEDBATCH_DIRS:
-        s = lane_summary(ROOT / dname)
+        s = lane_summary(root / dname)
         if s is None:
             vc_missing.append(dname)
             continue
@@ -648,14 +694,15 @@ def main():
         lines.extend(vc_rows)
     if vc_missing:
         lines += ["", f"**缺产物厂商链合批泳道**: {', '.join(vc_missing)}"]
-    lines += closure_report(ROOT)
+    lines += closure_report(root)
     out = "\n".join(lines) + "\n"
     if args.output:
         Path(args.output).write_text(out)
         print(f"写入 {args.output}")
     else:
         print(out)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

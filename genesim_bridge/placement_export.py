@@ -1079,6 +1079,7 @@ def export_placement_to_genesim(
     kv_head_pin: bool = False,
     per_slot_prefill: bool = False,
     weight_residency: WeightResidency | None = None,
+    shape_caliber: str = "local",
 ) -> Dict[str, Any]:
     """更新 GEMM 的设备提示并输出 IR 文件和代表 DPU 编号。
 
@@ -1210,6 +1211,9 @@ def export_placement_to_genesim(
         # 不再从 PIM MLIR 的物理路径反推源码仓库。
         "toolchain": _compiler_identity(),
     }
+    if shape_caliber == "global":
+        # A/B 对照全局形状侧的标记；本地口径的产物不写这个键，保持逐字节不变。
+        sidecar["compiler"]["shape_caliber"] = shape_caliber
 
     export_batch, export_seq_len = _graph_export_shape(gm)
     # 融合清单只读图上的标记：没跑融合 pass 就是空，不能从 IR 形状猜。
@@ -1549,6 +1553,22 @@ def ceva_dpu_to_cluster(
         divmod(dpu_id, profile.clusters_per_device) for dpu_id in range(physical))
 
 
+def check_shape_caliber(shape_caliber, strategy, plan) -> None:
+    """核对放置导出的形状口径；不满足直接抛，导出入口与导出函数共用这一处。
+
+    本地口径没有额外条件。全局口径只服务 A/B 对照的全局形状侧：放置必须是
+    带核映射的 tp=1 单实例（每段 1 台 DPU 算整个算子），其余形态不能冒充。
+    """
+    if shape_caliber not in ("local", "global"):
+        raise ValueError(f"shape_caliber 只能是 local 或 global，收到 {shape_caliber!r}")
+    if shape_caliber == "global" and (
+            strategy.tp_width != 1 or plan is None
+            or plan.dpu_to_cluster is None):
+        raise ValueError(
+            "全局形状口径只接受带核映射的 tp=1 单实例放置，"
+            f"收到 {strategy.name}（tp_width={strategy.tp_width}）。")
+
+
 def export_placement_for_strategy(
     model,
     ir_path: Path,
@@ -1573,6 +1593,7 @@ def export_placement_for_strategy(
     kv_head_pin: bool = False,
     per_slot_prefill: bool = False,
     weight_residency: WeightResidency | None = None,
+    shape_caliber: str = "local",
 ) -> PlacementExportResult:
     """按候选编译图与算子，产出一份完整放置目录。
 
@@ -1586,21 +1607,29 @@ def export_placement_for_strategy(
     显式映射也用于 pp32 这类只启用部分物理核的既有评测。
     `batch_sizes` 是 batch 扫参档列表：图按最大档编译（KV/内存按最坏档校验），
     算子按相位逐档出产物。
+
+    `shape_caliber="global"` 只服务 A/B 对照的全局形状侧：放置是带核映射的
+    tp=1 单实例（每段 1 台 DPU 算整个算子，占用的核由方案给出，不要求用满），
+    算子按模型级全局形状编译，产物的 compiler 段标记 `shape_caliber`。
     """
     from contracts.partition_plan import PartitionPlan
     from graph.fuse_pim import fuse_for_pim
     from runtime.compile import compile_llama2
 
+    check_shape_caliber(shape_caliber, strategy, plan)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     explicit_mapping = (
         tuple(plan.dpu_to_cluster)
         if plan is not None and plan.dpu_to_cluster else None
     )
-    resolved_mapping = ceva_dpu_to_cluster(
-        profile, strategy, explicit_mapping)
-    dpu_to_cluster = (
-        resolved_mapping if resolved_mapping is not None else explicit_mapping)
+    if shape_caliber == "global":
+        dpu_to_cluster = None
+    else:
+        resolved_mapping = ceva_dpu_to_cluster(
+            profile, strategy, explicit_mapping)
+        dpu_to_cluster = (
+            resolved_mapping if resolved_mapping is not None else explicit_mapping)
     if plan is None:
         plan = PartitionPlan(
             num_dpus=strategy.num_dpus,
@@ -1709,6 +1738,7 @@ def export_placement_for_strategy(
         kv_head_pin=kv_head_pin,
         per_slot_prefill=compiled.per_slot_prefill is not None,
         weight_residency=weight_residency,
+        shape_caliber=shape_caliber,
     )
     # 产物路径聚合覆盖全部相位档：pimir_by_phase 的每一份都要进结果，
     # 调优指纹才不会漏掉逐档产物。

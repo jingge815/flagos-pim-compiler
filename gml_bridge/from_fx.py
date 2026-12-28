@@ -183,6 +183,16 @@ def _tensor_shape(node) -> tuple[int, ...] | None:
     return shape
 
 
+def _is_per_head_norm(node, head_dim: int) -> bool:
+    """是否是 Q/K 的逐头 RMSNorm，输出形如 [batch, tokens, heads, head_dim]。"""
+    match = node.meta.get(RMS_NORM_META_KEY)
+    shape = _shape_tuple_of(node)
+    weight_shape = (_tensor_shape(match.weight_node)
+                    if match is not None and match.weight_node is not None else None)
+    return (match is not None and shape is not None and len(shape) == 4
+            and weight_shape == (head_dim,))
+
+
 def _shape_literal(shape: tuple[int, ...]) -> str:
     """形状写成 `[1, 1, 1, 4096]` 这种字面量，照实物的格式（逗号后带空格）。"""
     return "[" + ", ".join(str(int(x)) for x in shape) + "]"
@@ -317,11 +327,26 @@ def _tensor_inputs(node: FxNode, emittable: set[FxNode]) -> list[FxNode]:
     return found
 
 
+def _feeds_per_head_norm(node: FxNode, depth: int = 0) -> bool:
+    if depth > 8:
+        return False
+    for user in node.users:
+        user_shape = _shape_tuple_of(user)
+        if user_shape and _is_per_head_norm(user, int(user_shape[-1])):
+            return True
+        if (getattr(user, "op", None) == "call_function"
+                and _feeds_per_head_norm(user, depth + 1)):
+            return True
+    return False
+
+
 def _reshape_is_layout_only(node: FxNode) -> bool:
     """这个 view/reshape 没有自己的计算，只改形状。
 
     参考只留两处语义 Reshape：v 拆头前、concat 后。q/k 喂 RoPE 的 view 跨过去。
     """
+    if _feeds_per_head_norm(node):
+        return False
     if _feeds_meta(node, ROPE_META_KEY):
         return True
     users = [u for u in node.users if getattr(u, "op", None) == "call_function"]
@@ -450,7 +475,8 @@ def _slot_dims(op_type: str | None, role, slots: CompileSlots,
     `1x1x1x4096`，单头 Q 是 `1x1x1x128`，K/V cache 才是 `1x32x1024x128`。
     合批解码把组大小 G 放首维帧轴，头数保持 nh。
     """
-    HD, S, nh, T = slots.head_dim, slots.seq, slots.heads, slots.tokens
+    HD, S, nh, kvh, T = (slots.head_dim, slots.seq, slots.heads,
+                         slots.kv_heads, slots.tokens)
     F = slots.batch_rows
     if rewrite:
         if role == ROLE_MATMUL_QK:
@@ -460,7 +486,7 @@ def _slot_dims(op_type: str | None, role, slots: CompileSlots,
         if role == ROLE_MATMUL_PV:
             return f"{F}x1x{T}x{HD}"
         if op_type == "KV_Cache_DMA":
-            return f"{F}x{nh}x{S}x{HD}"
+            return f"{F}x{kvh}x{S}x{HD}"
         # K 路 RoPE 参考是 `1x1x32x128`（头轴在倒数第二），不是 `1x32x1x128`。
         if op_type == "Llama2Activation":
             return f"{F}x{slots.tokens}x{nh}x{HD}"
@@ -493,7 +519,8 @@ def _decode_dims(dims: str, export_seq: int | None,
             i for i, value in enumerate(parts)
             if value == export_seq
             and not (i == len(parts) - 1 and value in known_last)
-            and not (i == 1 and len(parts) == 4 and value == slots.heads)
+            and not (i == 1 and len(parts) == 4
+                     and value in (slots.heads, slots.kv_heads))
         ]
         if len(hits) == 1:
             # prefill 的查询轴就是导出长度（`slots.tokens`），保留不压成 1。
@@ -1013,9 +1040,9 @@ def convert(
     """
     slots = slots or DEFAULT_SLOTS
     _assert_no_standalone_activation(gm)
-    rewrite_dims = any(
-        4096 in tuple(int(x) for x in getattr(n.meta.get("val"), "shape", ()) or ())
-        for n in gm.graph.nodes)
+    from gml_bridge.export import _looks_like_llama7b
+
+    rewrite_dims = _looks_like_llama7b(gm)
     export_seq = _export_seq_len(gm)
     emittable = {node for node in gm.graph.nodes if _is_emittable(node)}
     if decode_block_only:
@@ -1346,7 +1373,7 @@ def convert(
         for index, reader_id in enumerate(pos_readers):
             pos_fields[names.port_node_id_key("output", index)] = reader_id
         gml_nodes.append(Node(pos_id, pos_fields))
-        pos_dims = (f"3x1x{slots.heads}x1" if rewrite_dims else "1x1x1x3")
+        pos_dims = (f"3x1x{slots.kv_heads}x1" if rewrite_dims else "1x1x1x3")
         for reader in kv_nodes:
             edges.append(Edge(pos_id, node_ids[reader], pos_dims))
         for index, dma in enumerate(kv_nodes):
@@ -1367,7 +1394,7 @@ def convert(
                 names.port_node_id_key("output", 0): reader_id,
             }
             gml_nodes.append(Node(cache_id, cache_fields))
-            cache_dims = (f"{slots.batch_rows}x{slots.heads}x{slots.seq}x{slots.head_dim}"
+            cache_dims = (f"{slots.batch_rows}x{slots.kv_heads}x{slots.seq}x{slots.head_dim}"
                           if rewrite_dims else "1x1x1x1")
             edges.append(Edge(cache_id, reader_id, cache_dims))
             kv_cache_of[dma] = (cache_id, pos_id)
@@ -1403,7 +1430,7 @@ def convert(
                 names.port_node_id_key("input", 0): dma_id,
                 "input_count": 1,
             }))
-            cache_dims = (f"{slots.batch_rows}x{slots.heads}x{slots.seq}x{slots.head_dim}"
+            cache_dims = (f"{slots.batch_rows}x{slots.kv_heads}x{slots.seq}x{slots.head_dim}"
                           if rewrite_dims else "1x1x1x1")
             edges.append(Edge(dma_id, out_id, cache_dims))
 
@@ -1896,9 +1923,8 @@ def convert(
                     raise ValueError(
                         f"DQ 节点 {node.name} 取不到被量化张量的形状，"
                         f"dq_layout 不能拿 0 去猜 hidden")
-                last = int(shape[-1])
-                dq_numel, dq_group = slots.dq_layout(
-                    last, is_attention_scores=dq_spec.is_attention_scores,
+                dq_numel, dq_group = slots.dq_tensor_layout(
+                    shape, is_attention_scores=dq_spec.is_attention_scores,
                     group_size=dq_spec.group_size)
                 fields["original_shape"], fields["output_shape_by_group"], \
                     dq_out_shape = _dq_rewrite_shapes(slots, dq_numel, dq_group)
@@ -2022,8 +2048,12 @@ def convert(
         if rope is not None:
             is_dq = op_type == "Llama2ActivationDQ"
             fields.update(hw_table.rope_fields(dq=is_dq))
-            fields["num_heads"] = str(
-                slots.heads if rewrite_dims else _head_count_of(node))
+            # 多头模型（KV 头等于查询头）沿用编译槽位的头数；分组查询注意力
+            # 按节点自己的头轴取数，K 路是 KV 头数，不是查询头数。
+            if rewrite_dims and slots.kv_heads == slots.heads:
+                fields["num_heads"] = str(slots.heads)
+            else:
+                fields["num_heads"] = str(_head_count_of(node))
             if is_dq:
                 fields["rtl_version"] = rtl_version
                 fields["dq_contraction"] = 1
@@ -2059,7 +2089,8 @@ def convert(
                 # `output_sf` 等字段跟着变）。收集到局部 dict 里返回，序列化就是
                 # 纯函数。
                 from graph.quant_pass import DynamicScalingSpec
-                numel = (slots.hidden * slots.tokens * slots.batch_rows
+                numel = (_head_count_of(node) * slots.head_dim
+                         * slots.tokens * slots.batch_rows
                          if rewrite_dims else (_numel_of_fx(node) or 128))
                 extra_dq_specs[node_id] = DynamicScalingSpec(
                     group_size=128, numel=numel,
@@ -2235,10 +2266,24 @@ def convert(
             export_seq=export_seq)
         for consumer in downstream:
             dims = shape
+            # 逐头 RMSNorm 按 [tokens, heads, head_dim] 归约，进边保留头轴；
+            # RoPE 仍吃扁平投影，出边不能沿用归一化输出的四维形状。
+            if _is_per_head_norm(consumer, slots.head_dim):
+                norm_shape = _shape_tuple_of(consumer)
+                dims = f"1x1x{norm_shape[1] * norm_shape[-2]}x{norm_shape[-1]}"
+            elif (_is_per_head_norm(node, slots.head_dim)
+                  and ROPE_META_KEY in consumer.meta):
+                norm_shape = _shape_tuple_of(node)
+                flat = f"{norm_shape[0]}x{norm_shape[1]}x{norm_shape[-2] * norm_shape[-1]}"
+                dims = (_decode_dims(flat, export_seq, slots)
+                        if rewrite_dims else flat)
+            elif (rewrite_dims and ROPE_META_KEY in node.meta
+                  and _is_second_rope(node) and slots.kv_heads != slots.heads):
+                dims = f"1x1x{slots.tokens}x{slots.kv_heads * slots.head_dim}"
             # KV 写回的**新值槽**（槽 2）落盘的是 1 个 token 的 nh×hd
             # （参考 `input_buffer_2` 边是 `1x32x1x128`、文件 4096 字节）。
-            if rewrite_dims and KV_DMA_META_KEY in consumer.meta:
-                dims = f"{slots.batch_rows}x{slots.heads}x1x{slots.head_dim}"
+            elif rewrite_dims and KV_DMA_META_KEY in consumer.meta:
+                dims = f"{slots.batch_rows}x{slots.kv_heads}x1x{slots.head_dim}"
             # K 路：参考在 KV DMA 与 Split 之间有一个 Transpose，把
             # `1x32x1024x128` 转成 `1x32x128x1024` 再切。我方把转置折进了
             # Split，入边仍是未转置的缓存平面。元素数相同，尺寸检查看不见。
@@ -2247,7 +2292,7 @@ def convert(
                   and consumer.meta.get(SPLIT_META_KEY) is not None
                   and node.meta.get(KV_DMA_META_KEY) is not None
                   and node.meta[KV_DMA_META_KEY].is_key):
-                dims = f"{slots.batch_rows}x{slots.heads}x{slots.head_dim}x{slots.seq}"
+                dims = f"{slots.batch_rows}x{slots.kv_heads}x{slots.head_dim}x{slots.seq}"
             # Split 的 32 路出边按消费者角色分三份：Q / Kᵀ / V。
             # 三个 Split 共用一个 op_type，按生产者形状改写会把 96 条边
             # 全写成 KV cache 全量（`1x32x1024x128`），参考是
@@ -2328,6 +2373,13 @@ def _graph_kv_outputs(gm: GraphModule, emittable: set) -> list[tuple[FxNode, boo
             raise ValueError(f"图输出的 K/V {value.name} 不是 GML 节点")
         writers.append((value, any(ROPE_META_KEY in n.meta for n in chain
                                    if isinstance(n, FxNode))))
+    if not writers and sources and len(output.all_input_nodes) == 3:
+        # GQA 注意力读展开后的 K/V，缓存仍写原始 K/V，两边的 FX 节点不再同源。
+        _, key, value = output.all_input_nodes
+        for item in (key, value):
+            if item not in emittable:
+                raise ValueError(f"图输出的 K/V {item.name} 不是 GML 节点")
+        writers = [(key, True), (value, False)]
     return sorted(writers, key=lambda w: not w[1])
 
 

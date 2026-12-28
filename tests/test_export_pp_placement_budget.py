@@ -126,6 +126,15 @@ def _main_with_small_qwen3(monkeypatch, tmp_path, *argv):
     loads = []
     monkeypatch.setattr("runtime.compile.load_causal_lm",
                         lambda *args, **kwargs: loads.append((args, kwargs)))
+    # 小配置目录没有 tokenizer：int8 KV 标定用固定 scale 占位，让流程走到图骨架检查。
+    monkeypatch.setattr(
+        _module, "kv_scales_for_deployment",
+        lambda model, model_dir, kv_bits: [(0.047, 0.0098)] if kv_bits == 8 else None)
+    # 共享 models/ 目录可能已有真实 qwen3_32b.ir；此处把图骨架目录指到空目录，
+    # 保证验证停在“找不到图骨架”的退出分支，不受本机其他产物影响。
+    empty_models = tmp_path / "genesim-models"
+    empty_models.mkdir(exist_ok=True)
+    monkeypatch.setattr(_module, "genesim_models_dir", lambda *a, **k: empty_models)
     with pytest.raises(SystemExit) as exc_info:
         _module.main()
     return exc_info.value.code, loads
@@ -142,6 +151,17 @@ def test_illegal_strategy_is_rejected_before_loading_weights(
     assert "tp4_pp2" in message, message
     for name in ("tp8_pp1", "tp2_pp4", "tp1_pp8"):
         assert name not in message, f"提示里混进了不合法的 {name}：{message}"
+
+
+@pytest.mark.parametrize("num_stages", ["0", "-8"])
+def test_zero_or_negative_stage_count_is_rejected_before_loading_weights(
+        monkeypatch, tmp_path, num_stages):
+    """段数是 0 或负数时与别的非法段数走同一条路：装载权重之前带着合法取值退出，不是除零错误。"""
+    message, loads = _main_with_small_qwen3(
+        monkeypatch, tmp_path,
+        "--num-dpus", "8", "--num-stages", num_stages, "--model", "qwen3-32b")
+    assert "num_stages must be positive" in message, message
+    assert loads == [], "策略不合法却装载了权重"
 
 
 def test_illegal_partition_plan_is_rejected_before_loading_weights(
@@ -214,8 +234,14 @@ def test_standalone_entry_rejects_one_core_without_mapping(
     assert "用满全部核" in message, message
 
 
-def _cli_export_under_one_core_ceva(monkeypatch, tmp_path, *strategy_argv):
-    """在 1 核的 CEVA 画像下跑完整的 `main`，返回 (画像, 放置 sidecar)。
+def _plan_file(tmp_path, text) -> Path:
+    path = tmp_path / f"plan-{len(list(tmp_path.glob('plan-*.json')))}.json"
+    path.write_text(text)
+    return path
+
+
+def _cli_export_under_one_core_ceva(monkeypatch, tmp_path, *strategy_argv, clusters=1):
+    """在 1 台设备 × `clusters` 个核的 CEVA 画像下跑完整的 `main`，返回 (画像, 放置 sidecar)。
 
     整核一对一的契约与 64 核画像相同，1 台 DPU 的小模型就能走完导出。
     """
@@ -235,7 +261,7 @@ def _cli_export_under_one_core_ceva(monkeypatch, tmp_path, *strategy_argv):
         _module, "kv_scales_for_deployment",
         lambda model, model_dir, kv_bits: [(0.047, 0.0098)] if kv_bits == 8 else None)
     profile = load_profile(_module.DEFAULT_PROFILE).with_fields(
-        name="ceva_1core_test", num_pim_devices=1, clusters_per_device=1)
+        name="ceva_1core_test", num_pim_devices=1, clusters_per_device=clusters)
     profile_path = tmp_path / "ceva_1core.json"
     profile_path.write_text(json.dumps(profile.to_json()))
     ir_path = tmp_path / "base.ir"
@@ -276,4 +302,36 @@ def test_full_core_partition_plan_is_exported_with_its_own_mapping(monkeypatch, 
     profile, sidecar = _cli_export_under_one_core_ceva(
         monkeypatch, tmp_path, "--partition-plan", str(plan))
     assert sidecar["dpu_to_cluster"] == [[0, 0]]
+    verify_placement_contract(profile, sidecar)
+
+
+def test_tp1_single_instance_needs_the_global_shape_caliber(monkeypatch, tmp_path):
+    """tp=1 单实例放置默认仍被“用满全部核”拒绝，带 --global-shapes 才放行。
+
+    A/B 对照的全局形状侧（tp1_pp{段数}）就是这种放置：每段 1 台 DPU 算整个算子。
+    64 核画像上 1 台 DPU 的方案不带开关时在装载权重之前退出，带上开关后走完导出。
+    """
+    from genesim_bridge.refine_profile import verify_placement_contract
+
+    plan = json.dumps({
+        "version": 1, "num_dpus": 1, "num_stages": 1,
+        "source": "ab_global_shapes", "dpu_to_cluster": [[0, 0]]})
+    plan_path = str(_plan_file(tmp_path, plan))
+    # 负向对照：没带核映射的少用核方案仍按“用满全部核”拒绝；自带映射的方案
+    # 按显式映射规则放行，只有全局口径接受它按模型级全局形状编译。
+    no_mapping = str(_plan_file(tmp_path, json.dumps({
+        "version": 1, "num_dpus": 1, "num_stages": 1,
+        "source": "ab_global_shapes"})))
+    with monkeypatch.context() as scoped:
+        rejected, loads = _main_with_small_qwen3(
+            scoped, tmp_path, "--partition-plan", no_mapping)
+    assert loads == [], "没声明全局形状口径却放行了少用核的方案"
+    assert "用满全部核" in rejected, rejected
+
+    profile, sidecar = _cli_export_under_one_core_ceva(
+        monkeypatch, tmp_path, "--partition-plan", plan_path,
+        "--global-shapes", clusters=64)
+    assert profile.total_clusters == 64
+    assert sidecar["dpu_to_cluster"] == [[0, 0]]
+    assert sidecar["compiler"]["shape_caliber"] == "global"
     verify_placement_contract(profile, sidecar)

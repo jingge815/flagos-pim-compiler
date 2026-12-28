@@ -223,9 +223,10 @@ def serialize_gml(gm: GraphModule, report: FusionReport, *,
 
 
 def _looks_like_llama7b(gm: GraphModule) -> bool:
+    """图里出现参考模型的 hidden 宽度（Llama2 的 4096、Qwen3 的 5120）时，边与 DQ 按参考口径改写。"""
     for node in gm.graph.nodes:
         shape = getattr(node.meta.get("val"), "shape", None)
-        if shape and 4096 in tuple(int(x) for x in shape):
+        if shape and {4096, 5120}.intersection(int(x) for x in shape):
             return True
     return False
 
@@ -265,9 +266,9 @@ def _dq_specs(gm: GraphModule, nodes: list[Node], extra: dict | None = None,
                 raise ValueError(
                     f"DQ 节点 {fx_node.name} 没有 meta['val'].shape，"
                     f"dq_layout 不能拿 0 去猜 hidden")
-            last = int(shape[-1])
-            numel, group = slots.dq_layout(
-                last, is_attention_scores=spec.is_attention_scores,
+            numel, group = slots.dq_tensor_layout(
+                tuple(int(x) for x in shape),
+                is_attention_scores=spec.is_attention_scores,
                 group_size=spec.group_size)
             # 每帧 tokens 行、共 batch_rows 帧（与 GML 的 original_shape 同源）。
             spec = replace(
@@ -557,7 +558,9 @@ def write_runtime_files(
                 files, node.node_id, phases,
                 per_group_fpsu=node.fields.get("op_type")
                 == "Llama2ActivationDQ",
-                fpsu_groups=spec.groups // slots.tokens if rewrite else None)
+                fpsu_groups=spec.groups // slots.tokens if rewrite else None,
+                phase0_bias_groups=(
+                    1 if rewrite and slots.kv_heads != slots.heads else None))
             # 输出 requant scale 逐字节等于 phase1（下游走跨节点引用时读它），
             # 所以直接取那一相，不另写一份。
             write_output_scale(files, node.node_id, phases.output_scale)
@@ -844,8 +847,16 @@ def write_runtime_files(
                     # RMSNorm 的缩放张量是**一维 per-tensor int8**，不是 int4
                     # per-group：实测 weight_buffer_25 是 4096 个 int8、
                     # weight_sf_25 是单个 **fp32**（= 1/127）。
-                    # 走 int4 per-group 会因 4096 % 128 的分组语义完全错位。
-                    write_per_tensor_weight(files, node.node_id, tensor)
+                    # 逐头 RMSNorm 的权重在全部头上共享，按输入头数展开。
+                    from gml_bridge.from_fx import _is_per_head_norm, _shape_tuple_of
+                    fx_name = node.fields.get("pim_fx_name")
+                    fx_node = next((item for item in gm.graph.nodes
+                                    if item.name == fx_name), None)
+                    repeats = 1
+                    if fx_node is not None and _is_per_head_norm(fx_node, slots.head_dim):
+                        repeats = _shape_tuple_of(fx_node)[-2]
+                    write_per_tensor_weight(
+                        files, node.node_id, np.tile(tensor, repeats))
                 elif node.fields.get("weight_buffer_dtype") == "int8":
                     # 静态量化矩阵乘（输出头）：int8 per-tensor。
                     write_weight(files, node.node_id, quantize_weight_int8(tensor),

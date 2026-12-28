@@ -158,6 +158,17 @@ def test_llama_strategy_validates_contract_against_tp_width_not_num_dpus() -> No
     assert strategy.tp_width == 2
 
 
+@pytest.mark.parametrize(
+    "num_stages, problem",
+    [(0, "num_stages must be positive"), (-2, "num_stages must be positive"),
+     (3, "不能整除 num_dpus")])
+def test_llama_strategy_reports_illegal_stage_counts_instead_of_dividing(
+        num_stages: int, problem: str) -> None:
+    """段数非法时报的是段数的问题：不是拼名字时的除零错误，也不是负数宽度或层数的报错。"""
+    with pytest.raises(ValueError, match=problem):
+        llama_strategy(8, num_stages=num_stages, **{**LLAMA2_7B, "num_layers": 32})
+
+
 def test_llama_strategy_rejects_non_power_of_two_tp_width() -> None:
     with pytest.raises(ValueError, match="tp_width=3 不是 2 的整数次幂"):
         llama_strategy(6, num_stages=2, **{**LLAMA2_7B, "num_layers": 32})
