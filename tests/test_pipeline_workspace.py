@@ -40,6 +40,92 @@ def test_stage_trace_input_copies_and_refreshes(tmp_path) -> None:
     assert refreshed.read_bytes() == b"regenerated"
 
 
+def test_ceva_sim_config_without_power_does_not_resolve_genesim(
+        tmp_path, monkeypatch) -> None:
+    """无功耗配置不依赖 GeneSim 源码：GENESIM_ROOT 指到临时目录也能生成且不引入新键。"""
+    import yaml
+
+    from scripts import run_full_pipeline as rfp
+
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path / "no-src-genesim"))
+    src = tmp_path / "src.yaml"
+    src.write_text("scheduler: {}\ntrace:\n  path: traces/x.trace\n")
+    monkeypatch.setattr(rfp, "_ACTIVE_STEM", "qwen3_32b")
+    out = rfp.ceva_sim_config(src, tmp_path / "conf", tmp_path / "p.json")
+    loaded = yaml.safe_load(out.read_text())
+    assert "model" not in loaded
+    assert "power" not in loaded
+
+
+def test_ceva_sim_config_scopes_model_without_power_section(
+        tmp_path, monkeypatch) -> None:
+    """无 power 段的共享配置也要写入活动模型名，且不解析 GeneSim 源码。"""
+    import yaml
+
+    from scripts import run_full_pipeline as rfp
+
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path / "no-src-genesim"))
+    source = tmp_path / "ceva_128core_4e.yaml"
+    source.write_text(yaml.safe_dump({
+        "model": {"name": "llama2-7b",
+                  "ir_path": "models/llama2_7b_pimir.ir"},
+        "scheduler": {},
+        "trace": {"path": "traces/llama2_7b.trace"},
+    }))
+    monkeypatch.setattr(rfp, "_ACTIVE_STEM", "qwen3_32b")
+    out = rfp.ceva_sim_config(source, tmp_path / "conf", tmp_path / "p.json")
+    loaded = yaml.safe_load(out.read_text())
+    assert loaded["model"]["name"] == "qwen3-32b"
+    assert "power" not in loaded
+
+
+def test_apply_power_model_scope_without_power_scopes_model_name(
+        tmp_path, monkeypatch) -> None:
+    """无功耗配置写入或清除模型名时不解析 GeneSim 源码。"""
+    from tune._genesim import apply_power_model_scope
+
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path / "no-src-genesim"))
+    config = {"model": {"name": "llama2-7b"}}
+    apply_power_model_scope(config, None)
+    assert config["model"]["name"] == ""
+
+    disabled = {"model": {"name": "llama2-7b"},
+                "power": {"enabled": False}}
+    apply_power_model_scope(disabled, "qwen3-32b")
+    assert disabled["model"]["name"] == "qwen3-32b"
+    assert disabled["power"]["enabled"] is False
+
+    untouched = {"scheduler": {}}
+    apply_power_model_scope(untouched, "qwen3-32b")
+    assert untouched == {"scheduler": {}}
+
+
+def test_ceva_sim_config_scopes_power_to_active_model(tmp_path, monkeypatch) -> None:
+    import yaml
+
+    from scripts import run_full_pipeline as rfp
+
+    source = tmp_path / "base.yaml"
+    source.write_text(yaml.safe_dump({
+        "model": {"ir_path": "models/llama2_7b_pimir.ir",
+                  "name": "llama2-7b"},
+        "power": {"enabled": True,
+                  "coefficients_file": "conf/power_model_45nm_0p9v.yaml"},
+        "scheduler": {"compiler_placement_file": "/tmp/x.json"},
+    }))
+    monkeypatch.setattr(rfp, "_ACTIVE_STEM", "qwen3_32b")
+    qwen = yaml.safe_load(rfp.ceva_sim_config(
+        source, tmp_path / "qwen", tmp_path / "p.json").read_text())
+    assert qwen["model"]["name"] == "qwen3-32b"
+    assert qwen["power"]["enabled"] is False
+
+    monkeypatch.setattr(rfp, "_ACTIVE_STEM", "llama2_7b")
+    llama = yaml.safe_load(rfp.ceva_sim_config(
+        source, tmp_path / "llama", tmp_path / "p.json").read_text())
+    assert llama["model"]["name"] == "llama2-7b"
+    assert llama["power"]["enabled"] is True
+
+
 def test_ceva_sim_config_writes_private_paths_only_when_given(tmp_path) -> None:
     """IR/结果/trace 目录只在显式给出时写入；缺省调用不引入新键。"""
     import yaml

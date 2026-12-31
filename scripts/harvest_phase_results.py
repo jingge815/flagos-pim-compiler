@@ -24,7 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.aggregate_ceva_bench import (
     _find_result_file, _find_summary, _selected_attempt,
-    lane_report, lane_summary_record, selected_lane_attempt)
+    is_capacity_rejection, lane_report, lane_summary_record,
+    selected_lane_attempt)
 
 ROOT = Path("test-results/ceva-phase-bench")
 
@@ -314,7 +315,7 @@ def _lane_state(lane_dir: Path) -> tuple[str, str]:
                     continue
         if isinstance(last, dict):
             failure = str(last.get("failure") or last.get("error") or "")
-            if "超过单个 TensorPU 容量" in failure or "超过单颗" in failure:
+            if is_capacity_rejection(failure):
                 return "capacity_rejected", failure
             return "other_failed", failure
     return "missing", "缺 best.json、rounds.jsonl 与 responses.jsonl"

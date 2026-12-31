@@ -1357,6 +1357,8 @@ def ceva_sim_config(source: Path, conf_dir: Path, placement: Path, *,
             output["results_dir"] = str(results_dir)
         if pim_traces_dir is not None:
             output["pim_traces_dir"] = str(pim_traces_dir)
+    from tune._genesim import apply_power_model_scope
+    apply_power_model_scope(loaded, _ACTIVE_STEM.replace("_", "-"))
     conf_dir.mkdir(parents=True, exist_ok=True)
     out = conf_dir / source.name
     out.write_text(yaml.safe_dump(loaded, sort_keys=False))

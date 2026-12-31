@@ -24,8 +24,8 @@ import yaml
 
 from contracts.hardware_profile import HardwareProfile
 from contracts.partition_plan import PartitionPlan
-from genesim_bridge.paths import genesim_root
-from tune._genesim import genesim_config_class
+from genesim_bridge.paths import genesim_root, model_name_for
+from tune._genesim import apply_power_model_scope, genesim_config_class
 from tune.candidate import TuneState, build_strategy, model_dims
 from tune.config import MOVES, TuneConfig, run_identity
 from tune.inputs import (
@@ -850,6 +850,10 @@ def build_sim(cfg: TuneConfig, inputs: TuneInputs, state: TuneState,
     overrides["scheduler"]["hardware_profile_file"] = str(contract_path)
     overrides["scheduler"]["hardware_profile_sha256"] = file_sha256(contract_path)
     resolved = base.override(**overrides).resolved_config()
+    apply_power_model_scope(
+        resolved,
+        model_name_for(cfg.model.model_dir,
+                       (cfg.model.ir, artifacts.refined_ir)))
     if cfg.simulation.vendor_phase_file is not None:
         # 系数记录必须整体替换（round12 问题2 同族旁路）：override 的深
         # 合并会把扫描点只声明部分字段的记录与基础 conf 的记录按字段

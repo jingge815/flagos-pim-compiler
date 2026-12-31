@@ -122,6 +122,114 @@ def model_dir_of(name: str) -> Path:
     return _resolve(MODEL_NAMES[name])
 
 
+# 未登记目录按 config.json 的模型结构元数据识别已登记模型。
+_MODEL_TYPE_NAMES = {
+    "llama": "llama2-7b",
+    "qwen3": "qwen3-32b",
+}
+_MODEL_ARCH_NAMES = {
+    "llamaforcausallm": "llama2-7b",
+    "qwen3forcausallm": "qwen3-32b",
+}
+_MODEL_DIMENSION_KEYS = (
+    "hidden_size", "num_hidden_layers", "num_attention_heads",
+    "num_key_value_heads", "intermediate_size", "vocab_size",
+)
+
+
+def _read_json_file(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _registered_model_config(name: str) -> dict | None:
+    try:
+        return _read_json_file(model_dir_of(name) / "config.json")
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _model_name_of_config_json(model_dir: Path) -> str | None:
+    data = _read_json_file(model_dir / "config.json")
+    if not data:
+        return None
+    names: set[str] = set()
+    model_type = data.get("model_type")
+    if isinstance(model_type, str):
+        mapped = _MODEL_TYPE_NAMES.get(model_type.strip().lower())
+        if mapped:
+            names.add(mapped)
+    architectures = data.get("architectures")
+    if isinstance(architectures, list):
+        for arch in architectures:
+            if isinstance(arch, str):
+                mapped = _MODEL_ARCH_NAMES.get(arch.strip().lower())
+                if mapped:
+                    names.add(mapped)
+    if len(names) != 1:
+        return None
+    name = names.pop()
+    registered = _registered_model_config(name)
+    if registered:
+        for key in _MODEL_DIMENSION_KEYS:
+            expected = registered.get(key)
+            actual = data.get(key)
+            if (isinstance(expected, (int, float))
+                    and not isinstance(expected, bool)
+                    and isinstance(actual, (int, float))
+                    and not isinstance(actual, bool)
+                    and expected != actual):
+                return None
+    return name
+
+
+def model_name_of_dir(model_dir: Path | str | None) -> str | None:
+    """解析模型目录归属：先查站点登记表，再读 config.json 结构元数据。"""
+    if model_dir is None:
+        return None
+    path = Path(model_dir)
+    target = path.resolve()
+    for name in MODEL_NAMES:
+        try:
+            if model_dir_of(name).resolve() == target:
+                return name
+        except (OSError, KeyError, ValueError, RuntimeError):
+            continue
+    return _model_name_of_config_json(path)
+
+
+def model_name_of_ir(ir_path: Path | str | None) -> str | None:
+    """按 IR 的 model_id 识别已登记模型；未知标识返回 None。"""
+    if ir_path is None:
+        return None
+    data = _read_json_file(Path(ir_path))
+    model_id = data.get("model_id") if isinstance(data, dict) else None
+    if not isinstance(model_id, str):
+        return None
+    lowered = model_id.lower()
+    if "qwen3" in lowered:
+        return "qwen3-32b"
+    if "llama-2-7b" in lowered or "llama2-7b" in lowered:
+        return "llama2-7b"
+    return None
+
+
+def model_name_for(model_dir: Path | str | None = None,
+                   ir_paths: tuple[Path | str | None, ...] = ()) -> str | None:
+    """共用模型身份入口：目录登记与结构元数据优先，其次按 IR model_id 识别。"""
+    name = model_name_of_dir(model_dir)
+    if name is not None:
+        return name
+    for ir_path in ir_paths:
+        name = model_name_of_ir(ir_path)
+        if name is not None:
+            return name
+    return None
+
+
 def gml_reference_dir(*, required: bool = True) -> Path | None:
     """GML 格式参考产物目录；结构与字段覆盖率测试要用，缺失时可传 ``required=False``。"""
     path = _configured_path("gml_reference_dir")

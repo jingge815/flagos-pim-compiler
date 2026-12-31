@@ -455,3 +455,22 @@ def test_harvest_keeps_default_root_and_llama_lane_order(tmp_path, monkeypatch, 
 
     assert _strategy_rows(capsys.readouterr().out) == [label for _, label in lanes]
 
+
+
+def test_external_root_with_output_file(tmp_path, monkeypatch, capsys):
+    """--root 指向外部临时根、-o 指向输出目录时，产物写指定路径且字段一致。"""
+    external_root = tmp_path / "external-root"
+    external_root.mkdir()
+    for name, total in (("baseline", 100.0), ("strategy-pp16", 50.0)):
+        _lane(external_root, name, total)
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    output = output_dir / "matrix.md"
+    monkeypatch.setattr(sys, "argv", [
+        "harvest", "--root", str(external_root), "-o", str(output)])
+    harvest.main()
+    assert output.is_file()
+    text = output.read_text()
+    assert "**baseline**" in text
+    assert "| 泳道 |" in text
+    assert "50.00" in text and "-50.0%" in text

@@ -1126,6 +1126,179 @@ def test_autotune_overrides_pass_proposal_budget(tmp_path):
     assert payload["max_proposals"] == 3
 
 
+def test_ensure_genesim_path_tracks_root_switch(tmp_path, monkeypatch):
+    """GENESIM_ROOT 切换后重新解析源码目录，不静默复用旧路径，缺失时明确报错。"""
+    import sys
+
+    from tune import _genesim
+
+    first = tmp_path / "genesim-a"
+    (first / "src").mkdir(parents=True)
+    monkeypatch.setenv("GENESIM_ROOT", str(first))
+    _genesim._ensure_genesim_path()
+    first_src = str((first / "src").resolve())
+    assert first_src in sys.path
+
+    second = tmp_path / "genesim-b"
+    (second / "src").mkdir(parents=True)
+    monkeypatch.setenv("GENESIM_ROOT", str(second))
+    _genesim._ensure_genesim_path()
+    second_src = str((second / "src").resolve())
+    assert second_src in sys.path
+    assert first_src not in sys.path
+
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path / "missing-genesim"))
+    with pytest.raises(RuntimeError, match="找不到 GeneSim 源码目录"):
+        _genesim._ensure_genesim_path()
+    assert second_src not in sys.path
+
+
+def test_build_sim_scopes_power_to_llama2_model(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    qwen_dir = tmp_path / "qwen-model"
+    qwen_dir.mkdir()
+    (qwen_dir / "config.json").write_text('{"a": 1}')
+    monkeypatch.setenv("QWEN3_32B_MODEL_DIR", str(qwen_dir))
+    qwen_root = tmp_path / "qwen-case"
+    qwen_root.mkdir()
+    cfg = _config(qwen_root)
+    qwen_cfg = replace(cfg, model=replace(cfg.model, model_dir=qwen_dir))
+    inputs = _inputs(qwen_cfg)
+    state = _state(qwen_cfg)
+    artifacts = build_candidate(qwen_cfg, inputs, state,
+                                compile_fn=_fake_compile,
+                                refine_fn=_fake_refine)
+    sim_dir = qwen_cfg.output.dir / "sim" / "qwen"
+    config_path, _ = build_sim(qwen_cfg, inputs, state, artifacts, sim_dir)
+    config = yaml.safe_load(config_path.read_text())
+    assert config["model"]["name"] == "qwen3-32b"
+    assert config["power"]["enabled"] is False
+
+    llama_dir = tmp_path / "llama-model"
+    llama_dir.mkdir()
+    (llama_dir / "config.json").write_text('{"a": 1}')
+    monkeypatch.setenv("LLAMA2_7B_MODEL_DIR", str(llama_dir))
+    via_llama = tmp_path / "llama-case"
+    via_llama.mkdir()
+    base_llama_cfg = _config(via_llama)
+    llama_cfg = replace(
+        base_llama_cfg,
+        model=replace(base_llama_cfg.model, model_dir=llama_dir))
+    llama_inputs = _inputs(llama_cfg)
+    llama_state = _state(llama_cfg)
+    llama_artifacts = build_candidate(
+        llama_cfg, llama_inputs, llama_state, compile_fn=_fake_compile,
+        refine_fn=_fake_refine)
+    llama_sim = llama_cfg.output.dir / "sim" / "llama"
+    llama_path, _ = build_sim(
+        llama_cfg, llama_inputs, llama_state, llama_artifacts, llama_sim)
+    llama_config = yaml.safe_load(llama_path.read_text())
+    assert llama_config["model"]["name"] == "llama2-7b"
+    assert llama_config["power"]["enabled"] is True
+
+
+def test_build_sim_disables_power_for_unknown_model_identity(tmp_path, monkeypatch):
+    """未登记目录、未知结构元数据与仅 IR 配置都关闭功耗且不冒名 llama2-7b。"""
+    from dataclasses import replace
+
+    from genesim_bridge.paths import model_name_of_dir
+
+    qwen_copy = tmp_path / "qwen-copy"
+    qwen_copy.mkdir()
+    (qwen_copy / "config.json").write_text('{"model_type": "qwen3"}')
+    assert model_name_of_dir(qwen_copy) == "qwen3-32b"
+    unknown = tmp_path / "unknown"
+    unknown.mkdir()
+    (unknown / "config.json").write_text('{"a": 1}')
+    assert model_name_of_dir(unknown) is None
+
+    for label, model_dir in (("unknown", unknown), ("qwen-copy", qwen_copy)):
+        case_root = tmp_path / f"case-{label}"
+        case_root.mkdir()
+        cfg = _config(case_root)
+        cfg = replace(cfg, model=replace(cfg.model, model_dir=model_dir))
+        inputs = _inputs(cfg)
+        state = _state(cfg)
+        artifacts = build_candidate(cfg, inputs, state, compile_fn=_fake_compile,
+                                    refine_fn=_fake_refine)
+        sim_dir = cfg.output.dir / "sim" / "scoped"
+        config_path, _ = build_sim(cfg, inputs, state, artifacts, sim_dir)
+        config = yaml.safe_load(config_path.read_text())
+        assert config["power"]["enabled"] is False, label
+        assert config["model"].get("name") != "llama2-7b", label
+        if label == "qwen-copy":
+            assert config["model"]["name"] == "qwen3-32b"
+
+    fallback_model = tmp_path / "fallback-model"
+    fallback_model.mkdir()
+    (fallback_model / "config.json").write_text('{"a": 1}')
+    monkeypatch.setenv("LLAMA2_7B_MODEL_DIR", str(fallback_model))
+    ir_only_root = tmp_path / "ir-only"
+    ir_only_root.mkdir()
+    base_cfg = _config(ir_only_root)
+    ir_only_cfg = replace(
+        base_cfg, model=replace(base_cfg.model, model_dir=None))
+    inputs = _inputs(ir_only_cfg)
+    state = _state(ir_only_cfg)
+    artifacts = build_candidate(
+        ir_only_cfg, inputs, state, compile_fn=_fake_compile,
+        refine_fn=_fake_refine)
+    sim_dir = ir_only_cfg.output.dir / "sim" / "ir-only"
+    config_path, _ = build_sim(
+        ir_only_cfg, inputs, state, artifacts, sim_dir)
+    config = yaml.safe_load(config_path.read_text())
+    assert config["power"]["enabled"] is False
+    assert config["model"].get("name") != "llama2-7b"
+
+
+def test_build_sim_scopes_model_without_power_section(tmp_path, monkeypatch):
+    """无 power 段的基配置也要写入活动模型名，未知身份清除继承模型名。"""
+    from dataclasses import replace
+
+    profile_1e = REPO_ROOT / "contracts" / "profiles" / "ceva_64core_1e.json"
+
+    qwen_dir = tmp_path / "qwen-no-power"
+    qwen_dir.mkdir()
+    (qwen_dir / "config.json").write_text('{"model_type": "qwen3"}')
+    qwen_root = tmp_path / "qwen-no-power-case"
+    qwen_root.mkdir()
+    qwen_base = _config(qwen_root, profile=profile_1e)
+    qwen_cfg = replace(qwen_base,
+                       model=replace(qwen_base.model, model_dir=qwen_dir))
+    qwen_inputs = _inputs(qwen_cfg)
+    qwen_state = _state(qwen_cfg)
+    qwen_artifacts = build_candidate(
+        qwen_cfg, qwen_inputs, qwen_state,
+        compile_fn=_fake_compile, refine_fn=_fake_refine)
+    qwen_path, _ = build_sim(
+        qwen_cfg, qwen_inputs, qwen_state, qwen_artifacts,
+        qwen_cfg.output.dir / "sim" / "qwen")
+    qwen_config = yaml.safe_load(qwen_path.read_text())
+    assert qwen_config["model"]["name"] == "qwen3-32b"
+    assert "power" not in qwen_config
+
+    unknown_dir = tmp_path / "unknown-no-power"
+    unknown_dir.mkdir()
+    (unknown_dir / "config.json").write_text('{"a": 1}')
+    unknown_root = tmp_path / "unknown-no-power-case"
+    unknown_root.mkdir()
+    unknown_base = _config(unknown_root, profile=profile_1e)
+    unknown_cfg = replace(
+        unknown_base, model=replace(unknown_base.model,
+                                    model_dir=unknown_dir))
+    unknown_inputs = _inputs(unknown_cfg)
+    unknown_state = _state(unknown_cfg)
+    unknown_artifacts = build_candidate(
+        unknown_cfg, unknown_inputs, unknown_state,
+        compile_fn=_fake_compile, refine_fn=_fake_refine)
+    unknown_path, _ = build_sim(
+        unknown_cfg, unknown_inputs, unknown_state, unknown_artifacts,
+        unknown_cfg.output.dir / "sim" / "unknown")
+    unknown_config = yaml.safe_load(unknown_path.read_text())
+    assert unknown_config["model"].get("name") != "llama2-7b"
+
+
 def test_build_sim_writes_strict_config_and_contract(tmp_path):
     cfg = _config(tmp_path)
     inputs = _inputs(cfg)

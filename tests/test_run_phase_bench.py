@@ -1143,3 +1143,114 @@ def test_phase_capacity_table_rejects_illegal_pp_before_loading_model(
     assert exc_info.value.code == 2
     assert "--pp 必须是正整数" in capsys.readouterr().err
 
+
+
+def test_phase_root_override_redirects_lanes_and_logs(bench, tmp_path):
+    """CEVA_PHASE_ROOT 覆盖根目录：泳道参数重定向到新根，并行日志写新根 _logs。"""
+    repo, log = bench
+    _put_sidecars(bench, ("pp16", "pp8"))
+    root = tmp_path / "override"
+    result = _run(bench, "strategy", JOBS="2", CEVA_PHASE_ROOT=str(root),
+                  CEVA_STATIC_STRICT="1")
+    assert result.returncode == 0, result.stderr
+    calls = _calls(log)
+    assert calls == [
+        ["scripts/tune_pipeline.py", "--config",
+         f"examples/tune/phase_bench_strategy_pp{pp}.yaml",
+         "--output-dir", str(root / f"strategy-pp{pp}")]
+        for pp in (16, 8)
+    ]
+    assert (root / "_logs" / "strategy" / "strategy_16.log").is_file()
+    assert (root / "_logs" / "strategy" / "strategy_8.log").is_file()
+    # 不设置环境变量时命令行保持原样，不追加 --output-dir。
+    repo2_calls_before = len(_calls(log))
+    result = _run(bench, "strategy")
+    assert result.returncode == 0, result.stderr
+    assert _calls(log)[repo2_calls_before:] == [
+        ["scripts/tune_pipeline.py", "--config",
+         "examples/tune/phase_bench_strategy_pp16.yaml"],
+        ["scripts/tune_pipeline.py", "--config",
+         "examples/tune/phase_bench_strategy_pp8.yaml"],
+    ]
+
+
+def test_static_strict_reuses_sidecar_and_regenerate_redirects_compile(
+        bench, tmp_path):
+    """严格复用模式只校验既有 sidecar；regenerate 首遍 tune 写入新根目录。"""
+    repo, log = bench
+    _write_fresh_sidecar(bench, "pp32")
+    target = _sidecar_file("pp32")
+    models_dir = target.parent
+    before_files = sorted(p.relative_to(models_dir) for p in models_dir.rglob("*"))
+    root = tmp_path / "override"
+    result = _run(bench, "baseline", CEVA_PHASE_ROOT=str(root),
+                  CEVA_STATIC_STRICT="1")
+    assert result.returncode == 0, result.stderr
+    assert _calls(log) == [[
+        "scripts/tune_pipeline.py", "--config",
+        "examples/tune/phase_bench_baseline.yaml",
+        "--output-dir", str(root / "baseline")]]
+    assert not any(call and call[0] == "scripts/export_phase_costs.py"
+                   for call in _calls(log))
+    after_files = sorted(p.relative_to(models_dir) for p in models_dir.rglob("*"))
+    assert after_files == before_files
+
+    # 缺失 sidecar：严格模式直接失败并列出路径，不触发 tune。
+    target.unlink()
+    log.unlink()
+    missing = _run(bench, "baseline", CEVA_PHASE_ROOT=str(tmp_path / "missing-root"),
+                   CEVA_STATIC_STRICT="1")
+    assert missing.returncode != 0
+    assert str(target) in missing.stderr
+    assert _calls(log) == []
+    assert not target.exists()
+
+    # 结构非法：同样直接失败。
+    target.write_text('{"marker": "old"}')
+    invalid = _run(bench, "baseline", CEVA_PHASE_ROOT=str(tmp_path / "bad-root"),
+                   CEVA_STATIC_STRICT="1")
+    assert invalid.returncode != 0
+    assert str(target) in invalid.stderr
+    assert _calls(log) == []
+
+    # regenerate：首遍 tune 收到 --output-dir <root>/<泳道>。
+    target.unlink()
+    attempt = root / "baseline" / "cache" / "compile" / "k" / "attempt-1"
+    attempt.mkdir(parents=True)
+    (attempt / "placement.json").write_text(json.dumps(
+        {"operators": {"0": {"pimir_sha256": "a" * 64}}}))
+    (attempt / "refined.ir").write_text("{}")
+    (attempt / "artifacts.json").write_text(json.dumps({"compile_key": "k"}))
+    (root / "baseline" / "rounds.jsonl").write_text(json.dumps({
+        "compile_key": "k", "status": "error",
+        "paths": {"compile_dir": str(attempt)}}) + "\n")
+    regen = _run(bench, "baseline", CEVA_PHASE_ROOT=str(root),
+                 EXPORT_ONLY="1", TUNE_RC="1")
+    assert regen.returncode == 0, regen.stderr
+    calls = _calls(log)
+    assert calls[0] == [
+        "scripts/tune_pipeline.py", "--config",
+        "examples/tune/phase_bench_baseline.yaml",
+        "--output-dir", str(root / "baseline")]
+    assert calls[1][0] == "scripts/export_phase_costs.py"
+    assert target.is_file()
+
+
+def test_qwen_phase_root_override_keeps_single_output_dir(
+        call_log, tmp_path, monkeypatch):
+    """Qwen 分支已自带 --output-dir，覆盖根目录时不得重复追加。"""
+    monkeypatch.setenv("GENESIM_ROOT", str(tmp_path))
+    sidecar = tmp_path / "models" / "qwen3_32b_vendor_phase_in256_pp32.json"
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    sidecar.write_text("{}")
+    root = tmp_path / "override"
+    monkeypatch.setenv("CEVA_PHASE_ROOT", str(root))
+    for stage, lane in (("baseline", "baseline"), ("bandwidth", "sweep-bw24")):
+        before = len(_invocations(call_log))
+        result = _run_model(stage, "qwen3-32b")
+        assert result.returncode == 0, result.stderr
+        calls = _invocations(call_log)[before:]
+        assert len(calls) == (1 if stage == "baseline" else 7)
+        args = calls[0]
+        assert args.count("--output-dir") == 1
+        assert args[args.index("--output-dir") + 1] == str(root / lane)

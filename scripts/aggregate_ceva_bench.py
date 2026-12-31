@@ -29,6 +29,13 @@ REQUIRED_MANIFEST_INPUTS = ("request_trace", "model_ir",
 REQUIRED_RESULT_FILES = (
     "summary.json", "run_manifest.json", "communication_metrics.json",
     "memory_metrics.json", "pim_capacity_metrics.json")
+# 容量拒绝短语的唯一来源：聚合、收割与一键预检共用同一判定。
+CAPACITY_REJECTION_PHRASES = ("超过单个 TensorPU 容量", "超过单颗")
+
+
+def is_capacity_rejection(failure: Any) -> bool:
+    text = str(failure or "")
+    return any(phrase in text for phrase in CAPACITY_REJECTION_PHRASES)
 # 报告输出列的唯一字段契约：源字段必须齐全合法，派生列由同一函数计算。
 REPORT_METRIC_KEYS = (
     "total_time_s", "average_mean_tpot_s", "average_ttft_s",
@@ -336,7 +343,7 @@ def _tune_failure_summary(out_dir: Path) -> dict:
             status = str(last.get("status") or status)
             failure = str(last.get("failure") or last.get("error") or "")
             break
-    if "超过单个 TensorPU 容量" in failure or "超过单颗" in failure:
+    if is_capacity_rejection(failure):
         status = "capacity_rejected"
     return {"status": status, "reason": failure, "failure": failure}
 
@@ -524,6 +531,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", default="test-results/ceva-bench")
     parser.add_argument("--out", default=None,
                         help="汇总 JSON 输出（缺省 <root>/aggregate.json）")
+    parser.add_argument("--roofline-out", default=None,
+                        help="互证输入输出路径，缺省 <root>/roofline_sweep_input.jsonl")
     args = parser.parse_args(argv)
     root = Path(args.root)
     aggregate: dict[str, Any] = {}
@@ -547,7 +556,8 @@ def main(argv: list[str] | None = None) -> int:
             aggregate[sweep_dir.name] = rows
     out = Path(args.out) if args.out else root / "aggregate.json"
     out.write_text(json.dumps(aggregate, indent=2, ensure_ascii=False))
-    sweep_input = write_roofline_input(root)
+    roofline_out = Path(args.roofline_out) if args.roofline_out else None
+    sweep_input = write_roofline_input(root, roofline_out)
     print(f"汇总: {out}")
     print(f"roofline 互证输入: {sweep_input}")
     for name, payload in aggregate.items():

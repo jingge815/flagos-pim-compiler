@@ -36,16 +36,28 @@ run_tune() {
     dir=$(lane_dir "$1")
     [ -n "$dir" ] && rm -f "${dir}/responses.jsonl"   # 重跑前清掉上一轮的调优日志
     bench_scan_args phase "examples/tune/$1"
+    local out_args=()
+    if bench_needs_output_dir "$dir"; then
+        out_args=(--output-dir "$dir")
+    fi
     echo "=== [$(date +%H:%M:%S)] tune: $1 ($MODEL) ==="
     python scripts/tune_pipeline.py --config "examples/tune/$1" \
+        ${out_args[@]+"${out_args[@]}"} \
         ${BENCH_ARGS[@]+"${BENCH_ARGS[@]}"}
 }
 
 run_sweep() {
+    local dir
+    dir=$(lane_dir "$1")
     bench_scan_args phase "examples/tune/$1"
+    local out_args=()
+    if bench_needs_output_dir "$dir"; then
+        out_args=(--output-dir "$dir")
+    fi
     echo "=== [$(date +%H:%M:%S)] sweep: $1 ($MODEL) ==="
     python scripts/tune_sweep.py --config "examples/tune/$1" \
         --best "${PHASE_ROOT}/baseline/best.json" \
+        ${out_args[@]+"${out_args[@]}"} \
         ${BENCH_ARGS[@]+"${BENCH_ARGS[@]}"}
 }
 
@@ -401,6 +413,26 @@ prepare_strategy_lane() {
     fi
     PREPARED_SIDECAR[$sidecar]=1
     PREP_RC[$sidecar]=0
+    if [[ "${CEVA_STATIC_STRICT:-0}" == "1" ]]; then
+        if [[ ! -f "$sidecar" ]] || ! python3 - "$sidecar" <<'PY_STATIC'
+import json, sys
+path = sys.argv[1]
+try:
+    data = json.loads(open(path, encoding="utf-8").read())
+except (OSError, ValueError):
+    raise SystemExit(1)
+if data.get("schema_version") != "vendor-phase-v3":
+    raise SystemExit(1)
+if not isinstance(data.get("provenance"), dict):
+    raise SystemExit(1)
+PY_STATIC
+        then
+            echo "错误：缺可读的冻结代价表 $sidecar（CEVA_STATIC_STRICT=1 复用模式要求已就绪）" >&2
+            PREP_RC[$sidecar]=1
+            return 1
+        fi
+        return 0
+    fi
     mkdir -p "$(dirname "$sidecar")"
     local attempt="" need_prepare=0
     if attempt=$(declared_attempt "$root" 2>/dev/null); then :; else attempt=""; fi
@@ -418,7 +450,12 @@ prepare_strategy_lane() {
         if [[ ! -f "$sidecar" || -z "$attempt" ||
               ! -f "$attempt/refined.ir" || ! -f "$attempt/placement.json" ]]; then
             echo "=== [$(date +%H:%M:%S)] strategy pp${SP_PP}: 第一遍 tune（编译并缓存放置） ==="
+            local first_out=()
+            if [[ -n "${CEVA_PHASE_ROOT:-}" ]]; then
+                first_out=(--output-dir "$root")
+            fi
             python scripts/tune_pipeline.py --config "examples/tune/${SP_CONFIG}" \
+                ${first_out[@]+"${first_out[@]}"} \
                 || echo "（预期失败：${SP_PP} 的 vendor sidecar 尚未导出，编译产物已缓存）"
             if ! attempt=$(declared_attempt "$root"); then
                 echo "错误：找不到 pp${SP_PP} 的缓存放置（按声明编译身份定位 ${root}/cache/compile）" >&2
@@ -476,6 +513,9 @@ run_strategy() {
         if [[ -n "${EXPORT_ONLY:-}" ]]; then
             echo "=== [$(date +%H:%M:%S)] strategy ${SP_PP}: EXPORT_ONLY，代价表 ${sidecar}"
             return 0
+        fi
+        if [[ -n "${CEVA_PHASE_ROOT:-}" ]]; then
+            extra=(--output-dir "$root")
         fi
     fi
     echo "=== [$(date +%H:%M:%S)] strategy ${SP_PP}: vendor 仿真 ==="
@@ -544,6 +584,47 @@ TASKS=(${STAGE_TASKS[$STAGE]})
 if [[ ${#TASKS[@]} -eq 0 ]]; then
     echo "阶段 '$STAGE' 解析后没有任何任务，拒绝空跑" >&2
     exit 2
+fi
+
+# 只读规划模式：按真实命名规则列出阶段产物与策略输入后退出，不跑编译或仿真。
+if [[ "${CEVA_LIST_SIDECARS:-0}" == "1" ]]; then
+    for task in "${TASKS[@]}"; do
+        [[ "${task%%:*}" == "strategy" ]] || continue
+        strategy_sidecar_path "${task#strategy:}"
+    done
+    exit 0
+fi
+if [[ "${CEVA_LIST_INPUTS:-0}" == "1" ]]; then
+    for task in "${TASKS[@]}"; do
+        [[ "${task%%:*}" == "strategy" ]] || continue
+        strategy_params "${task#strategy:}"
+        printf 'profile_json\t%s\n' "$SP_DECODE_PROFILE"
+        printf 'profile_json\t%s\n' "$SP_PREFILL_PROFILE"
+        printf 'main_log\t%s\n' "$SP_DECODE_LOG"
+        printf 'main_log\t%s\n' "$SP_PREFILL_LOG"
+        printf 'base_table\t%s\n' "$SP_BASE_TABLE"
+        if [[ -n "$SP_DERIVE_GROUP" ]]; then
+            printf 'decode_table\t%s\n' "$SP_DECODE_TABLE"
+        fi
+    done
+    exit 0
+fi
+if [[ "${CEVA_LIST_CONFIGS:-0}" == "1" ]]; then
+    for task in "${TASKS[@]}"; do
+        kind="${task%%:*}"
+        config="${task#*:}"
+        case "$kind" in
+            strategy)
+                strategy_params "$config"
+                printf 'strategy_config\t%s\n' "examples/tune/${SP_CONFIG}"
+                printf 'strategy_sidecar\t%s\n' "$SP_SIDECAR"
+                ;;
+            tune|sweep)
+                printf '%s_config\t%s\n' "$kind" "examples/tune/${config}"
+                ;;
+        esac
+    done
+    exit 0
 fi
 
 run_task() {

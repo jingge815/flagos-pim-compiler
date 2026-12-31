@@ -546,3 +546,26 @@ def test_harvest_lane_summary_indeterminate_without_declaration(tmp_path):
 
     with pytest.raises(RuntimeError, match="不可判定"):
         harvest_phase_results.lane_summary(root / "baseline")
+
+
+def test_default_roofline_location(tmp_path):
+    """不传 --roofline-out 时互证输入仍写回扫描根目录。"""
+    root = tmp_path / "ceva-bench"
+    root.mkdir()
+    out = root / "aggregate.json"
+    assert aggregate_main(["--root", str(root), "--out", str(out)]) == 0
+    assert (root / "roofline_sweep_input.jsonl").is_file()
+
+
+def test_roofline_out_override(tmp_path):
+    """传入 --roofline-out 时互证输入写到外部路径，扫描根目录不新增文件。"""
+    root = tmp_path / "ceva-bench"
+    root.mkdir()
+    out = root / "aggregate.json"
+    external = tmp_path / "out" / "roofline_sweep_input.jsonl"
+    external.parent.mkdir()
+    assert aggregate_main([
+        "--root", str(root), "--out", str(out),
+        "--roofline-out", str(external)]) == 0
+    assert external.is_file()
+    assert not (root / "roofline_sweep_input.jsonl").exists()

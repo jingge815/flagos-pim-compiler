@@ -168,7 +168,8 @@ def _scenario_conf(genesim: Path, out_dir: Path, **inputs: Path) -> Path:
         "from pathlib import Path\n"
         "from config_loader import write_scenario_conf\n"
         "inputs = {k: Path(v) for k, v in json.loads(sys.argv[3]).items()}\n"
-        "print(write_scenario_conf(Path(sys.argv[1]), out_dir=Path(sys.argv[2]), **inputs))\n"
+        "print(write_scenario_conf(Path(sys.argv[1]), model='qwen3-32b', "
+        "out_dir=Path(sys.argv[2]), **inputs))\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", code, str(rfp.DEFAULT_PROFILE), str(out_dir),

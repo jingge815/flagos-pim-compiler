@@ -14,6 +14,10 @@ bench_check_model() {
 
 # 结果根目录（相对仓库根）：$1 是 ceva 或 phase，Qwen3-32B 的根目录带模型名。
 bench_root() {
+    if [[ "$1" == "phase" && -n "${CEVA_PHASE_ROOT:-}" ]]; then
+        echo "$CEVA_PHASE_ROOT"
+        return 0
+    fi
     local name="ceva-bench"
     [[ "$1" == "phase" ]] && name="ceva-phase-bench"
     local root="test-results/$name"
@@ -71,6 +75,16 @@ bench_scan_args() {
         BENCH_ARGS+=(--vendor-phase-file "$(require_qwen_sidecar 32)" --vendor-device-factors '{}')
     fi
     BENCH_ARGS+=(--output-dir "$(bench_root "$1")/$lane")
+}
+
+# 是否需要在调优/扫描命令里补 --output-dir：覆盖根目录已设置且模型分支未自带。
+bench_needs_output_dir() {
+    local dir="$1" arg
+    [[ -n "${CEVA_PHASE_ROOT:-}" && -n "$dir" ]] || return 1
+    for arg in ${BENCH_ARGS[@]+"${BENCH_ARGS[@]}"}; do
+        [[ "$arg" == "--output-dir" ]] && return 1
+    done
+    return 0
 }
 
 # 并行发射的批大小：$1 是缺省模型的批大小。Qwen3-32B 每个进程要装载约 62 GB 权重，
